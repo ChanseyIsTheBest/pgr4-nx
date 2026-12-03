@@ -405,8 +405,8 @@ constexpr u32 FenceCompletion = 0x2A90;    // -> the completed-fence word
 constexpr u32 FenceTag = 0x2A9C;           // the current fence
 // Port 435 (2026-11-30; Theft4-NX's R2: its port had to find these two in SetFence by hand). SetFence's immediate
 // fences: the completion is written only while FenceNoWrite is 0, its second word is FenceRingBits' low 2 bits | m_pRing.
-constexpr u32 FenceNoWrite = 0x5404;       // katamari-nx: 0x541C->0x5404
-constexpr u32 FenceRingBits = 0x3A30;      // katamari-nx: 0x3A48->0x3A30
+constexpr u32 FenceNoWrite = 0x540C;       // katamari-nx: 0x541C->0x5404 (pgr4-nx: 0x5404->0x540C)
+constexpr u32 FenceRingBits = 0x3A38;      // katamari-nx: 0x3A48->0x3A30 (pgr4-nx: 0x3A30->0x3A38)
 static_assert(FenceNoWrite % 4 == 0 && FenceRingBits % 4 == 0, "SetFence reads them as words");
 constexpr u32 CommandBufferTagMask = 0x2AA0;  // Common bits a recorded buffer tracks
 constexpr u32 TilePredication = 0x2AB4;    // SetPredication / SetCommandBufferPredication args
@@ -431,11 +431,11 @@ constexpr u32 TileCount = 0x31C4;  // katamari-nx: 0x31D4->0x31C4
 constexpr u32 TileRects = 0x31C8;          // D3DRECT[TileCount] (katamari-nx: 0x31D8->0x31C8)
 constexpr u32 TileOrigins = 0x32B8;        // per tile, x & ~31, y & ~31 (katamari-nx: 0x32C8->0x32B8)
 constexpr u32 TilingExtent = 0x3374;       // widest and tallest tile edge (katamari-nx: 0x3384->0x3374)
-constexpr u32 CommandBuffer = 0x34B4;      // the D3DCommandBuffer being recorded (katamari-nx: 0x34CC->0x34B4)
-constexpr u32 SideBuffer = 0x4140;  // katamari-nx: 0x4158->0x4140
-constexpr u32 AutoDepthStencil = 0x39D0;   // InitializePresentationParameters' surfaces (katamari-nx: 0x39E8->0x39D0)
-constexpr u32 AutoFrontBuffer = 0x39D4;  // katamari-nx: 0x39EC->0x39D4
-constexpr u32 AutoBackBuffer = 0x39D8;  // katamari-nx: 0x39F0->0x39D8
+constexpr u32 CommandBuffer = 0x34BC;      // the D3DCommandBuffer being recorded (katamari-nx: 0x34CC->0x34B4) (pgr4-nx: 0x34B4->0x34BC)
+constexpr u32 SideBuffer = 0x4148;  // katamari-nx: 0x4158->0x4140 (pgr4-nx: 0x4140->0x4148)
+constexpr u32 AutoDepthStencil = 0x39D8;   // InitializePresentationParameters' surfaces (katamari-nx: 0x39E8->0x39D0) (pgr4-nx: 0x39D0->0x39D8)
+constexpr u32 AutoFrontBuffer = 0x39DC;  // katamari-nx: 0x39EC->0x39D4 (pgr4-nx: 0x39D4->0x39DC)
+constexpr u32 AutoBackBuffer = 0x39E0;  // katamari-nx: 0x39F0->0x39D8 (pgr4-nx: 0x39D8->0x39E0)
 }  // namespace off
 
 // dmc_devil-nx (527367bb; its remap missed literal copies of moved fields, BUGLOG DMC-17): the fields d3d.h names too
