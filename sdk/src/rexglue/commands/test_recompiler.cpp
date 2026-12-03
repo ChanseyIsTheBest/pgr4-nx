@@ -348,6 +348,7 @@ bool RecompileTests(std::string_view binDir, std::string_view asmDir, std::strin
     dst.vmxDotOverflowQnan = src.vmxDotOverflowQnan;
     dst.vcmpbfpCr6Exact = src.vcmpbfpCr6Exact;
     dst.vupkd3dExact = src.vupkd3dExact;
+    dst.vupkd3dPacked64Exact = src.vupkd3dPacked64Exact;
     dst.fpscrMovesExact = src.fpscrMovesExact;
     dst.extraInstructions = src.extraInstructions;
     dst.spinHintYield = src.spinHintYield;

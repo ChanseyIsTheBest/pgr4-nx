@@ -145,6 +145,8 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
   MergeBool(cfg.vcmpbfpCr6Exact, toml["vcmpbfp_cr6_exact"].value_or(false), hasBool("vcmpbfp_cr6_exact"),
             "vcmpbfp_cr6_exact");
   MergeBool(cfg.vupkd3dExact, toml["vupkd3d_exact"].value_or(false), hasBool("vupkd3d_exact"), "vupkd3d_exact");
+  MergeBool(cfg.vupkd3dPacked64Exact, toml["vupkd3d_packed64_exact"].value_or(false),
+            hasBool("vupkd3d_packed64_exact"), "vupkd3d_packed64_exact");  // pgr3-nx (2026-12-02)
   MergeBool(cfg.fpscrMovesExact, toml["fpscr_moves_exact"].value_or(false), hasBool("fpscr_moves_exact"),
             "fpscr_moves_exact");
   MergeBool(cfg.extraInstructions, toml["extra_instructions"].value_or(false), hasBool("extra_instructions"),
