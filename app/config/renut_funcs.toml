@@ -1,2 +1,23 @@
 # pgr4-nx: named functions and function boundaries of Project Gotham Racing 4 (docs/pgr4-notes.md, "Code generation").
 [functions]
+# First codegen (2026-12-04): four "target not in any function", each a function reached only by a tail branch
+# (tools/ppc_dis.py on out/renut_image.bin):
+# 0x829F75A0 (from `b` at 0x8283B630): `mr r11,r3; mr r3,r4; cmplwi cr6,r11,0; beqlr; stw r3,652(r11); blr`, a
+# setter right after a virtual-call thunk's `bctr`.
+"0x829F75A0" = { }
+# 0x829191D0 (from 0x82919B24, itself after `addi r3,r3,-4`): `addi r3,r3,4; b 0x829130A0`, a this-adjusting thunk
+# beside its neighbour 0x829191C8 (the same shape as pgr3-nx's 0x824131F0).
+"0x829191D0" = { }
+# 0x8254B090 (from 0x8254D6F0 after `cmpwi cr6,r5,29; bnelr`): `addi r11,r4,8; addi r10,r11,4; stw r11,2012(r4) ...`,
+# a case body entered by its tail branch; reads only r4 (an argument).
+"0x8254B090" = { }
+# 0x824DAB48 (from 0x824C13E0, after `lis r11,0x82AB; addi r3,r11,24992`): a bare `blr`, an empty function tail-called.
+"0x824DAB48" = { }
+# Second codegen: "Unresolved b target" x3, pgr3-nx's 0x824658E4 shape each time. A function keeps a frame pointer
+# (r31); its two catch funclets (`addi r31,r12,-N`, each returning a continuation address) sit inline between its body
+# and its epilogue, so the body ends with `b <epilogue>` over them. Each epilogue (`lwz r3,N(r31); bl 0x828E2598;
+# addi r1,r31,N; ...; blr`) is declared as a function of its own: the branch becomes a tail call; it reads the r31 its
+# parent set up.
+"0x82739968" = { share_registers = true }  # from 0x827398A0 (frame 176)
+"0x8277BA24" = { share_registers = true }  # from 0x8277B95C (frame 4320)
+"0x8278AECC" = { share_registers = true }  # from 0x8278AE04 (frame 176)

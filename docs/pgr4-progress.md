@@ -1,0 +1,10 @@
+# pgr4-nx progress log
+
+AEST. The details and evidence are in [pgr4-notes.md](pgr4-notes.md).
+
+| When | What |
+|---|---|
+| 12-04 09:15 | The request; stop at 09:15 on 12-05. The prompt: `D:\projectgothamracing4\pgr4-porting-prompt.md`. |
+| 12-04 09:20 | The disc extracted (1,033 files), the title update #2 (`default.xexp`, `gw.xexp`, `Pgr4TitleUpdate.bin`) and Vehicle Pack 1 (93 files). |
+| 12-04 09:25 | `pgr4-nx` made from the base's files (3551a0bd, ports 1-550); the untracked build inputs copied; Katamari's layer out (pgr3-nx's strip replayed); `app/assets` a junction to the game. |
+| 12-04 09:45 | Code generation clean: 4 + 3 declared functions, pointer / gap sweeps (75 + 86), jump tables checked, setjmp / longjmp, the register diet audited (no `share_registers`). |
