@@ -97,3 +97,51 @@ package for the console by then. The progress log is [pgr4-progress.md](pgr4-pro
   words before `0x828F6A3C` (a pointer and a zero) that the generator's gap fill decoded as a one-instruction function
   (nothing calls or points at it). `--with-option`: one HANDOVER, `sub_826E92A0` -> `sub_826FD5C8` r11, both setjmp
   callers: the callee's only read of r11 is the generator's `env.r11 = r11` save (pgr3-nx's case exactly).
+
+## Renut at PGR4's addresses (2026-12-04)
+
+The base's Renut stands at Beautiful Katamari's XDK 2.0.5632; PGR4 is 2.0.6132 QFE 4. Unlike Project Gotham Racing 3
+(2.0.2099, which needed Ridge Racer 6's older layer and about thirty functions bound by hand), PGR4 is close to the base:
+its hooks moved by signature, and its device layout is Halo 3's (the one ported game of the same XDK: halo3-nx,
+`D:\halo 3\halo3-nx`, 2.0.6132 QFE 0; the user's pointer, "check if any game already matches the same XDK").
+
+**The hook map** (`tools/renut_hook_remap_pgr4.py`, its evidence on each moved line):
+
+- `tools/xdk_sigmatch.py find` with the base's tables: Katamari's (5632) 244 leads, 79 not found; Poker Smash's (6534)
+  218 leads, 108 not found; both on one address for 176 hooks; nine differ, all render-state getters (`lwz r3,N(r3); blr`
+  with the fields moved, as the tool warns).
+- The state tables: render `0x82A640D0` (101 rows) and sampler `0x82A64590` (20 rows) against Katamari's `0x82AD8E48` /
+  `0x82AD9308`: every row's default equal; 222 state hooks named by their rows, 204 agreeing with a lead, none
+  disagreeing (the nine getters settled).
+- `tools/d3d_align.py` (the two Direct3D blocks aligned by order and shape, Katamari `824A0000-82560000`, PGR4
+  `826B8000-826E0000`): Swap 0.99, SynchronizeToPresentationInterval 0.99, Present 0.95, Resolve 0.90, SetRenderTarget /
+  SetDepthStencilSurface / SetIndices 0.97, SetStreamSource 0.99, the gamma setters 1.00.
+- The rest, by a single table's lead inside its link-order window (the PGR4 addresses of its placed neighbours in
+  Katamari's order) and the best `tools/renut_sigmatch.py` score there (18), the best score in the window with no lead
+  (10), or the best over the block where the order moved (16): every one with its scores in the tool. BeginTiling
+  (`0x826D1C38`, 0.71) and EndTiling (`0x826D20D0`) both load the full viewport `0x821F1D38` (Katamari's `0x820FAEB4`
+  bytes, `{0, 0, 0xFFFF, 0xFFFF, 0, 1}`, the only copy); Direct3D_CreateDevice (`0x826CD270`, 0.66) allocates 22400
+  bytes, Halo 3's device size.
+- Katamari's out-of-line SetTexture (`D3DDevice_SetTexture_Inline`) has **31 identical copies** in PGR4's game code: each
+  bound to the same handler.
+- 320 moved, 2 not linked (DrawIndexedTessellatedVertices; D3D_XenonGpu_Initialize, which the Halo 3 table places, below);
+  351 bound hooks on 351 addresses; `tools/hook_collisions.py --only-starts`: the one other hook at a function start here
+  (me_ring_wait.cpp's `0x82634740`) is not built (`KATAMARI_BANJO_ADDRESS_HOOKS` 0).
+- Imports: GetCurrentThreadId `0x826A4880` (`lwz r11,256(r13); lwz r3,332(r11); blr`, the only one), XMemFree `0x826A8B00`.
+  Data: the state tables, the format table `0x821F1DA8` and D3DCAPS9 `0x821F22C8` (Katamari's bytes, the only copies),
+  the full viewport, the build qword `0x82A646D8` (`0x0002000017F44004`), the VdGlobalDevice slot `0x82000898`
+  (D3D_LockResource's `lis r31,0x8200; lwz r10,2200(r31)`, Katamari's 1872).
+- **Checked against Halo 3** (same XDK, so its table's hits are places, not leads): `tools/xdk_sigmatch.py hooks` on
+  halo3-nx's bound hooks (327 signatures, `out/xdk_2.0.6132_halo3_sigs.json`), found in PGR4: 319 once, 2 more than once
+  (SetGammaRamp / SetPWLGamma share a signature; the alignment had told them apart), 6 not found. **313 of the 313 hooks
+  both bind are on the same address; none differ.** Halo 3 binds six that this map left out: D3D_XenonGpu_Initialize
+  (`0x826E1620`), Begin / End / RunCommandBuffer (`0x826D5D20`, `0x826D6468`, `0x826D6610`), its command buffer Persist
+  (`0x826D5A90`) and XGRegisterPixelShader (`0x826C9DF8`). Katamari never calls them (the base has them unhooked); PGR4
+  calls each (1, 1, 1, 2, 2 call sites).
+
+**The device layout** (`tools/renut_device_offsets_pgr4.py`, halo3-nx's tool and zones): against Katamari's, no shift up
+to +13428, +8 for +13480..+22248, +16 from +22252, the allocation 22400 bytes. Measured on this game too
+(`out/layout_measure.py`: the hook map's 74 Direct3D pairs of equal length, every D-form displacement that differs):
+122 offsets unshifted up to 13440, +8 from 13492 (the command buffer, Halo 3's 13492 -> 13500) to 22248, +16 at
+22260-22264 (the behavior flags), and CreateDevice's `li r3,22400`: Halo 3's zones. 49 lines moved; the named constants'
+own definitions with them; `kDeviceOffsetViewport` (`0x3160`) is below the first zone.
