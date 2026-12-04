@@ -219,3 +219,14 @@ banjo_renut_diag_terrain = false
 renut_shadow_resolution = "1x"
 renut_ambient_occlusion = "Half"
 banjo_xma_frame_cache = false
+# pgr4-nx (2026-12-04): the four keys the port's own log decides (gameplay windows only: the PC race race1, 170-340 s, and
+# Ryujinx's ryu2, 600 s to a race): sasrt_gpu_skip_inert_draws counted 13-53 a window in the menus and loads and 0 in
+# every race window of both runs: false. banjo_renut_stream_redeem printed its line 16 times in the PC race (from
+# 10:43:55, the race): stays true. PGR4 replays no recorded D3D command buffers ("0 replayed from recorded command
+# buffers" in every window), so the replay-inherit line and the tags check's line never print: 0 of 0, and 0 chunks
+# changed without a mark (pgr3-nx's same finding).
+sasrt_gpu_skip_inert_draws = false
+ultimate_renut_replay_inherit_same = false
+banjo_renut_tags_check = 256
+# The player's toml counts no calls (it feeds only the 10 s report's libnx line).
+switch_perf_count_calls = false

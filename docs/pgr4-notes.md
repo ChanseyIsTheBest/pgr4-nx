@@ -345,3 +345,22 @@ while a second movie held it: heap corruption, seen as rare XMA-worker crashes i
   hook, so a tagged stand-in frame went to Bink's own decoder and faulted in its plane decode (`sub_829FAB78` from
   `sub_829FC558`, Ryujinx ryu3 at 25 s). `--redo`: "936 hooked addresses respected", one file changed, the call now
   through `sub_829FE458`. (gw.xex's tree has no direct-call pass: every call there goes through its hook.)
+
+## The enhancements' log-decided keys and the audio (2026-12-04, the prompt's step 5)
+
+- The four keys (pgr4_switch_defaults.toml, gameplay windows of the PC race race1 and Ryujinx's ryu2):
+  `sasrt_gpu_skip_inert_draws` false (13-53 a window in the menus and loads, 0 in every race window of both runs);
+  `banjo_renut_stream_redeem` stays true (16 lines in the PC race, from its start); `ultimate_renut_replay_inherit_same`
+  false and `banjo_renut_tags_check` 256 (PGR4 replays no recorded D3D command buffers: "0 replayed" in every window,
+  the two lines never print). `switch_perf_count_calls` false.
+- The audio channels (`audio_channel_census = true`, PC race, out/pc_runs/audio6): FL, FR, C, RL and RR carry sound in
+  every frame, LFE none (speaker config 00010001). With `audio_speaker_config = 1` (analog stereo, audio2): the same
+  five channels. **PGR4 ignores the setting**, as PGR3 did: patching its mixer to stereo (blur-nx's
+  tools/stereo_mix.py) is worth it only when the console's CPU table has audio near its top (PGR3's mixer was its top):
+  waiting for a console profile.
+
+**Checked in Ryujinx (ryu4, 600 s, the emulator's game folder pointed at game_media, put back after;
+`pgr4_hevc_nvdec = false`, Ryujinx has no H.265 NVDEC):** MS_Games (265 frames), DolbySting (180) and the intro (5,492)
+opened from their H.265 stand-ins and decoded on the CPU, every frame's tag found (form 0: Bink has byte-swapped the
+packet, as PGR3's), the first frame 391 ms in the emulator; no frame failed. The radio from the Opus stand-ins
+("Disturbed-Stricken.wma: Ogg Opus, 2 channels, pre-skip 312", 247 s decoded), the menus and the race as in ryu1.
