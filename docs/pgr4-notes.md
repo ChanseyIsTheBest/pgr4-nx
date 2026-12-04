@@ -321,3 +321,27 @@ while a second movie held it: heap corruption, seen as rare XMA-worker crashes i
   place of their originals (game data: never committed or shared).
 - The `.baf` banks (155, 175.7 MB; the biggest `UIMusicBank.baf` 16.9 MB): Blur's format, for the web installer's
   `.xmop` (blur-nx-installer's `lib/xmop.js`; the base plays `.xmop`).
+
+## The renderer's checks (2026-12-04, the prompt's step 3)
+
+- **The device layout**: "delta layout guard: 32 clean looks ... retired for this run" in Ryujinx (ryu2) and 1,024
+  in the PC race: the constants are where d3d.h puts them.
+- **The argument registers** (`tools/arg_regs_compare.py`, the 351 Katamari / PGR4 hook pairs): 351 the same, 0
+  different.
+- **The calling convention**: `tools/cc_entry_census.py`: "pointer-reached functions reading v0 or v32-v63 on entry
+  (must be none): none". `tools/cc_exit_census.py`: 10,500 indirect call sites, 72 with an EXIT_DEAD read after the
+  call, all r0; `tools/cc_exit_reads.py`: one form, the unconditional trap `twi 31,r0,22` (131 reads): value-independent,
+  as PGR3's. The liveness ABI options stay as the base has them.
+- **The controller** (banjo_late_input, on): "late input: the first controller read of a frame delayed 0.0-0.5 ms on
+  average" with every frame counted (PC race1, Ryujinx ryu2), the game at its speed: it reads on the swapping thread,
+  as PGR3. Stays on.
+- **SMAA**: "SMAA ... 0 frames" until the final composite was listed. The race draw log (`banjo_renut_diag_draw_log_s =
+  200`, out/pc_runs/drawlog1, frames 5992-5993, 4,750 draws each): ... the scene, a depth and colour resolve, the HUD's
+  3D parts, a 64x64 luminance chain, a 1x1 adaptation, a 320x180 / 160x128 / 80x45 bloom chain, then **pixel shader
+  `DFF1E0F0383C494B`, one full-screen rectangle to 1280x720 a frame, the composite**, then the HUD's quads.
+  `banjo_renut_smaa_after_ps = "DFF1E0F0383C494B"` (pgr4_switch_defaults.toml).
+- **A hook added after the code generation needs `tools/direct_calls.py --redo`** (post_codegen's last pass): the
+  generator's direct-call pass had made Bink's frame function call `__imp__sub_829FE458` directly, past the new H.265
+  hook, so a tagged stand-in frame went to Bink's own decoder and faulted in its plane decode (`sub_829FAB78` from
+  `sub_829FC558`, Ryujinx ryu3 at 25 s). `--redo`: "936 hooked addresses respected", one file changed, the call now
+  through `sub_829FE458`. (gw.xex's tree has no direct-call pass: every call there goes through its hook.)
