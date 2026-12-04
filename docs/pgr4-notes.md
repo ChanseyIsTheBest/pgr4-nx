@@ -364,3 +364,32 @@ while a second movie held it: heap corruption, seen as rare XMA-worker crashes i
 opened from their H.265 stand-ins and decoded on the CPU, every frame's tag found (form 0: Bink has byte-swapped the
 packet, as PGR3's), the first frame 391 ms in the emulator; no frame failed. The radio from the Opus stand-ins
 ("Disturbed-Stricken.wma: Ogg Opus, 2 channels, pre-skip 312", 247 s decoded), the menus and the race as in ryu1.
+
+## The machine copies (2026-12-04, the prompt's step 6)
+
+- The profile: Ryujinx with the shipped settings and `switch_profile_stacks = true` (`out/ryu_profile.toml`, ryuprof1,
+  720 s: the menus and the street race driven to lap 2; SMAA on, 125 frames a window; the usual errors only). Ryujinx
+  samples the emulated ARM code, so it ranks the same functions a console would, not their cost there.
+- `tools/switch_hot_bulk.py out/emu_runs/ryuprof1/rex_profile.log app/out/switch/renut --min-samples 1 --merge --write
+  app/src/cpu/hot/localized_bulk.txt`: **496 functions** (146 under 40 instructions and 50 tiny leaves left out, as the
+  guide's rule). `# out: 829F7798`: Bink's frame function (its direct call would skip the H.265 hook), as pgr3-nx's
+  `824F3188`. Bink's plane decode `829FC558` is in (it calls no hook).
+- **Two traps met.** (1) post_codegen on an already processed tree: since base port 469 its last step
+  (`tools/tail_calls.py`) leaves `REX_MUSTTAIL return sub_X(ctx, base);`, and a second run's `localize_native.py` inlined
+  that into `REX_MUSTTAIL return { ... }` (128 sites in 23 copies; neither build compiled). The fix: the generator again
+  (`tools/codegen.ps1`), then post_codegen once: 496 copies in 12 shards, 0 such sites. (2) The PC build re-runs the
+  generator and post_codegen when its stamp is stale (a hand-run codegen makes it so): run beside the Switch build, it
+  could not write `renut_pch.h` (open in the Switch compiler) and left the tree half raw. The Switch build was stopped;
+  the PC build alone regenerated it, then the Switch build alone. Both in the base hand-off (out/pgr4-for-base.md 4b).
+- **The check.** `tools/run_pc_verify.ps1`'s keys (banjo_cpu_verify, the guard on every call) took PGR4 to 3 game frames
+  in 311 s (verify1: 0 differences in 676 M calls, but only 166 copies reached, the menus never passed). Without
+  banjo_cpu_verify and with the Ryujinx guard's sampling (`banjo_hot_guard_calls = 4000`, `banjo_hot_guard_period =
+  64`; out/pc_runs/guard1, 380 s, the race driven): **465 of 496 copies reached, 9.4 M calls compared, 1 difference**:
+  `sub_822FDFE0` stored one byte 0x7F where the generated original stores 0xFF (3 passes in a row), the NaN-sign class
+  the porting prompt names (pgr3-nx's two such copies: x86's default NaN is negative, the Xenon's and the A57's
+  positive); the guard turned it off on the PC. On the Switch both forms make the positive NaN the Xenon makes, so it
+  stays in this build; pgr3-nx marked its two `off` (`822FDFE0 off ...` in the list and a fresh generation would do the
+  same here). A plain run (plainhot1, 90 s, the default guard of 64 calls a thread): 360 reached, 34,716 compared, 0
+  differences, 29.5 fps.
+- Ryujinx (ryuhot1, the new NRO with the copies in place and the shipped settings): the race as before, the usual
+  errors only, no fault.
