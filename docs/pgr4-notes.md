@@ -176,3 +176,19 @@ translator run again on those 158 with an HLSL dump (`XenosRecomp <in> <out> sha
 The 158 again with the fixed translator: 0 errors. The host reads the same table (render/vertex_format.cpp), so its
 input layouts follow. For the base: the POSITION5-6 rows and the TANGENT1 interpolator are port switches it could carry
 (off by default), as it carries pgr3-nx's NORMAL2.
+
+**The geometry shaders follow the interpolators** (2026-12-04, boot2): with TANGENT1 the vertex shaders' outputs moved
+the point coordinate and size up a register, and the host geometry shaders (`shaders/host/rectangle_list_gs.hlsl`,
+`point_sprite_gs.hlsl`, and their `_noclip` forms, which include them) still had the old list: every rectangle-list
+pipeline failed on D3D12 (8 pipelines, all with the full-screen vertex shader `38D08AC51498648C`, about 420 draws a
+second not drawn on the driver screen). `float4 tangent1 : TANGENT1` after `position2` in both structs, copied by
+`Out` and by the rectangle's fourth corner: 0 pipeline failures since. Whoever turns TANGENT1 on in a translator
+changes these two files with it (halo3-nx did the same for POSITION2).
+
+## Boot to a race on the PC (2026-12-04)
+
+boot3 (250 s, `--update_data_root` the title update, A pressed through): the intro movies, the title, a new profile
+(Select Driver), the main menu (Single Player), Catch Me If You Can's first event (Street Race, Silver), and the race
+at St Petersburg's Palace Square: the grid, the start lights, the HUD, the opponents leaving. 30 fps on the PC. The
+run-time shaders not in the cache (10: the menu and the race) are captured to `app/out/pc/shader_capture` and the next
+build takes them. Errors: `XMPGetInfo` (the music player, step 8) and `ResolvePath(\Device)` once.

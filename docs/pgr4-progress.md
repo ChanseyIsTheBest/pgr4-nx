@@ -8,3 +8,6 @@ AEST. The details and evidence are in [pgr4-notes.md](pgr4-notes.md).
 | 12-04 09:20 | The disc extracted (1,033 files), the title update #2 (`default.xexp`, `gw.xexp`, `Pgr4TitleUpdate.bin`) and Vehicle Pack 1 (93 files). |
 | 12-04 09:25 | `pgr4-nx` made from the base's files (3551a0bd, ports 1-550); the untracked build inputs copied; Katamari's layer out (pgr3-nx's strip replayed); `app/assets` a junction to the game. |
 | 12-04 09:45 | Code generation clean: 4 + 3 declared functions, pointer / gap sweeps (75 + 86), jump tables checked, setjmp / longjmp, the register diet audited (no `share_registers`). |
+| 12-04 10:20 | The first PC build: 158 shaders failed (NORMAL2, POSITION5/6, TANGENT1); the translator fixed, 0 failures. The intro movie plays through Renut. |
+| 12-04 10:30 | The front end reached (Select Driver); the rectangle-list pipelines failed on D3D12: the host geometry shaders lacked TANGENT1. Fixed. |
+| 12-04 10:40 | **A race on the PC**: menus to Catch Me If You Can's first street race, St Petersburg, the grid and the start. |
