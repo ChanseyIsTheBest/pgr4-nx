@@ -305,3 +305,19 @@ tests it (when the user allows console runs).
   `tools/pgr4_music_opus.py`. PGR4 has 13 movies (404 MB; the intro 181 MB) and 115 songs (611 MB, Music0 and Music1).
 - Left for step 7 (pgr3-nx's, not in the base copy): `input_right_stick_throttle`, the overlapped reads completed in
   the background (`pgr3_io_async_min_kb`), the PGO training's stick options.
+
+**The variant cache checked** (ryu2, 600 s, the cache on the emulator's SD): 0 draws waited for a run-time uam variant
+(179 in ryu1), 21 compiled in the background or ahead; the race 18.4 fps in the emulator against 10-11 (the waits were
+most of it). `tools/switch/nxvideo/nxvideo.c`: pgr3-nx's `keep_driver` (the nvtegra driver's static reference freed
+while a second movie held it: heap corruption, seen as rare XMA-worker crashes in PGR3), not in the base copy.
+
+## Movies and music: the files (2026-12-04)
+
+- `tools/pgr4_movies_hevc.py D:\projectgothamracing4\game D:\projectgothamracing4\media\movies_hevc --jobs 2`: 13 movies,
+  423.5 -> 186.4 MB; 12 H.265 (the intro 181.0 -> 66.8 MB, mean PSNR 41.8 dB, worst sampled frame 35.1 dB; the
+  others' means 40.1-51.0 dB), `Welcome_Career.bik` kept Bink (its H.265 91 % of the Bink video).
+- `tools/pgr4_music_opus.py ... media/music_opus96`: 115 songs, 640.2 -> 376.7 MB at 96 kbit/s.
+- A test folder of hard links, `D:\projectgothamracing4\game_media` (no extra disk): every game file, the 127 stand-ins in
+  place of their originals (game data: never committed or shared).
+- The `.baf` banks (155, 175.7 MB; the biggest `UIMusicBank.baf` 16.9 MB): Blur's format, for the web installer's
+  `.xmop` (blur-nx-installer's `lib/xmop.js`; the base plays `.xmop`).
