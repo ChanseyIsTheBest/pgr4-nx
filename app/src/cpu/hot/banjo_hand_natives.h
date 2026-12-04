@@ -4922,6 +4922,24 @@ template <class S>
 
 }  // namespace n_822C18E0
 
+// sub_828D7DB0 - Project Gotham Racing 4's XDK C runtime memcpy (the user, 2026-12-04: "Please make a native for
+// memcpy"). tools/crt_signatures.py finds it as sa2-nx's sub_827F05C0 (290 words, a unique match with bangaio-nx's,
+// nights-nx's and bejeweled3-nx's databases), the routine banjo-nx's native n_82C111C0 above was written from: the
+// same instructions (r3 stored as a doubleword at r1 - 8 first and reloaded at every return; a byte head to 8-byte
+// alignment, then 128-byte blocks / doublewords / words / bytes by the source's alignment, forward). So the same
+// native: one copy (memmove for an overlap below the destination, the forward copy's result), one card pass, the saved
+// r3 written; declined: a destination that overlaps the source above it (the forward copy smears), ranges that wrap or
+// cross the physical view, a destination over the save slot. Its key is banjo_hand_memcpy; r3 is left as the original
+// leaves it (hand.txt exact=r3), r0 and r4-r12 are the routine's scratch (banjo-nx's, sa2-nx's natives of it).
+namespace n_828D7DB0 {
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return n_82C111C0::Native(ctx, base, s);
+}
+
+}  // namespace n_828D7DB0
+
 // PGR4_NATIVES_NEXT
 
 }  // namespace banjo::hand

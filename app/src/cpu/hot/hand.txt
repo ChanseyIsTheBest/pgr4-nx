@@ -44,3 +44,6 @@
 826A50F0   # XT@82938C60, 5 [51]: the game's VMX memset; removable: a card check per store and the line loops -> one fill (banjo-nx's memset native)
 822BFEA8 exact=f8,f9,f10,f11,f12,f13,r3,r8,r9,r10   # Main XThread, 5 [16]: world-to-screen projection; user's request
 822C18E0 exact=f13,r10,v0,v7,v8,v9,v10,v11,v12,v13   # Main XThread, 4 [12]: six frustum planes of a matrix; user's request
+#
+# The user, 2026-12-04: "Please make a native for memcpy":
+828D7DB0 exact=r3   # Main XThread, 32 [276]: the XDK C runtime memcpy (sa2-nx's sub_827F05C0 by tools/crt_signatures.py); removable: byte / word / doubleword loops with a guard note and card check per store -> one copy and one card pass (banjo-nx's memcpy native, n_82C111C0)
