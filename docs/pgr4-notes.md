@@ -393,3 +393,14 @@ packet, as PGR3's), the first frame 391 ms in the emulator; no frame failed. The
   differences, 29.5 fps.
 - Ryujinx (ryuhot1, the new NRO with the copies in place and the shipped settings): the race as before, the usual
   errors only, no fault.
+
+**Geometry Wars on the Switch build (Ryujinx, ryugw1, 240 s):** a `relaunch_title.txt` naming gw.xex on the emulator's SD
+(what PGR4's loader leaves before the homebrew loader's next load, which Ryujinx cannot do): "[pgr4] starting Geometry
+Wars: Waves (gw.xex) (relaunch_title.txt: 'gw.xex')", the file removed, the title, the waves, the glow and game over at
+59 fps, no error. The relaunch itself is the console's test.
+
+## The console package (2026-12-04 14:31)
+
+`tools/package_switch.ps1 -Name pgr4_rc1`: `D:\projectgothamracing4\builds\2026-12-04_1431_pgr4_rc1` (the NRO 64.3 MB with the
+496 machine copies in place, md5 d69508f5324d28bd2c609490d51a7dfc, commit 0dd342b3; its ELF; the source snapshot; the
+tomls with pgr4.toml the play settings; the DKSH cache of the Ryujinx runs, 18.6 MB; README.txt, PACKAGE_NOTES.txt).
