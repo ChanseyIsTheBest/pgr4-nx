@@ -602,6 +602,7 @@ renut_ambient_occlusion = "Half"
 
 banjo_xma_frame_cache = false
 msaa_level = 1
+kernel_handle_lookup_striped = true
 msaa_level_docked = 4
 msaa_level_handheld = 1
 

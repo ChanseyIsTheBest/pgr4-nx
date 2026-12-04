@@ -602,6 +602,7 @@ renut_ambient_occlusion = "Half"
 
 banjo_xma_frame_cache = false
 msaa_level = 1
+kernel_handle_lookup_striped = true
 switch_perf_count_calls = false
 banjo_deko3d_variant_log = false
 

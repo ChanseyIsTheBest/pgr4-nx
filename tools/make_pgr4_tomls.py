@@ -55,6 +55,9 @@ SHIPPED = {
     'banjo_renut_stream_cache_mb': '384',
     'masseffect_io_ranges_mb': '512',
     'masseffect_io_ranges_min_kb': '128',
+    # pgr4-nx (2026-12-04, the porting prompt's step 7 k; docs/pgr4-near-exact.md): the race's handle lookups found the
+    # global lock taken 1-3 times every 10 s (2,550 lookups a second); the PC check run with it on was clean.
+    'kernel_handle_lookup_striped': 'true',
 }
 COMMENTS = {
     'banjo_renut_stream_cache_mb': ('append', (

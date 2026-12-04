@@ -1,0 +1,49 @@
+pgr4-nx: what to test on the console, and how to make a profile
+=================================================================
+
+This is the port's first console package. Everything in it was checked on the PC and in Ryujinx (the emulator), never
+on a Switch. What the emulator cannot show is the console's own: the speed, the H.265 movies on NVDEC, the four-core
+layout, the SD card's reads. README.txt has the SD layout and the tomls.
+
+Setting up
+----------
+1. Copy COPY_TO_SD_switch_pgr4-nx/ to sdmc:/switch/pgr4-nx/ (or use the web installer's zip, which makes the same).
+2. game_root/: your extracted disc, with title update 2's default.xexp and gw.xexp beside default.xex and gw.xex.
+   update/: Pgr4TitleUpdate.bin from the same update package. dlc/: your DLC packages as they are (optional).
+3. Start pgr4-nx from the homebrew menu (title override, full RAM: hold R on a game).
+
+What to test (in this order)
+----------------------------
+- The start: the logos, the intro movie, the title, a new profile (the nationality screen shows the driver), the main
+  menu. The first start compiles shader variants the cache lacks: a hitch here and there in the first race is expected;
+  the second run of the same race should have none.
+- A race: Single Player, Catch Me If You Can, the first street race (St Petersburg). Drive a lap. The HUD, the crowds,
+  the motion blur, the music (the radio's songs) and the engine sounds. The frame rate is the game's own 30 at best.
+- Another city and the weather: anything wrong in a place the port has not been tested (only St Petersburg was).
+- The garage and the arcade machine: Geometry Wars: Waves. Starting it relaunches the program into Geometry Wars
+  (the homebrew loader's next load: the emulator cannot do this, so this is its first test); "Return to PGR4" in its
+  menu (left stick, then Yes) relaunches into PGR4.
+- The DLC: Vehicle Pack 1's cars in the car selection, if you put the package in dlc/.
+- Sleep and wake, and docked / handheld: the picture follows (720 lines both ways, shown at 1080 docked).
+
+If something goes wrong
+-----------------------
+- A crash: sdmc:/switch/rex_crash.log (it is always written; rex_stderr.log beside it). Send them with what was
+  on screen.
+- A wrong picture: a photo or a screenshot of it, and where. Copy configs/renut.toml over pgr4.toml and play to the
+  same place: the log (logs/renut_*.log) says which shaders and draws ran.
+
+Making a console profile
+------------------------
+1. Copy configs/renut.toml over pgr4.toml (the log and the profiler on: switch_profile_stacks = true samples every
+   thread's code).
+2. Play the scene to measure for a few minutes (a race in a city, the car moving).
+3. Send back sdmc:/switch/pgr4-nx/logs/renut_*.log and sdmc:/switch/rex_profile.log (and banjo_profiler.log). The ELF in this package (pgr4-nx.elf) and
+   the source snapshot (source_<commit>.tgz) map the profile to functions and source lines.
+4. For an in-run A/B: configs/renut_ab.toml over pgr4.toml (30 s halves, target 1 the do-nothing control).
+
+Copy configs/renut_play.toml back over pgr4.toml to play without the log.
+
+The options that change the picture (your decision, each one key from renut.toml): configs/renut_msaa4_docked.toml,
+configs/renut_a2c_dither.toml (the LOD-fade fix PGR3 took at your word; PGR4 fades its models the same way),
+configs/renut_1080_docked.toml, configs/renut_dynamic.toml.

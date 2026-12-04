@@ -69,5 +69,5 @@ Profiling
 ---------
 The ELF (pgr4-nx.elf) and the source snapshot (source_<commit>.tgz) are the ones this NRO was built from: a console
 profile maps to source lines with them. To make one: copy configs/renut.toml over pgr4.toml (switch_profile_stacks
-= true samples every thread's code), play, and send back sdmc:/switch/pgr4-nx/logs/ (renut_*.log and
-rex/rex_profile.log). PACKAGE_NOTES.txt says what to test.
+= true samples every thread's code), play, and send back sdmc:/switch/pgr4-nx/logs/renut_*.log and
+sdmc:/switch/rex_profile.log. PACKAGE_NOTES.txt says what to test.
