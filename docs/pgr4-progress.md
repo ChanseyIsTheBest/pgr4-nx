@@ -14,3 +14,4 @@ AEST. The details and evidence are in [pgr4-notes.md](pgr4-notes.md).
 | 12-04 10:55 | Driven race on the PC (throttle held): three laps, the music and sound playing, no draws lost. Step 1 (boot to gameplay on the PC) done. |
 | 12-04 11:30 | Geometry Wars: Waves generated (4,724 functions; 2 thunk targets, setjmp / longjmp, sweeps 19 + 40); 312 of PGR4's hooks twinned in gw.xex (same XDK), its SetBlendState bound; `src/pgr4_title.cpp` chooses the executable. |
 | 12-04 12:00 | **Geometry Wars: Waves runs on the PC** (title, menus, waves, game over at 58 fps) after three fixes: two Katamari data addresses Renut still used (one written into PGR4's memory), gw's D3DVertexShader_Bind bound, the automatic front buffer. |
+| 12-04 12:25 | The arcade round trip on the PC both ways (gw.xex's "Return to PGR4" relaunches PGR4; a relaunch naming gw.xex starts Geometry Wars). Step 2 (gw.xex) done on the PC. |

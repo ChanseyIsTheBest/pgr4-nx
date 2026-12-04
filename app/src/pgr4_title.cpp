@@ -88,6 +88,10 @@ Title Decide() {
       title = Title::kGame;
       why += "; --pgr4_geometry_wars=false: the game again (the fail-safe)";
     }
+    // pgr4-nx (2026-12-04): Geometry Wars: Waves imports no XamLoaderGetLaunchData, so PGR4's byte for it (relaunch.bin)
+    // would stay beside the program (the PC's gwtrip3) until the next XamLoaderLaunchTitle: removed here.
+    if (title == Title::kGeometryWars)
+      std::remove((rex::filesystem::GetExecutableFolder() / "relaunch.bin").string().c_str());
   } else if (CommandLineAsksForGeometryWars()) {
     title = Title::kGeometryWars;
     why = "--pgr4_title=gw";

@@ -261,3 +261,12 @@ The PC runs, each fix with the run that showed it:
 
 The renderer library (`banjo_renut_gpu`) now gets line tables on the PC (`-gline-tables-only -gcodeview`, debug info
 only), so a crash in it names its line; gw2's named only the function.
+
+**The arcade machine's round trip on the PC:** gwtrip2: gw.xex's menu, "Return to PGR4", "Yes" (the dialog defaults
+to "No"; its menus take the left stick): `XamLoaderLaunchTitle 'GAME:\default.xex', 2 bytes of launch data`, "'default.xex'
+is carried by this program: starting it again", the new process loaded default.xex and its patch and played its
+logos. gwtrip3 / gwtrip4: `relaunch_title.txt` naming gw.xex and PGR4's launch byte ('2') beside the program (what
+PGR4's `sub_825CC2B8` leaves through the loader): Geometry Wars started. gw.xex imports no XamLoaderGetLaunchData, so
+the byte stayed in `relaunch.bin`; `src/pgr4_title.cpp` now removes it when it starts Geometry Wars (gwtrip4: gone).
+The Switch's relaunch is the homebrew loader's next load (port 205's): Ryujinx starts NROs without it, so the console
+tests it (when the user allows console runs).
