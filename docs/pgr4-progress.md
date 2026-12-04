@@ -11,3 +11,4 @@ AEST. The details and evidence are in [pgr4-notes.md](pgr4-notes.md).
 | 12-04 10:20 | The first PC build: 158 shaders failed (NORMAL2, POSITION5/6, TANGENT1); the translator fixed, 0 failures. The intro movie plays through Renut. |
 | 12-04 10:30 | The front end reached (Select Driver); the rectangle-list pipelines failed on D3D12: the host geometry shaders lacked TANGENT1. Fixed. |
 | 12-04 10:40 | **A race on the PC**: menus to Catch Me If You Can's first street race, St Petersburg, the grid and the start. |
+| 12-04 10:55 | Driven race on the PC (throttle held): three laps, the music and sound playing, no draws lost. Step 1 (boot to gameplay on the PC) done. |

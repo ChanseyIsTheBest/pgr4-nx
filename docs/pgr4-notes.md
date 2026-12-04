@@ -192,3 +192,10 @@ boot3 (250 s, `--update_data_root` the title update, A pressed through): the int
 at St Petersburg's Palace Square: the grid, the start lights, the HUD, the opponents leaving. 30 fps on the PC. The
 run-time shaders not in the cache (10: the menu and the race) are captured to `app/out/pc/shader_capture` and the next
 build takes them. Errors: `XMPGetInfo` (the music player, step 8) and `ResolvePath(\Device)` once.
+
+race1 (340 s, the right trigger held from 170 s, no steering): the race started and the car went round on the walls
+to lap 3 of 4 before it stuck against a barrier; the lap timer, the kudos, the gears, the speed, the crowds, the
+motion blur. 0 pipeline failures, 0 shaders missing from the cache (the 10 boot3 captured are in), 0 draws not
+drawn. The PC's race: the GPU 8.8 ms a frame on average, the render thread 6.5 ms. The music plays through XMP
+(`Music0\NatachaAtlas-Bathaddak.wma`, song 1 of 4) and the sound through SDL with no missing frames. `XMPGetInfo` is
+unimplemented (twice, at the front end): step 8.
