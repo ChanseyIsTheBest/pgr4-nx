@@ -374,6 +374,9 @@ REXCVAR_DEFINE_BOOL(pgr4_hand_project, true, "PGR4/Enhancements",
 REXCVAR_DEFINE_BOOL(pgr4_hand_frustum_build, true, "PGR4/Enhancements",
                     "Hand-written native of the frustum planes of a matrix")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_word_copy, true, "PGR4/Enhancements",
+                    "Hand-written native of the small C runtime memcpy (Blur's native of the same routine)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Port 438 (2026-11-30; Theft4-NX's theft4_merged_loads_verify, its U31 c2a5bf5): the PC test of the copies' merged
 // vector loads (tools/localize_native.py, merge_vector_loads; cpu/hot/banjo_merged_loads.h, Check). The guard compares a
@@ -418,7 +421,7 @@ constexpr const char* kNames[kNatives] = {"memcpy", "memset", "constant writers"
                                           "six-plane test", "twelve-plane test", "record update A",
                                           "record update B", "unaligned matrix product", "distance constraints",
                                           "table refresh", "1 KB vector add", "constraint solver", "1 KB multiply-add",
-                                          "shader constant writers", "unaligned transpose", "one-pole audio filter", "tree iterator step", "matrix w-column copy", "texture filter setters", "VMX memset", "screen projection", "frustum build"};
+                                          "shader constant writers", "unaligned transpose", "one-pole audio filter", "tree iterator step", "matrix w-column copy", "texture filter setters", "VMX memset", "screen projection", "frustum build", "small memcpy"};
 constexpr const char* kKeys[kNatives] = {"banjo_hand_memcpy", "banjo_hand_memset", "banjo_hand_constants",
                                          "banjo_hand_state_flush", "banjo_hand_audio_filter",
                                          "banjo_hand_xaudio_mix", "katamari_hand_matrix_copy",
@@ -431,7 +434,7 @@ constexpr const char* kKeys[kNatives] = {"banjo_hand_memcpy", "banjo_hand_memset
                                          "pgr4_hand_records_a", "pgr4_hand_records_b", "pgr4_hand_matrix_unaligned",
                                          "pgr4_hand_vector_estimates", "pgr4_hand_bit_tables", "pgr4_hand_vector_add_1k",
                                          "pgr4_hand_constraints", "pgr4_hand_vector_madd_1k", "pgr4_hand_constants",
-                                         "pgr4_hand_transpose", "pgr4_hand_audio_filter", "pgr4_hand_tree_next", "pgr4_hand_matrix_convert", "pgr4_hand_sampler", "pgr4_hand_memset", "pgr4_hand_project", "pgr4_hand_frustum_build"};
+                                         "pgr4_hand_transpose", "pgr4_hand_audio_filter", "pgr4_hand_tree_next", "pgr4_hand_matrix_convert", "pgr4_hand_sampler", "pgr4_hand_memset", "pgr4_hand_project", "pgr4_hand_frustum_build", "pgr4_hand_word_copy"};
 bool Own(uint32_t which) {
   return which == kMemcpy           ? bool(REXCVAR_GET(banjo_hand_memcpy))
          : which == kMemset         ? bool(REXCVAR_GET(banjo_hand_memset))
@@ -479,6 +482,7 @@ bool Own(uint32_t which) {
          : which == kP4Memset       ? bool(REXCVAR_GET(pgr4_hand_memset))
          : which == kP4Project      ? bool(REXCVAR_GET(pgr4_hand_project))
          : which == kP4FrustumBuild ? bool(REXCVAR_GET(pgr4_hand_frustum_build))
+         : which == kP4WordCopy     ? bool(REXCVAR_GET(pgr4_hand_word_copy))
                                     : bool(REXCVAR_GET(katamari_hand_vec4_update));
 }
 // banjo_hot_count: calls by size, bucket 0 = size 0, bucket k = sizes [2^(k-1), 2^k).

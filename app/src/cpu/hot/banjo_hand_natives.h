@@ -121,7 +121,8 @@ enum : uint32_t {
   kP4Memset = 44,        // sub_826A50F0: the game's VMX memset
   kP4Project = 45,       // sub_822BFEA8: world to screen
   kP4FrustumBuild = 46,  // sub_822C18E0: six frustum planes of a matrix
-  kNatives = 47
+  kP4WordCopy = 47,      // sub_828D8238: the small C runtime memcpy (blur-nx's n_82954218)
+  kNatives = 48
 };
 extern uint8_t g_state[kNatives];
 uint8_t Init(uint32_t which);
@@ -4939,6 +4940,97 @@ template <class S>
 }
 
 }  // namespace n_828D7DB0
+
+// The user, 2026-12-04: "See if you can reuse any natives from n and b or other ports". Every other port's hand.txt
+// functions signed in its own image the way tools/crt_signatures.py signs (185 functions of 24 ports) and looked for in
+// PGR4's: five matches besides the memcpy above. Two are wired here; the memset sub_828D8CA0 (blur-nx's sub_82953880)
+// already has PGR4's own native (kP4Fill); not reused: katamari-nx's sine (the same 63 words as sub_826D8988, but its
+// native reads Katamari's constant addresses; 0 console samples here) and Peggle's _stricmp / strstr natives (another
+// native system; 4 and 0 samples).
+
+// sub_828D8238 - memcpy(r3 = dst, r4 = src, r5 = n), the C runtime's small forward copy: bytes until dst is
+// word-aligned (at most n), then words (lwz / stw, or four lbz merged by rlwimi when the source is not word-aligned),
+// the last 0-3 bytes. blur-nx's sub_82954218 (a unique 42-word match), so its native (blur_hand_natives_crt.h): the
+// host's moves (the overlapping 16/8/4/2-byte forms up to 128 bytes, memmove above, out of line), one range check and
+// one card range a call. Profiles: 129 console samples of its own (localized_bulk.txt), and inlined in the copies of
+// sub_82806450 (147 samples, 5 calls) and sub_826A4B88 (78, 1 call) on XT@827FF688.
+// Registers: r4 = src + n, r6 = dst + n, r5 = n - the head bytes; with any words: r7 = the last word (big-endian, its
+// upper word zero), and when the source after the head is not word-aligned r8 / r9 / r10 = that word's bytes 2 / 1 / 0.
+// A forward copy is a memmove unless dst lies inside (src, src + n) (then it repeats what it already copied): declined.
+// Declined too: n >= 2^31, ranges that wrap 4 GB or cross the physical-view boundary.
+namespace pgr4_crt {
+// Above 128 bytes, out of line: many copies inline the native.
+[[gnu::noinline]] inline void MoveLarge(uint8_t* d, const uint8_t* s, uint32_t n) { std::memmove(d, s, n); }
+}  // namespace pgr4_crt
+
+namespace n_828D8238 {
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
+  if (!katamari::KOn(kP4WordCopy)) [[unlikely]] return false;
+  const uint64_t d64 = ctx.r3.u64, s64 = ctx.r4.u64, n64 = ctx.r5.u64;
+  if (n64 >= 0x80000000ull) [[unlikely]] return false;
+  const uint32_t d = uint32_t(d64), src = uint32_t(s64), n = uint32_t(n64);
+  if (n != 0) {
+    if (!detail::Straight(d, n) || !detail::Straight(src, n)) [[unlikely]] return false;
+    if (uint32_t(d - src) - 1u < n - 1u) [[unlikely]] return false;  // src < d < src + n: a forward smear
+  }
+  const uint32_t mis = d & 3u;
+  const uint32_t head = mis ? (n < 4u - mis ? n : 4u - mis) : 0u;
+  const uint32_t words = (n - head) >> 2;
+  s.Hand(kP4WordCopy, n);
+  // The last word's source bytes, read before the copy (the copy may overwrite them when dst < src).
+  uint32_t last = 0;
+  if (words != 0) {
+    const uint8_t* q = ::banjo::hot::Raw(base, src + head + 4u * (words - 1u));
+    last = uint32_t(q[0]) << 24 | uint32_t(q[1]) << 16 | uint32_t(q[2]) << 8 | uint32_t(q[3]);
+  }
+  if (n != 0) {
+    if (!s.Note(d, n)) [[unlikely]] return true;
+    ::banjo::hot::Card(base, d, n);
+    uint8_t* dp = ::banjo::hot::Raw(base, d);
+    const uint8_t* sp = ::banjo::hot::Raw(base, src);
+    if (n <= 64u)
+      detail::CopySmall(dp, sp, n);
+    else if (n <= 128u)
+      detail::CopyMedium(dp, sp, n);
+    else
+      pgr4_crt::MoveLarge(dp, sp, n);
+  }
+  ctx.r4.u64 = s64 + n64;
+  ctx.r5.u64 = n64 - head;
+  ctx.r6.u64 = d64 + n64;
+  if (words != 0) {
+    ctx.r7.u64 = last;
+    if ((src + head) & 3u) {
+      ctx.r8.u64 = (last >> 8) & 0xFFu;
+      ctx.r9.u64 = (last >> 16) & 0xFFu;
+      ctx.r10.u64 = last >> 24;
+    }
+  }
+  return true;
+}
+
+}  // namespace n_828D8238
+
+// sub_828DB5F0 - the XDK C runtime's memmove (r3 = dst, r4 = src, r5 = n, r3 returned): bangaio-nx's sub_82424250 and
+// sa2-nx's sub_827EF8B0 (a unique 47-word match). The original: `cmpw cr0,r3,r4; beqlr` (dst == src: nothing, not
+// even a store), `bge` to its own backward byte / word copy (dst > src, SIGNED), else a tail call of the memcpy
+// sub_828D7DB0 with the same r1 (so memcpy's `std r3,-8(r1)` is in the same slot). So bangaio-nx's native: equal returns
+// at once; signed dst < src is the memcpy native exactly (its declines run the generated copy, which tail-calls memcpy
+// as the original does); every other call is DECLINED (the backward copy's own order). Key banjo_hand_memcpy (as there).
+namespace n_828DB5F0 {
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  if (!On(kMemcpy)) [[unlikely]] return false;
+  const int32_t dst = ctx.r3.s32, src = ctx.r4.s32;
+  if (dst == src) return true;
+  if (dst > src) return false;
+  return n_82C111C0::Native(ctx, base, s);
+}
+
+}  // namespace n_828DB5F0
 
 // PGR4_NATIVES_NEXT
 

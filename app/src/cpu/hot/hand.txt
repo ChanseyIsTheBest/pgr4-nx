@@ -47,3 +47,8 @@
 #
 # The user, 2026-12-04: "Please make a native for memcpy":
 828D7DB0 exact=r3   # Main XThread, 32 [276]: the XDK C runtime memcpy (sa2-nx's sub_827F05C0 by tools/crt_signatures.py); removable: byte / word / doubleword loops with a guard note and card check per store -> one copy and one card pass (banjo-nx's memcpy native, n_82C111C0)
+#
+# The user, 2026-12-04: "See if you can reuse any natives from n and b or other ports" (the other ports' hand.txt
+# functions signed in their images and found in PGR4's; banjo_hand_natives.h, above n_828D8238, says which and why):
+828D8238 exact=r4,r5,r6,r7,r8,r9,r10   # XT@827FF688: the C runtime's small memcpy, 129 console samples [localized_bulk] and inlined in sub_82806450 (147) / sub_826A4B88 (78); removable: a byte swap, bounds check and card per byte / word store -> one copy and one card range (blur-nx's native of the same 42 words, n_82954218)
+828DB5F0 exact=r3   # the XDK C runtime memmove (bangaio-nx's sub_82424250, sa2-nx's sub_827EF8B0); 4 caller samples; dst < src goes to the memcpy native (bangaio-nx's native)
