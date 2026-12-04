@@ -270,3 +270,38 @@ PGR4's `sub_825CC2B8` leaves through the loader): Geometry Wars started. gw.xex 
 the byte stayed in `relaunch.bin`; `src/pgr4_title.cpp` now removes it when it starts Geometry Wars (gwtrip4: gone).
 The Switch's relaunch is the homebrew loader's next load (port 205's): Ryujinx starts NROs without it, so the console
 tests it (when the user allows console runs).
+
+## The Switch build and Ryujinx (2026-12-04)
+
+- The shader package (`tools/switch_shaders.ps1` on `out/renut_shader_dump`: the image's 980 containers and the PC
+  runs' captures, 1,004): **1,004 of 1,004 compile** (368 vertex, 636 pixel). PGR3's fall-through blow-up does not
+  happen here: the largest GLSL is 186 KB (`-Original`, measured before uam), against PGR3's 33 over 300 KB; its hash
+  list (`tools/pgr3_no_fallthrough_hashes.txt`) matches none of PGR4's shaders.
+- The NRO: `tools/build_switch.bat`, 63.2 MB, Geometry Wars' tree in it.
+- Ryujinx: the port's own data folder `D:\New folder\ryu-data\pgr4` (from renut-ultimate's; `game_root` and `update`
+  are junctions to the game and the title update), `tools/run_ryujinx.ps1` pointed at it, `out/ryu_test.toml`
+  (captures every 15 s, the PC's presses later, the verify keys). **ryu1 (600 s): the logos, the intro, a new profile
+  (the nationality screen with the driver model), the main menu, Catch Me If You Can's first street race at St
+  Petersburg, the car driven to lap 2**, the HUD, the crowds. 10-11 fps in the emulator (its render thread 90 ms a
+  frame: the emulator's CPU). Errors: only `XMPGetInfo` (twice) and `ResolvePath(\Device)`. 179 draws waited for a
+  run-time uam variant ("BLOCKING"): the DKSH variant cache from the run (`tools/deko3d_variant_cache.py --generic
+  --list <the SD's pipeline_list.bin> --runtime-log <the run's log> --merge <the SD's deko3d_shaders.bin>`, pgr3-nx's /
+  katamari-nx's recipe): 3,519 variants, 18.1 MB, 0 failed (`out/variant_cache/deko3d_shaders.bin`).
+- `src/renut_app.h`: an `update` folder beside the NRO / exe is the update data root when none is given (PGR4 opens
+  `UPDATE:\Pgr4TitleUpdate.bin`), as `game_root` is the game's.
+
+## Movies and music: the code (2026-12-04)
+
+- **The movies' player**: pgr3-nx's Bink H.265 hook (`app/src/cpu/pgr4_bink_hevc.cpp`, credit pgr3-nx, kameo-nx,
+  blur-nx, rr6-nx, culdcept-nx) at PGR4's addresses: the video decode `sub_829FE458` (127 instructions, `stw r11,20(r31)`
+  and the four plane decodes `sub_829FC558` where PGR3's are), its caller `sub_829F7798` (to stay out of any bulk
+  machine copy). Keys `pgr4_hevc_*` (`pgr4_hevc_nvdec = false` for Ryujinx, which has no H.265 NVDEC).
+- From pgr3-nx's SDK, not in the base copy this tree started from: the movie file's id kept across its opens
+  (`sfd_hevc.cpp`: PGR3's menus' movies went wrong on a second visit) and the XMA decoder's crash fix (`xma_context.cpp`,
+  `rex/audio/xma/context.h`: FFmpeg's frame released right after its samples are copied, the packet buffer one byte
+  larger; twice in about 55 PGR3 console runs).
+- The base already plays Ogg Opus stand-ins of XMP songs (`sdk/src/audio/wma_player.cpp`, pgr3-nx's).
+- Tools: `tools/pgr4_movies_hevc.py` (pgr3-nx's; `tools/bik_hevc_pack.py`, out/zxcb_pack.exe) and
+  `tools/pgr4_music_opus.py`. PGR4 has 13 movies (404 MB; the intro 181 MB) and 115 songs (611 MB, Music0 and Music1).
+- Left for step 7 (pgr3-nx's, not in the base copy): `input_right_stick_throttle`, the overlapped reads completed in
+  the background (`pgr3_io_async_min_kb`), the PGO training's stick options.

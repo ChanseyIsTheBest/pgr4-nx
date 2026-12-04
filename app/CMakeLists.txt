@@ -220,6 +220,7 @@ set(RENUT_SOURCES
     src/main.cpp
     src/build_stamp.cpp  # port 193: the build stamp, the first line of every log (cmake/build_stamp.cmake)
     src/pgr4_title.cpp  # pgr4-nx (2026-12-04, pgr3-nx's): which of the disc's two executables runs (default.xex, gw.xex)
+    src/cpu/pgr4_bink_hevc.cpp  # pgr4-nx (2026-12-04, pgr3-nx's): the H.265 movies through Bink's video decode
     src/katamari_keys.cpp
     src/game_menu.cpp  # blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R on the Switch, F8 on the PC)
     src/gamer_picture.cpp  # pokersmash-nx (2026-11-25): the gamer picture from a Switch user's icon (keys off here)
