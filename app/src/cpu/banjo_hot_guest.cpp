@@ -300,6 +300,81 @@ REXCVAR_DEFINE_BOOL(katamari_hand_translate_multiply, true, "Katamari/Enhancemen
                     "checked by the guards of the hooks that contain it")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// pgr4-nx (2026-12-04, the user: "I want 15 natives on the game threads"): Project Gotham Racing 4's hand-written
+// natives (cpu/hot/banjo_hand_natives.h, the end; hot/hand.txt has each one's console evidence). Each declines (the
+// generated copy runs) on any input it does not handle as the original does; false: the generated copy always. Each is
+// checked by the guards of the hooks whose copies contain it.
+REXCVAR_DEFINE_BOOL(pgr4_hand_fill, true, "PGR4/Enhancements",
+                    "Hand-written native of the byte fill (one fill and one card pass)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_zero_blocks, true, "PGR4/Enhancements",
+                    "Hand-written native of the 1 KB block clear (one clear of all its dcbz128 lines)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_copy_1k, true, "PGR4/Enhancements",
+                    "Hand-written native of the 1 KB copy (its eight dcbz, then one copy)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_audio_deinterleave, true, "PGR4/Enhancements",
+                    "Hand-written native of the audio deinterleave with a gain ramp")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_planes6, true, "PGR4/Enhancements",
+                    "Hand-written native of the six-plane test")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_planes12, true, "PGR4/Enhancements",
+                    "Hand-written native of the twelve-plane test")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_records_a, true, "PGR4/Enhancements",
+                    "Hand-written native of the 112-byte record update")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_records_b, true, "PGR4/Enhancements",
+                    "Hand-written native of the 112-byte record update")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_matrix_unaligned, true, "PGR4/Enhancements",
+                    "Hand-written native of the unaligned 4x4 matrix product")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_vector_estimates, true, "PGR4/Enhancements",
+                    "Hand-written native of the distance constraints (vrsqrtefp / vrefp)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_bit_tables, true, "PGR4/Enhancements",
+                    "Hand-written native of the per-slot table refresh")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_vector_add_1k, true, "PGR4/Enhancements",
+                    "Hand-written native of the 1 KB vector add (one pass, its dcbz as the original's)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_constraints, true, "PGR4/Enhancements",
+                    "Hand-written native of the constraint solver")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_vector_madd_1k, true, "PGR4/Enhancements",
+                    "Hand-written native of the 1 KB vector multiply-add (one pass, its dcbz as the original's)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_constants, true, "PGR4/Enhancements",
+                    "Hand-written native of Direct3D's two shader float-constant writers (the banjo constants native)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(pgr4_hand_transpose, true, "PGR4/Enhancements",
+                    "Hand-written native of the unaligned 4x4 transpose")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_audio_filter, true, "PGR4/Enhancements",
+                    "Hand-written native of the one-pole audio filter")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_tree_next, true, "PGR4/Enhancements",
+                    "Hand-written native of the red-black tree iterator step")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_matrix_convert, true, "PGR4/Enhancements",
+                    "Hand-written native of the 4x4 copy with its w column made (0, 0, 0, 1)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_sampler, true, "PGR4/Enhancements",
+                    "Hand-written native of a texture stage's two filter setters")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_memset, true, "PGR4/Enhancements",
+                    "Hand-written native of the game's VMX memset")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_project, true, "PGR4/Enhancements",
+                    "Hand-written native of the world-to-screen projection")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_frustum_build, true, "PGR4/Enhancements",
+                    "Hand-written native of the frustum planes of a matrix")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 // Port 438 (2026-11-30; Theft4-NX's theft4_merged_loads_verify, its U31 c2a5bf5): the PC test of the copies' merged
 // vector loads (tools/localize_native.py, merge_vector_loads; cpu/hot/banjo_merged_loads.h, Check). The guard compares a
 // copy only when it does not reach a call outside itself; this compares every merged load the run makes. Only in a
@@ -337,14 +412,26 @@ constexpr const char* kNames[kNatives] = {"memcpy", "memset", "constant writers"
                                           "XAudio voice filter", "XAudio channel mix", "matrix copy",
                                           "matrix multiplies", "translation matrix", "identity matrix",
                                           "matrix comparison", "word copy", "string hash",
-                                          "4-float parameter set", "matrix product", "four-vector set", "sphere-in-box test", "vector rotation", "point transform", "body integration", "sine", "transform chain", "box test", "translate and multiply"};
+                                          "4-float parameter set", "matrix product", "four-vector set", "sphere-in-box test", "vector rotation", "point transform", "body integration", "sine", "transform chain", "box test", "translate and multiply",
+                                          // pgr4-nx (2026-12-04): Project Gotham Racing 4's natives
+                                          "byte fill", "1 KB block clear", "1 KB copy", "audio deinterleave",
+                                          "six-plane test", "twelve-plane test", "record update A",
+                                          "record update B", "unaligned matrix product", "distance constraints",
+                                          "table refresh", "1 KB vector add", "constraint solver", "1 KB multiply-add",
+                                          "shader constant writers", "unaligned transpose", "one-pole audio filter", "tree iterator step", "matrix w-column copy", "texture filter setters", "VMX memset", "screen projection", "frustum build"};
 constexpr const char* kKeys[kNatives] = {"banjo_hand_memcpy", "banjo_hand_memset", "banjo_hand_constants",
                                          "banjo_hand_state_flush", "banjo_hand_audio_filter",
                                          "banjo_hand_xaudio_mix", "katamari_hand_matrix_copy",
                                          "katamari_hand_matrix_multiply", "katamari_hand_matrix_translation",
                                          "katamari_hand_matrix_identity", "katamari_hand_matrix_compare",
                                          "katamari_hand_copy_words", "katamari_hand_string_hash",
-                                         "katamari_hand_vec4_update", "katamari_hand_matrix_product", "katamari_hand_vector_set", "katamari_hand_sphere_box", "katamari_hand_rotate_vectors", "katamari_hand_transform_points", "katamari_hand_integrate", "katamari_hand_sine", "katamari_hand_transform_chain", "katamari_hand_box_test", "katamari_hand_translate_multiply"};
+                                         "katamari_hand_vec4_update", "katamari_hand_matrix_product", "katamari_hand_vector_set", "katamari_hand_sphere_box", "katamari_hand_rotate_vectors", "katamari_hand_transform_points", "katamari_hand_integrate", "katamari_hand_sine", "katamari_hand_transform_chain", "katamari_hand_box_test", "katamari_hand_translate_multiply",
+                                         "pgr4_hand_fill", "pgr4_hand_zero_blocks", "pgr4_hand_copy_1k",
+                                         "pgr4_hand_audio_deinterleave", "pgr4_hand_planes6", "pgr4_hand_planes12",
+                                         "pgr4_hand_records_a", "pgr4_hand_records_b", "pgr4_hand_matrix_unaligned",
+                                         "pgr4_hand_vector_estimates", "pgr4_hand_bit_tables", "pgr4_hand_vector_add_1k",
+                                         "pgr4_hand_constraints", "pgr4_hand_vector_madd_1k", "pgr4_hand_constants",
+                                         "pgr4_hand_transpose", "pgr4_hand_audio_filter", "pgr4_hand_tree_next", "pgr4_hand_matrix_convert", "pgr4_hand_sampler", "pgr4_hand_memset", "pgr4_hand_project", "pgr4_hand_frustum_build"};
 bool Own(uint32_t which) {
   return which == kMemcpy           ? bool(REXCVAR_GET(banjo_hand_memcpy))
          : which == kMemset         ? bool(REXCVAR_GET(banjo_hand_memset))
@@ -369,6 +456,29 @@ bool Own(uint32_t which) {
          : which == kXformChain     ? bool(REXCVAR_GET(katamari_hand_transform_chain))
          : which == kBoxTest        ? bool(REXCVAR_GET(katamari_hand_box_test))
          : which == kXlateMul       ? bool(REXCVAR_GET(katamari_hand_translate_multiply))
+         : which == kP4Fill         ? bool(REXCVAR_GET(pgr4_hand_fill))
+         : which == kP4ZeroBlocks   ? bool(REXCVAR_GET(pgr4_hand_zero_blocks))
+         : which == kP4Copy1K       ? bool(REXCVAR_GET(pgr4_hand_copy_1k))
+         : which == kP4Deinterleave ? bool(REXCVAR_GET(pgr4_hand_audio_deinterleave))
+         : which == kP4Planes6      ? bool(REXCVAR_GET(pgr4_hand_planes6))
+         : which == kP4Planes12     ? bool(REXCVAR_GET(pgr4_hand_planes12))
+         : which == kP4ParticlesA   ? bool(REXCVAR_GET(pgr4_hand_records_a))
+         : which == kP4ParticlesB   ? bool(REXCVAR_GET(pgr4_hand_records_b))
+         : which == kP4MatUnaligned ? bool(REXCVAR_GET(pgr4_hand_matrix_unaligned))
+         : which == kP4VecEstimates ? bool(REXCVAR_GET(pgr4_hand_vector_estimates))
+         : which == kP4BitTables    ? bool(REXCVAR_GET(pgr4_hand_bit_tables))
+         : which == kP4VecAdd1K    ? bool(REXCVAR_GET(pgr4_hand_vector_add_1k))
+         : which == kP4Constraints  ? bool(REXCVAR_GET(pgr4_hand_constraints))
+         : which == kP4VecMadd1K     ? bool(REXCVAR_GET(pgr4_hand_vector_madd_1k))
+         : which == kP4Constants     ? bool(REXCVAR_GET(pgr4_hand_constants))
+         : which == kP4Transpose    ? bool(REXCVAR_GET(pgr4_hand_transpose))
+         : which == kP4Filter       ? bool(REXCVAR_GET(pgr4_hand_audio_filter))
+         : which == kP4TreeNext     ? bool(REXCVAR_GET(pgr4_hand_tree_next))
+         : which == kP4MatConvert   ? bool(REXCVAR_GET(pgr4_hand_matrix_convert))
+         : which == kP4Sampler      ? bool(REXCVAR_GET(pgr4_hand_sampler))
+         : which == kP4Memset       ? bool(REXCVAR_GET(pgr4_hand_memset))
+         : which == kP4Project      ? bool(REXCVAR_GET(pgr4_hand_project))
+         : which == kP4FrustumBuild ? bool(REXCVAR_GET(pgr4_hand_frustum_build))
                                     : bool(REXCVAR_GET(katamari_hand_vec4_update));
 }
 // banjo_hot_count: calls by size, bucket 0 = size 0, bucket k = sizes [2^(k-1), 2^k).

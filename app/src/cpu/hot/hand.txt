@@ -4,5 +4,43 @@
 #
 #   <address or generated name> [id=<namespace suffix>] [exact=<registers>]
 #
-# Empty: a hand-written native needs console profile data past the guide's gate (docs/optimising-functions.md, "The
-# gate"); a PC or Ryujinx profile never qualifies. Katamari's natives were removed from this list.
+# Katamari's natives were removed from this list.
+#
+# pgr4-nx (2026-12-04): the user's "I want 15 natives on the game threads", then "write another 10". Chosen from the two
+# console profiles of build 6610b33bd6 (out/console_logs/2026-12-04_run1: the front end and Shanghai at night, three
+# cores; _run2: the front end and Tokyo at night, four cores; stock clocks): the hottest leaf functions (no guest call)
+# of the game threads. The guide's gate (docs/optimising-functions.md, "The gate") was put to the user first: 4 of the
+# candidates showed a cost a rewrite removes, and the user chose all 25 anyway ("Write 15 anyway"). Each comment says
+# which: "removable" (what the samples showed), or "user's request" (the rewrite keeps the copy's work). Samples are the
+# function's own in those two profiles (its header's count from earlier profiles in brackets). exact= names every
+# register each native leaves as its copy does (all those the copy writes back), so the guard compares them all; the
+# memset and the constant writers leave their scratch out, as banjo-nx's natives of the same routines.
+#
+# The first 15:
+828D8CA0 exact=r4,r5,r6   # XT@8291DA20, 27 [427]: byte fill; removable: a card check per byte / word store, byte and word loops -> one fill and one card pass
+8280F230 exact=r9,r10   # XT@827FF688, 49: 1 KB block clears; removable: eight dcbz128 a block with the base and counter stored to and reloaded from the stack -> one clear
+827FF840 exact=r3,r4,r6,r7,r8,r9,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # XT@827FF688, 78: 1 KB copy behind eight dcbz; removable: a card check per 16-byte store -> one copy and one card pass
+82929768   # XT@8291DA20, 17 [74]: audio deinterleave with a gain ramp; removable: a guard note and card check per float store; writes back no register
+822C2278 exact=r3,r9,r10,v0,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # Main XThread, 131 (11 % of it in the front end): six-plane test; removable: the planes reloaded and byte-swapped through the register file every call
+822C2198 exact=r3,r4,r5,r6,r7,r8,r9,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # Main XThread, 14: twelve-plane test; user's request
+82855030 exact=r5,r6,r7,r8,r9,v7,v8,v9,v10,v11,v12,v13   # Main XThread, 17: 112-byte record update; user's request
+828550E8 exact=f13,r6,r7,r8,r9,v0,v7,v8,v9,v10,v11,v12,v13   # Main XThread, 15: record integration step; user's request
+826E1EB8 exact=r4,r5,r6,r7,r8,r9,r10,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # Main XThread, 18: unaligned 4x4 product; user's request
+828551B8 exact=r4,r5,r6,r7,r8,r9,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # Main XThread, 127 (3.3-4.4 % of it in the races): distance constraints; user's request (the estimates' exact emulation stays)
+823C64A0 exact=r4,r5,r6,r7,r8,r9,r10   # Main XThread, 24: per-slot table refresh; user's request
+827E3AC0 exact=r3,r4,r5,r6,r7,r8,r9,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # XT@827FF688, 11 [250]: 1 KB multiply-add; removable: a card check per 16-byte store
+827E3878 exact=r3,r4,r5,r6,r7,r8,r9,r10,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # XT@827FF688, 7 [158]: 1 KB add; removable: a card check per 16-byte store
+826C9908   # Main XThread, 10 [70]: Direct3D vertex shader constants; removable: lvlx / lvrx / vor per vector and a card check per store -> one copy (banjo-nx's constants native)
+826C99F0   # Main XThread, 7 [34]: Direct3D pixel shader constants; as sub_826C9908
+#
+# The ten more:
+824B1BC8 exact=r7,r8,r9,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # XT@828A05F8, 12 [20]: constraint solver passes; user's request
+826E2048 exact=r4,r5,r6,r7,r8,r9,r10,v0,v7,v9,v10,v11,v12,v13   # Main XThread, 6 [25]: unaligned 4x4 transpose; user's request
+82817EA0 exact=f10,f11,f12,f13,r9   # XT@827FF688, 11: one-pole audio filter; removable: a guard note per float store; the filter chain stays
+828CCA40 exact=r9,r10   # XT@828A05F8, 3 [6]: red-black tree iterator step; user's request (pointer chasing)
+822C31D0 exact=f12,f13,r9,r10,v0,v9,v10,v11,v12,v13   # Main XThread, 4: 4x4 copy with its w column made (0, 0, 0, 1); removable: each lane through a stack slot and back
+82343198 exact=r6,r7,r8,r9,r10   # Main XThread, 3: a texture stage's filter setter; user's request
+82343348 exact=r5,r6,r7,r8,r9,r10   # Main XThread, 3: its other filter; user's request
+826A50F0   # XT@82938C60, 5 [51]: the game's VMX memset; removable: a card check per store and the line loops -> one fill (banjo-nx's memset native)
+822BFEA8 exact=f8,f9,f10,f11,f12,f13,r3,r8,r9,r10   # Main XThread, 5 [16]: world-to-screen projection; user's request
+822C18E0 exact=f13,r10,v0,v7,v8,v9,v10,v11,v12,v13   # Main XThread, 4 [12]: six frustum planes of a matrix; user's request
