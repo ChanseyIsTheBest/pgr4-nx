@@ -477,6 +477,9 @@ void SetFence(u32 device_va);
 // D3DDevice_CreateSurface(Width, Height, D3DFORMAT, D3DMULTISAMPLE_TYPE,
 //     const D3DSURFACE_PARAMETERS*): the new surface, or 0.
 u32 CreateSurface(u32 width, u32 height, u32 format, u32 multisample, u32 parameters_va);
+// pacman-nx (via pgr3-nx; pgr4-nx 2026-12-04, Geometry Wars: Waves asks for it): the automatic front buffer,
+// InitializePresentationParameters' CreateTexture(Width, Height, 1, 1, 0, format, 0, 3).
+u32 CreateFrontBufferTexture(u32 width, u32 height, u32 format);
 // D3DResource_AddRef (a texture level's first reference is one on its texture).
 u32 AddRefResource(u32 resource);
 
@@ -505,6 +508,7 @@ void SetViewport(Device device, u32 viewport_va);  // D3DVIEWPORT9*
 void SetScissorRect(Device device, i32 left, i32 top, i32 right, i32 bottom);
 void SetRenderTarget(Device device, u32 index, u32 surface);
 void SetDepthStencilSurface(Device device, u32 surface);
+void SetBlendState(Device device, u32 index, u32 state);  // pgr4-nx (pgr3-nx's): XDK 6132's SetBlendState (gw.xex)
 void SetSurfaceInfo(Device device, u32 surface);
 void SetPredication(Device device, u32 mask);
 void SetCommandBufferPredication(Device device, u32 tile_predication, u32 run_predication);

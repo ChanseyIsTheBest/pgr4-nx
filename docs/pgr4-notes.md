@@ -199,3 +199,65 @@ motion blur. 0 pipeline failures, 0 shaders missing from the cache (the 10 boot3
 drawn. The PC's race: the GPU 8.8 ms a frame on average, the render thread 6.5 ms. The music plays through XMP
 (`Music0\NatachaAtlas-Bathaddak.wma`, song 1 of 4) and the sound through SDL with no missing frames. `XMPGetInfo` is
 unimplemented (twice, at the front end): step 8.
+
+## Geometry Wars: Waves (gw.xex) (2026-12-04, pgr3-nx's method)
+
+**How the game starts it and how it returns (read from both executables' code):**
+
+- PGR4: `sub_825CC2B8` (reached through a function pointer: the arcade machine's menu action) calls `sub_826AD928`,
+  sets one byte of launch data (`XamLoaderSetLaunchData(0x821E22D0, 1)`: '2') and calls `sub_826B1828`
+  (the XDK's launcher: "" and the dashboard names compared, then `XamLoaderLaunchTitle`) with `GAME:\gw.xex`
+  (`0x821E22C0`).
+- gw.xex sets its launch data (`sub_8203C690`, `sub_82037AA0`, `sub_82033CD0`) and launches `GAME:\default.xex`
+  (`sub_82059A50`). It imports no XamLoaderGetLaunchData.
+- PGR4 reads launch data at its start (`sub_8267DDA8`: XamLoaderGetLaunchDataSize / GetLaunchData), but keeps it only
+  when it starts with `CDX1` (`0x43445831`, a kiosk's): after Geometry Wars it starts afresh, as PGR3 did.
+
+**How the port runs both (one program, pgr3-nx's files with PGR4's addresses):**
+
+- Code generation: `app/gw/gw_manifest.toml` / `gw_config.toml` (project "gw", the base's no-audit keys and
+  `vupkd3d_packed64_exact`, no register diet), `tools/gw_codegen.py` (pgr3-nx's: the generator into `app/generated_gw`,
+  then the names both trees define given a `gw_` prefix: 237 helpers and `xstart`; `PPCImageConfig` /
+  `PPCFuncMappings` as `Gw*`). gw's code range `0x82030000-0x821449D4` does not meet default.xex's (`0x82290000-`).
+  The title update's `gw.xexp` applies. 4,724 functions.
+- The generator's two unresolved calls: this-adjusting thunks' tail targets after a neighbour's tail branch
+  (`0x821228A8`, itself a thunk, and `0x8211B418`, an AddRef), declared in `gw_config.toml`.
+- setjmp `0x82107CD0` / longjmp `0x82107890`: default.xex's shapes (the same 6132 C library; pgr3-nx's gw needed its
+  pair at its first run).
+- Sweeps (`tools/gw_sweeps.py`, pgr3-nx's): pointer sweep 19, gap sweep 40 (`app/gw/gw_overrides.toml`).
+- Build: `gw_recomp` (an OBJECT library of `app/generated_gw`, its own PCH) in the program (`PGR4_GEOMETRY_WARS`, ON).
+- `src/pgr4_title.cpp` (pgr3-nx's `pgr3_title.cpp`) chooses the executable at start: `relaunch_title.txt` beside the
+  program (the SDK's loader writes it, `xam_relaunch_titles` = "gw.xex"), else `--pgr4_title=gw` (tests), else the game;
+  `--pgr4_geometry_wars=false` is the fail-safe (the game again).
+- Renut: gw.xex links PGR4's Direct3D (2.0.6132), so the same device layout. `tools/xdk_sigmatch.py`'s struct table
+  of this port's bound hooks (356, out/xdk_2.0.6132_pgr4_sigs.json) finds 305 in gw.xex once each; by hand: the
+  identical SetGammaRamp / SetPWLGamma pair (link order), D3DLineTexture_LockRect (between its PGR4 neighbours'
+  twins, every word equal), 4 of the 31 out-of-line SetTexture copies (gw has 4). The 17 not found (the command
+  buffers, tiling, DrawIndexedVertices, DrawVerticesUP, the bool constants, CreateVertexBuffer, the index buffer's
+  Lock, InsertCallback, the thread ownership pair, XGRegisterPixelShader, ConstantBuffer_Unlock, BeginRingManual) are
+  not linked: every unhooked function of gw's Direct3D range that the game calls is the same as an unhooked one in
+  PGR4 (out/gw_ident.py), except **`sub_82060B10`, D3DDevice_SetBlendState**, which PGR4 does not link: bound to
+  `Pgr4SetBlendState_hook` (pgr3-nx's native::SetBlendState; the XDK writes RB_BLENDCONTROL at +0x2938 /
+  +0x2938 + 4 * (index + 7), BlendControl0-3 here). The map with each pair's evidence: `app/gw/gw_hookmap.json`.
+- `tools/gw_renut_hooks.py` (pgr3-nx's) gives each mapped hook line a twin at gw's address (312 + SetBlendState) and
+  makes the data the hooks read a choice on the running executable: the render / sampler state tables
+  (`0x82155B70` / `0x82156030`), the format table (`0x82003770`), the caps (`0x82003CD8`), the full viewport
+  (`0x82003620`), the VdGlobalDevice import slot (`0x82000528`), the build qword (`0x82156178`), and the two XDK
+  functions the hooks call (GetCurrentThreadId `sub_82115D20`, XMemFree `sub_82115D00`). Each gw address was found by
+  the same instruction of a hook's twin building it, and its bytes checked against PGR4's (the tables word for word,
+  their code pointers aside). pgr3-nx's tool rewrapped the imports on a second run: fixed (a line already split is
+  left alone).
+- gw.xex's image holds no shader containers (its shaders are made at run time): the PC runs capture them.
+
+**Where Geometry Wars stands (2026-12-04 12:00): it runs and draws on the PC (`--pgr4_title=gw`): the title, the
+difficulty menu, the grid, the ship, the waves, the glow and particles, game over; 58 fps, the GPU 2.7 ms a frame.**
+The PC runs, each fix with the run that showed it:
+
+| Run | Symptom | Cause | Fix |
+|---|---|---|---|
+| gw1 | Access violation reading guest `0x8315DFE0` in CreateTexture (host backtrace: `tools/lldb_trap.ps1` + llvm-symbolizer) | Renut's `kGameNoLargePagesVa` (XPhysicalAlloc's no-large-pages flag) was **Katamari's** address, missed by the remap: in PGR4 it read an unrelated word (PGR4's image covers it), in gw.xex it is unmapped. The HiZ owner `kHiZOwnerVa` (`0x8315E830`) the same, and Renut **stored** into it (CreateSurface, D3DResource_Destroy): a word of PGR4's memory written | PGR4's own: the flag `0x82C8A81C` (XPhysicalAlloc `sub_826A8B30`: `lis r11,0x82C9; lwz r11,-22500(r11)`), the HiZ owner `0x82C8B0C4` (read and stored by CreateSurface `sub_826C8B18`, stored by D3DResource_Destroy `sub_826CF0C8`, Katamari's pattern); gw.xex's `0x8216F2A0` / `0x8216F2C0` the same way (choices in `tools/gw_renut_hooks.py`). Every other Katamari data address of `tools/renut_device_offsets_katamari.py` is remapped |
+| gw2-gw3 | Silent exit at the first frames; under lldb an access violation reading host `0x7FF709000060` in `ShaderRegisters` (queued.cpp, a Begin*Vertices draw's capture) | The vertex shader record (Renut's records live in guest memory, host fields beside the header) had `entry` = `0x00007FF7_09000000`: its low word a big-endian 9 the game had stored at +0x28. gw.xex links **D3DVertexShader_Bind** (`sub_8206D4E8`, Halo 3's struct signature exactly, the five-argument form; PGR4 links none), unhooked: the XDK patched the shader object's fetch slots over the record | Bound to the base's `D3DVertexShader_Bind_flags_hook` (`tools/gw_renut_hooks.py`'s second gw-only line). Halo 3's whole table against gw.xex: nothing else it links is unhooked here |
+| gw4 | 58 fps of draws, nothing presented (the capture: "no hay imagen del juego") | gw.xex's presentation parameters ask for the **automatic front buffer** (`InitializePresentationParameters: an automatic front buffer is not supported`); its Present resolves the back buffer into it and swaps it | pacman-nx's automatic front buffer (via pgr3-nx): `native::CreateFrontBufferTexture` (CreateTexture(Width, Height, 1, 1, 0, format, 0, 3)) set as `off::AutoFrontBuffer` |
+
+The renderer library (`banjo_renut_gpu`) now gets line tables on the PC (`-gline-tables-only -gcodeview`, debug info
+only), so a crash in it names its line; gw2's named only the function.

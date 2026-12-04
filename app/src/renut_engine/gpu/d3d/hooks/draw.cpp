@@ -13,6 +13,7 @@
  * command buffer records its draws, clears and resolves (command_buffers.h)
  * instead. Neither takes State().mutex here.
  */
+#include "pgr4_title.h"  // pgr4-nx gw: the running executable
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -66,7 +67,9 @@ namespace {
 constexpr u32 kE_OUTOFMEMORY = 0x8007000Eu;
 // D3DVIEWPORT9 {0, 0, 0xFFFF, 0xFFFF, 0.0, 1.0} in N&B's data (unk_82001744):
 // the whole surface.
-constexpr u32 kFullViewport = 0x821F1D38;  // pgr4-nx: Katamari 0x820FAEB4 (the full viewport {0, 0, 0xFFFF, 0xFFFF, 0, 1}, the only copy; BeginTiling / EndTiling load it)
+constexpr u32 kFullViewportPgr4 = 0x821F1D38;  // pgr4-nx: Katamari 0x820FAEB4 (the full viewport {0, 0, 0xFFFF, 0xFFFF, 0, 1}, the only copy; BeginTiling / EndTiling load it)
+constexpr u32 kFullViewportGw = 0x82003620;  // pgr4-nx gw: gw.xex's (tools/gw_renut_hooks.py)
+#define kFullViewport (::pgr4::title::IsGeometryWars() ? kFullViewportGw : kFullViewportPgr4)
 // D3DRS_HIZWRITEENABLE's index in the render state table.
 constexpr u32 kRenderStateHiZWriteEnable = 97;
 
@@ -646,11 +649,13 @@ void D3DDevice_SetPixelShader_hook(u32 device, u32 shader) {
 } // namespace
 
 BANJO_RENUT_HOOK(sub_826CFF58, D3DDevice_DrawVertices_hook);  // D3DDevice_DrawVertices  // katamari-nx: N&B sub_821FB880, signature 0.90 (next 0.77)  // pgr4-nx: Katamari sub_824D9D08 (D3DDevice_DrawVertices: Katamari table, signature 0.84 (next 0.72))
+BANJO_RENUT_HOOK(sub_82061B08, D3DDevice_DrawVertices_hook);  // pgr4-nx gw: gw.xex's twin of sub_826CFF58
 BANJO_RENUT_HOOK(sub_826D0340, D3DDevice_DrawIndexedVertices_hook);  // D3DDevice_DrawIndexedVertices  // katamari-nx: N&B sub_8263F358, signature 0.87 (next 0.78)  // pgr4-nx: Katamari sub_824DA0F0 (D3DDevice_DrawIndexedVertices: Katamari table, signature 0.85 (next 0.72))
 BANJO_RENUT_UNHOOKED_HOOK(unlinked_824DA9C0, D3DDevice_DrawIndexedTessellatedVertices_hook);  // D3DDevice_DrawIndexedTessellatedVertices  // katamari-nx: N&B sub_821FF958, signature 0.86 (next 0.65)  // pgr4-nx: not linked in this game (Katamari sub_824DA9C0)
 BANJO_RENUT_HOOK(sub_826CFF10, D3DDevice_DrawVerticesUP_hook);  // D3DDevice_DrawVerticesUP  // katamari-nx: N&B sub_821FD698, D3DDevice_DrawVerticesUP: BeginVertices-style reserve, reads VerticesRingEnd +13428 (N&B +13444) and the flags +10940; sig 0.69/0.55  // pgr4-nx: Katamari sub_824D9758 (D3DDevice_DrawVerticesUP: signature 0.76 (next 0.51))
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263F2B8, D3DDevice_DrawIndexedVerticesUP_hook);  // D3DDevice_DrawIndexedVerticesUP  // katamari-nx: not hooked (D3DDevice_DrawIndexedVerticesUP: no counterpart found (sig 0.32))
 BANJO_RENUT_HOOK(sub_826CFA60, D3DDevice_BeginVertices_hook);  // D3DDevice_BeginVertices  // katamari-nx: N&B sub_821FBD30, signature 0.87 (next 0.70)  // pgr4-nx: Katamari sub_824D92B8 (D3DDevice_BeginVertices: signature 0.86 (next 0.62))
+BANJO_RENUT_HOOK(sub_82061658, D3DDevice_BeginVertices_hook);  // pgr4-nx gw: gw.xex's twin of sub_826CFA60
 // asura-nx: HRESULT D3DDevice_BeginIndexedVertices(D3DDevice*, D3DPRIMITIVETYPE, INT BaseVertexIndex, UINT NumVertices,
 //     UINT IndexCount, D3DFORMAT IndexDataFormat, UINT VertexStreamZeroStride, void **ppIndexData, void **ppVertexData):
 // r3-r10 and the ninth argument at sp+84. The vertices and the indices go to the device's scratch (indices after the
@@ -724,8 +729,11 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_BeginIndexedVertices) {
   ctx.r3.u64 = 0;
 }
 BANJO_RENUT_HOOK(sub_826D18E0, D3DDevice_ClearF_hook);  // D3DDevice_ClearF  // katamari-nx: N&B sub_8224F110, D3DDevice_ClearF: sig 0.71/0.40; reads the targets +12432.. and tiling surfaces +12720.. as N&B +12448 / +12736  // pgr4-nx: Katamari sub_824F3248 (D3DDevice_ClearF: Katamari table, in order, signature 0.96 (next 0.28))
+BANJO_RENUT_HOOK(sub_82066D00, D3DDevice_ClearF_hook);  // pgr4-nx gw: gw.xex's twin of sub_826D18E0
 BANJO_RENUT_HOOK(sub_826D1A08, D3DDevice_Clear_hook);  // D3DDevice_Clear  // katamari-nx: N&B sub_8224F238, signature 0.84 (next 0.36)  // pgr4-nx: Katamari sub_824F3370 (D3DDevice_Clear: both signature tables (5632, 6534))
+BANJO_RENUT_HOOK(sub_82066E28, D3DDevice_Clear_hook);  // pgr4-nx gw: gw.xex's twin of sub_826D1A08
 BANJO_RENUT_HOOK(sub_826CBEE0, D3DDevice_Resolve_hook);  // D3DDevice_Resolve  // katamari-nx: N&B sub_821FC7A0, signature 0.78 (next 0.33)  // pgr4-nx: Katamari sub_824F12B8 (D3DDevice_Resolve: the alignment (0.90))
+BANJO_RENUT_HOOK(sub_8206A4D8, D3DDevice_Resolve_hook);  // pgr4-nx gw: gw.xex's twin of sub_826CBEE0
 BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82246798, D3DDevice_BeginTiling_hook);  // D3DDevice_BeginTiling: N&B's update form, see below
 BANJO_RENUT_UNHOOKED_HOOK(sub_821E17C0, D3DDevice_EndTiling_hook);  // D3DDevice_EndTiling: N&B's update form, see below
 // katamari-nx (2026-10-30): XDK 2.0.5632's BeginTiling (sub_824EFBC8: it stores the count at TileCount +0x31C4 and
@@ -742,5 +750,8 @@ BANJO_RENUT_HOOK_RAW(sub_826D20D0) {  // pgr4-nx: Katamari sub_824F0150 (D3DDevi
 BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82237FE8, D3DDevice_BeginExport_hook);  // D3DDevice_BeginExport  // katamari-nx: not hooked (D3DDevice_BeginExport: XDK 2.0.5632 has no memexport functions (as feedingfrenzy2-nx found for 6534))
 BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82237D80, D3DDevice_EndExport_hook);  // D3DDevice_EndExport  // katamari-nx: not hooked (D3DDevice_EndExport: as above)
 BANJO_RENUT_HOOK(sub_826CB6E0, D3DDevice_Present_hook);  // D3DDevice_Present  // katamari-nx: N&B sub_826352B8, D3DDevice_Present: SynchronizeToPresentationInterval sub_824E89E8, Resolve sub_824F12B8, KickOff sub_824E0298, then Swap sub_824E8E90; sig 0.43/0.26  // pgr4-nx: Katamari sub_824E9428 (D3DDevice_Present: the alignment (0.95))
+BANJO_RENUT_HOOK(sub_82065A88, D3DDevice_Present_hook);  // pgr4-nx gw: gw.xex's twin of sub_826CB6E0
 BANJO_RENUT_HOOK(sub_826CA130, D3DDevice_SetVertexShader_hook);  // D3DDevice_SetVertexShader  // katamari-nx: N&B sub_821F90D8, signature 0.87 (next 0.75)  // pgr4-nx: Katamari sub_824D4930 (D3DDevice_SetVertexShader: in order, signature 0.93 (next 0.19))
+BANJO_RENUT_HOOK(sub_82069778, D3DDevice_SetVertexShader_hook);  // pgr4-nx gw: gw.xex's twin of sub_826CA130
 BANJO_RENUT_HOOK(sub_826C9E30, D3DDevice_SetPixelShader_hook);  // D3DDevice_SetPixelShader  // katamari-nx: N&B sub_821F58A8, signature 0.85 (next 0.73)  // pgr4-nx: Katamari sub_824D4630 (D3DDevice_SetPixelShader: in order, signature 0.92 (next 0.19))
+BANJO_RENUT_HOOK(sub_820694C0, D3DDevice_SetPixelShader_hook);  // pgr4-nx gw: gw.xex's twin of sub_826C9E30

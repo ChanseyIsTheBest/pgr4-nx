@@ -3,6 +3,7 @@ assets/
 app/assets/
 app/generated/*
 !app/generated/rexglue.cmake
+app/generated_gw/
 app/out/
 out/
 *.xex

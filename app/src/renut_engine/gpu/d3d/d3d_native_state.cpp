@@ -8,6 +8,7 @@
  * D3DDevice_Set* and the CDevice internals they share. Their register
  * packets, which N&B's D3D writes into the ring, are left out.
  */
+#include "pgr4_title.h"  // pgr4-nx gw: the running executable
 #include "renut_engine/gpu/d3d/d3d_native.h"
 #include <rex/latched_switch.h>  // port 459
 #include "renut_engine/gpu/ssasr_host50.h"  // ssasr-nx (2026-11-26, batch 4)
@@ -801,8 +802,12 @@ constexpr SamplerStateFn kSamplerStateFns[kSamplerStates] = {
 };
 
 // N&B's state tables: {getter, setter, default} per state.
-constexpr u32 kRenderStateTable = 0x82A640D0;  // pgr4-nx: Katamari 0x82AD8E48 (the render state table: 101 rows, every default as Katamari's)
-constexpr u32 kSamplerStateTable = 0x82A64590;  // pgr4-nx: Katamari 0x82AD9308 (the sampler state table: 20 rows, every default as Katamari's)
+constexpr u32 kRenderStateTablePgr4 = 0x82A640D0;  // pgr4-nx: Katamari 0x82AD8E48 (the render state table: 101 rows, every default as Katamari's)
+constexpr u32 kRenderStateTableGw = 0x82155B70;  // pgr4-nx gw: gw.xex's (tools/gw_renut_hooks.py)
+#define kRenderStateTable (::pgr4::title::IsGeometryWars() ? kRenderStateTableGw : kRenderStateTablePgr4)
+constexpr u32 kSamplerStateTablePgr4 = 0x82A64590;  // pgr4-nx: Katamari 0x82AD9308 (the sampler state table: 20 rows, every default as Katamari's)
+constexpr u32 kSamplerStateTableGw = 0x82156030;  // pgr4-nx gw: gw.xex's (tools/gw_renut_hooks.py)
+#define kSamplerStateTable (::pgr4::title::IsGeometryWars() ? kSamplerStateTableGw : kSamplerStateTablePgr4)
 constexpr u32 kTextureSamplers = 26;
 
 u32 TableWord(u32 table, u32 index, u32 field) {
@@ -1616,7 +1621,9 @@ namespace {
 
 // Per D3DFORMAT (low 6 bits) its format description; 0xF00 marks a float
 // depth format (word_82005200).
-constexpr u32 kFormatTable = 0x821F1DA8;  // pgr4-nx: Katamari 0x820FA9D0 (the format table: Katamari's 128 bytes, the only copy)
+constexpr u32 kFormatTablePgr4 = 0x821F1DA8;  // pgr4-nx: Katamari 0x820FA9D0 (the format table: Katamari's 128 bytes, the only copy)
+constexpr u32 kFormatTableGw = 0x82003770;  // pgr4-nx gw: gw.xex's (tools/gw_renut_hooks.py)
+#define kFormatTable (::pgr4::title::IsGeometryWars() ? kFormatTableGw : kFormatTablePgr4)
 // The register packets between RB_COPY_CONTROL and RB_COPY_DEST_INFO.
 constexpr u32 kCopyControl = 0x2A18;
 constexpr u32 kCopyDestInfo = 0x2A24;
@@ -1988,6 +1995,19 @@ void TrackDeviceTouches(u32 va) {
     }
   }
   // No slot left: the device marks its threads' sinks and is compared whole.
+}
+
+// pgr4-nx (2026-12-04; pgr3-nx's, 2026-12-01): XDK 6132's D3DDevice_SetBlendState(device, render target index,
+// D3DBLENDSTATE) (gw.xex's sub_82060B10; default.xex links none): the state's bit fields are RB_BLENDCONTROL's (source
+// 0-4, operation 5-7, destination 8-12, the alpha ones from 16), so it is that target's blend control word, marked as
+// the render-state setters mark theirs. The XDK's own code stores it at +0x2938 for target 0 and at
+// +0x2938 + 4 * (index + 7) for the others: BlendControl0-3 here.
+void SetBlendState(Device d, u32 index, u32 state) {
+  if (!d)
+    return;
+  static constexpr u32 kTargets[4] = {off::BlendControl0, off::BlendControl1, off::BlendControl2, off::BlendControl3};
+  d.SetW(kTargets[index & 3], state);
+  d.Dirty(kPendingStates, 0x400 | 4 | 2 | 1);
 }
 
 }  // namespace renut::gpu::native

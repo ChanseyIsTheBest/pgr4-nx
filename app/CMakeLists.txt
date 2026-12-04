@@ -219,6 +219,7 @@ endforeach()
 set(RENUT_SOURCES
     src/main.cpp
     src/build_stamp.cpp  # port 193: the build stamp, the first line of every log (cmake/build_stamp.cmake)
+    src/pgr4_title.cpp  # pgr4-nx (2026-12-04, pgr3-nx's): which of the disc's two executables runs (default.xex, gw.xex)
     src/katamari_keys.cpp
     src/game_menu.cpp  # blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R on the Switch, F8 on the PC)
     src/gamer_picture.cpp  # pokersmash-nx (2026-11-25): the gamer picture from a Switch user's icon (keys off here)
@@ -309,6 +310,31 @@ set_source_files_properties(src/build_stamp.cpp PROPERTIES SKIP_PRECOMPILE_HEADE
 # It is only used when the gpu_plugin cvar is "xenos"; empty means no GPU at all
 # (the game runs but the screen stays black).
 rexglue_setup_target(renut GPU_PLUGINS xenos)
+
+# pgr4-nx (2026-12-04; pgr3-nx's block, 2026-12-01): Geometry Wars: Waves (gw.xex), the disc's second executable,
+# generated beside default.xex by tools/gw_codegen.py (app/generated_gw, project "gw": its own manifest
+# app/gw/gw_manifest.toml, the names both trees share given a gw_ prefix) and compiled into the same program;
+# src/pgr4_title.cpp chooses which runs (docs/pgr4-notes.md, "Geometry Wars"). Its library gets the generated-code
+# flags as a game module (DMC_MODULE_TARGET_FLAGS, below).
+option(PGR4_GEOMETRY_WARS "Build gw.xex's generated code into the program (src/pgr4_title.cpp)" ON)
+if(PGR4_GEOMETRY_WARS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated_gw/sources.cmake")
+    set(_pgr4_saved_generated ${GENERATED_SOURCES})
+    include(generated_gw/sources.cmake)
+    set(PGR4_GW_SOURCES ${GENERATED_SOURCES})
+    set(GENERATED_SOURCES ${_pgr4_saved_generated})
+    set_source_files_properties(${PGR4_GW_SOURCES} PROPERTIES COMPILE_OPTIONS "${REXGLUE_RECOMP_OPTIONS}")
+    add_library(gw_recomp OBJECT ${PGR4_GW_SOURCES})
+    target_include_directories(gw_recomp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src
+                               ${CMAKE_CURRENT_SOURCE_DIR}/generated_gw)
+    target_link_libraries(gw_recomp PRIVATE rex::runtime)
+    rexglue_apply_target_settings(gw_recomp)
+    rexglue_apply_recomp_settings(gw_recomp "${CMAKE_CURRENT_SOURCE_DIR}/generated_gw/gw_pch.h")
+    target_link_libraries(renut PRIVATE gw_recomp)
+    target_compile_definitions(renut PRIVATE PGR4_GEOMETRY_WARS=1)
+    set_property(GLOBAL APPEND PROPERTY REXGLUE_DLL_MODULE_TARGETS gw_recomp)
+elseif(PGR4_GEOMETRY_WARS)
+    message(WARNING "pgr4: no app/generated_gw (python tools/gw_codegen.py): built without Geometry Wars")
+endif()
 
 # ssasr-nx (2026-11-27): the generated code's pch includes src/title_midasm_hooks.h when a port has one
 # (sdk/resources/templates/codegen/pch_h.inja: its title's mid-asm hook functions).
@@ -1181,6 +1207,11 @@ endif()
 if(WIN32)
     target_compile_options(renut PRIVATE -gline-tables-only -gcodeview)
     target_link_options(renut PRIVATE "LINKER:/DEBUG:FULL")
+    # pgr4-nx (2026-12-04): Renut's renderer library too (a crash in it named only its function: Geometry Wars'
+    # first runs).
+    if(TARGET banjo_renut_gpu)
+        target_compile_options(banjo_renut_gpu PRIVATE -gline-tables-only -gcodeview)
+    endif()
 endif()
 
 if(REXGLUE_PLATFORM_SWITCH AND NOT BANJO_SWITCH_DIAG_CENSUS)  # banjo-nx (2026-11-20), see the option above

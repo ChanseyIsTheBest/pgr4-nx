@@ -1,0 +1,72 @@
+# pgr4-nx: Geometry Wars: Waves (gw.xex): function boundaries found by tools/gw_sweeps.py (the pointer and gap sweeps on its tree), each with its evidence.
+
+[functions]
+
+# Code pointers into unclaimed gaps, stored in data (vtables, callback tables) or built in code (lis/addi:
+# callbacks passed at run time), accepted by tools/pointer_fixpoint.py pass 1: the scratch listing fits
+# in the gap (or continues only into a registered function it branches to: "then the registered tail"),
+# ends in a terminator and reads no register that is undefined at a function entry. The comment says
+# where the pointer is stored ("pointer at") or built ("built at", inside the code range).
+"0x8203E200" = { }  # 1 instructions, pointer at 0x82001B1C (+6 more)
+"0x820915C8" = { }  # 6 instructions, built at 0x820915FC
+"0x820AA868" = { }  # 4 instructions, built at 0x820AA958
+"0x820AC740" = { }  # 4 instructions, pointer at 0x820124A0
+"0x820CCA90" = { }  # 6 instructions, pointer at 0x82016C84
+"0x820CCC08" = { }  # 9 instructions, pointer at 0x820164C4
+"0x820CCD90" = { }  # 6 instructions, pointer at 0x820165D4
+"0x820CCF08" = { }  # 9 instructions, pointer at 0x8201680C
+"0x8211BA70" = { }  # 4 instructions, pointer at 0x820127D4 (+1 more)
+"0x821231F8" = { }  # 2 instructions, pointer at 0x8201B3F0
+"0x82123228" = { }  # 2 instructions, pointer at 0x8201B400
+"0x82125448" = { }  # 2 instructions, pointer at 0x8201B3E4 (+1 more)
+"0x82125468" = { }  # 2 instructions, pointer at 0x8201B4C4
+"0x82125470" = { }  # 2 instructions, pointer at 0x8201B508
+"0x82125490" = { }  # 2 instructions, pointer at 0x8201B4C0
+"0x82125498" = { }  # 2 instructions, pointer at 0x8201B3FC (+1 more)
+"0x82127A00" = { }  # 6 instructions, pointer at 0x8201A500 (+1 more)
+"0x8213B578" = { }  # 9 in the gap, then the registered tail sub_8213B59C, pointer at 0x8201B638 (+4 more)
+"0x8213B5C0" = { }  # 7 in the gap, then the registered tail sub_8213B5DC, pointer at 0x8201B62C (+4 more)
+
+# Complete functions in unclaimed gaps without a pointer the pointer sweep sees (tools/gap_sweep.py pass 1): the scratch listing fits in the gap (or continues only into a registered tail it branches
+# to), ends in a terminator, reads no register that is undefined at a function entry. First case:
+# 0x82689770, the first PC boot's "Call to invalid or unregistered function".
+"0x82055B54" = { }  # 1 instructions, gap sweep
+"0x82055BA4" = { }  # 1 instructions, gap sweep
+"0x82055E3C" = { }  # 1 instructions, gap sweep
+"0x8208E39C" = { }  # 1 instructions, gap sweep
+"0x820AB8A4" = { }  # 1 instructions, gap sweep
+"0x820ABA80" = { }  # 1 instructions, gap sweep
+"0x820ABF50" = { }  # 1 instructions, gap sweep
+"0x820CADD0" = { }  # 1 instructions, gap sweep
+"0x820D861C" = { }  # 1 instructions, gap sweep
+"0x820DFD10" = { }  # 1 instructions, gap sweep
+"0x820E4190" = { }  # 1 instructions, gap sweep
+"0x820E4228" = { }  # 1 instructions, gap sweep
+"0x820E42C0" = { }  # 1 instructions, gap sweep
+"0x820EBCA0" = { }  # 1 instructions, gap sweep
+"0x820EBE10" = { }  # 1 instructions, gap sweep
+"0x820EC120" = { }  # 1 instructions, gap sweep
+"0x820ECB48" = { }  # 1 instructions, gap sweep
+"0x820ECD58" = { }  # 1 instructions, gap sweep
+"0x820ED0C8" = { }  # 1 instructions, gap sweep
+"0x820ED3B0" = { }  # 1 instructions, gap sweep
+"0x820ED760" = { }  # 1 instructions, gap sweep
+"0x820EDBD0" = { }  # 1 instructions, gap sweep
+"0x820EE040" = { }  # 1 instructions, gap sweep
+"0x820EE4C8" = { }  # 1 instructions, gap sweep
+"0x820EE808" = { }  # 1 instructions, gap sweep
+"0x820EEBA0" = { }  # 1 instructions, gap sweep
+"0x820EEFF0" = { }  # 1 instructions, gap sweep
+"0x820EF440" = { }  # 1 instructions, gap sweep
+"0x820EF890" = { }  # 1 instructions, gap sweep
+"0x820EFD00" = { }  # 1 instructions, gap sweep
+"0x820F0168" = { }  # 1 instructions, gap sweep
+"0x820F04F8" = { }  # 1 instructions, gap sweep
+"0x820F4010" = { }  # 1 instructions, gap sweep
+"0x820F4320" = { }  # 1 instructions, gap sweep
+"0x820F4D50" = { }  # 1 instructions, gap sweep
+"0x820F5128" = { }  # 1 instructions, gap sweep
+"0x820F7680" = { }  # 1 instructions, gap sweep
+"0x820F7A00" = { }  # 1 instructions, gap sweep
+"0x820F7D10" = { }  # 1 instructions, gap sweep
+"0x82117EFC" = { }  # 1 instructions, gap sweep

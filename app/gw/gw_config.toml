@@ -1,0 +1,42 @@
+# pgr4-nx (2026-12-04): Geometry Wars: Waves (gw.xex, title 4D5307F9, XDK 2.0.6132) - ReXGlue codegen configuration.
+# The keys that need no per-game audit, as default.xex's; no register diet (a small game: no audit), as pgr3-nx's gw.
+includes = [
+"gw_overrides.toml",
+]
+
+project_name = "gw"
+file_path = "../assets/gw.xex"
+out_directory_path = "../generated_gw"
+vupkd3d_packed64_exact = true
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+skip_msr = true
+dform_disp_split = true
+fctiwz_inline = true
+fcti_inline = true
+dcbt_prefetch = true
+rotate_word_shifts = true
+fp_compares_modeless = true
+fp_mode_lookahead = true
+fp_mode_lookahead_past_branch = true
+fp_copy_pairs = true
+fp_copy_forwarding = true
+div_inline = true
+fp_moves_modeless = true
+
+# setjmp / longjmp (2026-12-04, by default.xex's shapes: the same XDK 6132 C library): setjmp 0x82107CD0, its first 24
+# words default.xex's 0x828DE260 (the immediates aside); longjmp 0x82107890, its first 12 words default.xex's
+# 0x828DE7E0 exactly (`mflr r0; stwu r1,-80(r1); ... mr r6,r4; ... lwz r0,312(r3)`). pgr3-nx's gw needed them at its
+# first run (libjpeg's error exit inside D3DX's image loader).
+setjmp_address = 0x82107CD0
+longjmp_address = 0x82107890
+
+[functions]
+# 2026-12-04, the generator's two unresolved calls: this-adjusting thunks' tail targets, each right after a
+# neighbour's tail branch, so no function claimed them. 0x821228A8 is itself a thunk (`addi r3,r3,4; b 0x8211CCC8`),
+# reached from the thunk at 0x82123200 (`addi r3,r3,-4; b 0x821228A8`); 0x8211B418 an AddRef (`lwz r10,8(r11);
+# addi r3,r10,1; stw r3,8(r11); blr`), reached from 0x8213A598 (`addi r3,r3,-4; b 0x8211B418`).
+"0x821228A8" = { }
+"0x8211B418" = { }

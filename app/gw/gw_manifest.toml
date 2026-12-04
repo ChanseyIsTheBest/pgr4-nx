@@ -1,0 +1,13 @@
+# pgr4-nx (2026-12-04, pgr3-nx's method): Geometry Wars: Waves (gw.xex), the second executable on the disc, generated
+# as a module of its own (project "gw", out directory app/generated_gw), beside default.xex's (app/renut_manifest.toml).
+# Its title update patch (gw.xexp beside gw.xex) is applied by the generator as default.xexp is.
+[project]
+sdk_version = "0.10.0"
+name = "gw"
+
+[entrypoint]
+file_path = "../assets/gw.xex"
+out_directory_path = "../generated_gw"
+includes = [
+ "gw_config.toml"
+]

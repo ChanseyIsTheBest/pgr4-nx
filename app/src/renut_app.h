@@ -16,6 +16,7 @@
 #include "renut_engine/Fps.h"
 #include "renut_engine/perf/frame_stats.h"  // port 430 (Theft4-NX U22): the debug overlay's frame statistics
 #include "renut_engine/hooks.h"
+#include "pgr4_title.h"  // pgr4-nx (2026-12-04, pgr3-nx's): which of the disc's two executables runs
 // katamari-nx: N&B's title update is not part of this port (Beautiful Katamari has no title update in the user's
 // files). The DLC installer is (2026-10-31, the user's 16 DLC packages): reNut upstream's, game-agnostic.
 #include "renut_engine/dlc_install.h"
@@ -88,7 +89,8 @@ public:
     static std::unique_ptr<rex::ui::WindowedApp> Create(
         rex::ui::WindowedAppContext& ctx) {
         // katamari-nx: banjo-nx's name, so its config is renut.toml (the built-in config's build: OnConfigurePaths).
-        return std::unique_ptr<RenutApp>(new RenutApp(ctx, "renut", PPCImageConfig));
+        // pgr4-nx (2026-12-04): default.xex or gw.xex (src/pgr4_title.h).
+        return std::unique_ptr<RenutApp>(new RenutApp(ctx, "renut", pgr4::title::ImageInfo()));
     }
 
     // katamari-nx (2026-11-02, sa2-nx's design): the Switch build's fixed settings, compiled in and applied before
@@ -348,6 +350,9 @@ public:
         renut::mnk::DetachWindow();
         banjo::pgo::Stop();
     }
+
+    // pgr4-nx (2026-12-04, pgr3-nx's): the executable pgr4::title chose (game:\default.xex or game:\gw.xex).
+    void OnLoadXexImage(std::string& xex_image) override { xex_image = pgr4::title::XexPath(); }
 
     // A game_root folder next to the executable is used when no path was given.
     // On the Switch that is sdmc:/switch/pgr4-nx/game_root (the extracted disc).
