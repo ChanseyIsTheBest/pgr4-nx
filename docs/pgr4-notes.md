@@ -404,3 +404,21 @@ Wars: Waves (gw.xex) (relaunch_title.txt: 'gw.xex')", the file removed, the titl
 `tools/package_switch.ps1 -Name pgr4_rc1`: `D:\projectgothamracing4\builds\2026-12-04_1431_pgr4_rc1` (the NRO 64.3 MB with the
 496 machine copies in place, md5 d69508f5324d28bd2c609490d51a7dfc, commit 0dd342b3; its ELF; the source snapshot; the
 tomls with pgr4.toml the play settings; the DKSH cache of the Ryujinx runs, 18.6 MB; README.txt, PACKAGE_NOTES.txt).
+
+## The sound banks and the packed game folder (2026-12-04; the user: "LZ4 everything")
+
+- **The movies' ZXC pass had failed silently**: `out/zxcb_pack.exe` needs `libc++.dll` (devkitPro's clang64 runtime),
+  which pgr3-nx's runs had on PATH; `tools/pgr4_movies_hevc.py` then kept every movie as NAME.bik.hevc. Packed again
+  with `C:/devkitPro/msys2/clang64/bin` on PATH: the 12 movies 186.4 -> 183.3 MB (H.265 hardly compresses).
+- **The .baf sound banks** (155, 175.7 MB; 5,034 WAVE chunks: 4,516 XMA at 48 kHz, 503 PCM, 5 + 5 XMA at 30 / 22.05
+  kHz): the web installer's `lib/baf.js` (Bizarre Creations' bank format, blur-nx-installer's reader for a bank that is
+  a whole file) for its `lib/xmop.js`; game.json's audio: 128 / 64 kbit/s, sound ids `0x50 << 24 | bank << 16 | sound`.
+  The port's own set (the installer's `test/xmop_node.mjs`, ffmpeg's libopus): 136 banks as NAME.baf.xmop, 19 kept (18
+  with no XMA sound the port plays from Opus, 1 not smaller), 175.7 -> 123.0 MB; `test/xmop_check.mjs` OK on all 136.
+  Ryujinx (ryubanks1, game_media): 12 banks opened as .xmop, 40 sounds played from Opus ("sound 50860000 from Opus (2 ch,
+  48000 Hz ...)"), no error. The PC has no libopus-0.dll here (none downloaded): there they would be silent.
+- **The packed folder** (`tools/pgr4_pack_game.py`, pgr3-nx's with the banks): `D:\projectgothamracing4\game_packed`, the
+  movies' and songs' stand-ins, the banks' stand-ins LZ4-packed (NAME.baf.xmop.lz4b), default.xex / gw.xex and their
+  .xexp as they are, 391 files under 64 KB as they are, `Welcome_Career.bik` (kept Bink) plain, every other file
+  LZ4-packed (HC 9, 256 KB blocks) whether it saves or not: 512 files 5,049.9 -> 4,908.1 MB. **The folder: 6.19 GB ->
+  5.49 GB** (700 MB smaller). The web installer packs the same way (game.json's lz4 `.*`, the banks' `min_saving` 0).
