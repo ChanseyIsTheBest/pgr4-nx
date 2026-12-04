@@ -145,3 +145,34 @@ to +13428, +8 for +13480..+22248, +16 from +22252, the allocation 22400 bytes. M
 122 offsets unshifted up to 13440, +8 from 13492 (the command buffer, Halo 3's 13492 -> 13500) to 22248, +16 at
 22260-22264 (the behavior flags), and CreateDevice's `li r3,22400`: Halo 3's zones. 49 lines moved; the named constants'
 own definitions with them; `kDeviceOffsetViewport` (`0x3160`) is below the first zone.
+
+## Found ahead of their steps (2026-12-04)
+
+- **The title update's data file**: the game opens `UPDATE:\Pgr4TitleUpdate.bin` (the string at `0x821B5D58`); the SDK
+  mounts `update_data_root` as `update:` (sdk/src/system/runtime.cpp), so it goes in the update folder beside the
+  game's (the installer's `update/`).
+- **Geometry Wars**: `GAME:\gw.xex` at `0x821E22C0`, as in PGR3 (its launch through XamLoaderLaunchTitle to be read).
+- **The movies**: `movies\pgr4_intro.bik`, `movies\dolbysting.bik`, `movies\ms_games.bik` (`0x82004230`...) and
+  `GAME:\Game\Areas\%s.bik`. The Bink library is PGR3's version: the video decode PGR3's H.265 hook binds
+  (pgr3-nx `sub_824F9E48`) is **`sub_829FE458`** here (the same struct signature, 127 instructions) and its caller
+  (`sub_824F3188`, whose bulk copy the hook turns off) **`sub_829F7798`** (field signature 0.89, 360 instructions both).
+- **Halo 3's other 6132 fixes**: the base carries most of them (docs/ultimate-fixes.md rows 12, 20, h1-h4, 25-27, 30,
+  67). Not here: D3DVertexShader_Bind (Halo 3's first-release form, `sub_825C1A60`): PGR4 does not link it (no function
+  over 0.32 in the whole image); Halo 3's begin-constants hook (`sub_82181140`, the game writing c16-c227 into the
+  ring): no counterpart over 0.37. To watch for: meshes with another mesh's transform (the symptom it fixed).
+- **The shaders**: 361 vertex and 639 pixel containers in the patched image (980 distinct), against PGR3's 305.
+
+## The shaders on the PC (2026-12-04)
+
+The first PC build (Renut, Vulkan and D3D12) translated 980 shaders; **158 failed** (131 SPIR-V only, 27 DXIL too). The
+translator run again on those 158 with an HLSL dump (`XenosRecomp <in> <out> shader_common.h <dump>`):
+
+| Inputs or interpolators | Shaders | Fix (a port switch in this tree's translator, on here) |
+|---|---|---|
+| NORMAL2 with no `vk::location` (DXC: "partial explicit stage input location assignment") | 122 vertex | `RENUT_VERTEX_INPUT_NORMAL2` 1: location 29, pgr3-nx's row (PGR3's engine read it too) |
+| POSITION5 and POSITION6 with no location (no POSITION7) | 24 vertex | `RENUT_VERTEX_INPUTS_POSITION5_6` 1 (new): locations 30 and 31. asura-nx's POSITION5-7 rows take 29-31 and cannot be on with NORMAL2; these fill the 32 inputs |
+| TANGENT1 passed from the vertex to the pixel shader (`oTangent1` / `iTangent1` undeclared) | a few of each | `{ Tangent, 1 }` in the interpolators, last (every other keeps its location); `RENUT_INTERPOLATOR_TANGENT1_OFF` leaves it out |
+
+The 158 again with the fixed translator: 0 errors. The host reads the same table (render/vertex_format.cpp), so its
+input layouts follow. For the base: the POSITION5-6 rows and the TANGENT1 interpolator are port switches it could carry
+(off by default), as it carries pgr3-nx's NORMAL2.

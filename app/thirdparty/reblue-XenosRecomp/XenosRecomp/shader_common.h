@@ -69,13 +69,29 @@
 // cache and 30,588 front-end draws were skipped in 10 s. Location 29, free while POSITION5-7 are off (asura-nx's rows
 // take 29-31 when on, so the two cannot both be on). A port switch, off by default (every pipeline would get
 // one more zero-stream attribute; pgr3-nx defines it 1); the host binds the row like any other (render/vertex_format.cpp reads this table).
+// pgr4-nx (2026-12-04): on here: 122 of Project Gotham Racing 4's vertex shaders read NORMAL2 (PGR3's engine), the
+// first PC build's DXC errors (docs/pgr4-notes.md, "The shaders on the PC").
 #ifndef RENUT_VERTEX_INPUT_NORMAL2
-#define RENUT_VERTEX_INPUT_NORMAL2 0
+#define RENUT_VERTEX_INPUT_NORMAL2 1
 #endif
 #if RENUT_VERTEX_INPUT_NORMAL2 && !RENUT_VERTEX_INPUTS_POSITION5_7
 #define RENUT_VERTEX_INPUT_NORMAL2_ROW(X) X(Normal, 2, 29)
 #else
 #define RENUT_VERTEX_INPUT_NORMAL2_ROW(X)
+#endif
+
+// pgr4-nx (2026-12-04): POSITION5 and POSITION6 beside NORMAL2: 24 of Project Gotham Racing 4's vertex shaders read the
+// two (none POSITION7), with no row they had no vk::location and DXC refused the SPIR-V, as NORMAL2 had. asura-nx's
+// POSITION5-7 rows take 29-31 and so cannot be on with NORMAL2 (29); these take the two left, 30 and 31, which fills the
+// 32 inputs. A port switch, on here (1), off by default elsewhere; needs NORMAL2 on and POSITION5_7 off.
+#ifndef RENUT_VERTEX_INPUTS_POSITION5_6
+#define RENUT_VERTEX_INPUTS_POSITION5_6 1
+#endif
+#if RENUT_VERTEX_INPUTS_POSITION5_6 && RENUT_VERTEX_INPUT_NORMAL2 && !RENUT_VERTEX_INPUTS_POSITION5_7 && \
+    !defined(RENUT_VERTEX_INPUTS_MORPH)
+#define RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X) X(Position, 5, 30) X(Position, 6, 31)
+#else
+#define RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X)
 #endif
 
 // SPIR-V vertex input locations for reNut, shared with its host input-layout
@@ -108,7 +124,8 @@
     RENUT_VERTEX_INPUTS_23_27(X) \
     X(Tangent,   1, 28)  /* rr6-nx (23 there) */ \
     RENUT_VERTEX_INPUTS_29_31(X) \
-    RENUT_VERTEX_INPUT_NORMAL2_ROW(X)
+    RENUT_VERTEX_INPUT_NORMAL2_ROW(X) \
+    RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X)
 
 // SPEC_CONSTANTS_ONLY keeps the HLSL below out of host C++ TUs, which IntelliSense would otherwise parse.
 #if (!defined(__cplusplus) || defined(__INTELLISENSE__)) && !defined(SHADER_COMMON_SPEC_CONSTANTS_ONLY)

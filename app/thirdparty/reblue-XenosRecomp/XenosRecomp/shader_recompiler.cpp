@@ -445,6 +445,12 @@ static constexpr std::pair<DeclUsage, size_t> INTERPOLATORS[] =
 #ifdef RENUT_INTERPOLATOR_POSITION1  // renut-ultimate: opt-in (every shader declares every interpolator)
     { DeclUsage::Position, 1 },
 #endif
+    // pgr4-nx (2026-12-04): Project Gotham Racing 4's shaders pass a vector through TANGENT1 (vertex shaders write
+    // oTangent1, pixel shaders read iTangent1: the first PC build's DXC errors). Last, so every interpolator before it
+    // keeps its location. On in this port; RENUT_INTERPOLATOR_TANGENT1_OFF leaves it out.
+#ifndef RENUT_INTERPOLATOR_TANGENT1_OFF
+    { DeclUsage::Tangent, 1 },
+#endif
 #endif
 };
 
