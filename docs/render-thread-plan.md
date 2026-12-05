@@ -63,8 +63,15 @@ default, so theirs stand. This port's targets are 460 and up now (300 is 460, an
 | 466 | the render ring: the next-item test for the prefetch relaxed, the slot after it prefetched | 12 | -1.3 % (spread 0.29 us) | yes |
 | 468 | the draw trace: each draw prefetches what the draw at its place read a frame before | 12 | +3.6 % (spread 0.63 us) | removed |
 | 469 | State().mutex kept across published locked draws (8 at most; let go before any wait) | 18 | -1.9 % (spread 0.32 us; the menu: -1.7 %) | yes |
-| 470 | the mesh objects in sets of two entries | 19 | -0.8 % (spread 0.38 us) | yes |
-| 471 | the bound fetches' stream sources from their slot's last source; their elements matched once a shader and declaration | | being measured | |
+| 470 | the mesh objects in sets of two entries | 19 + 18 | -0.8 %, then -1.7 % (spread 0.38-0.43 us) | yes |
+| 471 | the bound fetches' stream sources from their slot's last source; their elements matched once a shader and declaration | 18 | +0.6 % (spread 0.52 us: noise) | kept (exact, no cost) |
+| 472 | an eager kick's list ended and submitted by the command stage (no drain at each kick) | 30 | us a draw -0.1 % (the waits are not busy time); fps 29.56 against 29.20, at the game's 30 fps cap | yes |
+
+472's own counters: the stage's drains ~899 a 10 s report with it off, ~302 with it on; the render thread's waits in
+them ~650 ms against ~370 ms (about 1 ms a frame off the frame's path). The ~300 left (one a frame) are drains before
+an object went (plume's destroy hook, on the render thread with the stage holding commands): which object, the next
+build's counters say. With 466-472 the Quebec start runs at the game's 30 fps in both halves (27.8-28.5 fps before),
+so from here the render thread's us a draw is the measure there, and a heavier scene (Tokyo) the frame rate's.
 
 470's counters, a 10 s report each half: on, ~6,000 objects made and ~62,000 misses for ~506,000 answers; off,
 ~31,000 made and ~87,000 misses for ~462,000 answers (the misses left are mostly draws from ranges, dynamic streams).
