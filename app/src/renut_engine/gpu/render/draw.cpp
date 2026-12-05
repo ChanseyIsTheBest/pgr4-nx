@@ -1317,7 +1317,7 @@ uint64_t g_contained_draws = 0, g_contained_bytes = 0;  // the 10 s line's
 
 [[gnu::always_inline]] inline bool FetchContainedOn() {
   static const bool on = REXCVAR_GET(pgr4_fetch_copy_contained);
-  return on;
+  return on && banjo::renut_gpu::g_ab_off_plain != 304;  // A/B 304
 }
 
 ContainedCopy &ContainedFor(const u8 *src, u32 size) {
@@ -4805,6 +4805,26 @@ uint64_t g_diag_push_float[4] = {};  // [0] VS bytes, [1] PS bytes, [2] VS bytes
 // with the pushed bytes, and those the same (the game set them again unchanged: copied by the recording, pointed at by
 // the replay and compared here for nothing).
 uint64_t g_const_compared = 0, g_const_same = 0;
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task): the compare of a held, dirty group with the pushed bytes
+// finds it the same in 4-5 % of the cases on PGR4's console race (the 10 s line's "the same"): the compare (both
+// groups' lines) then costs more than the pushes it saves. While under 1 in 10 of the groups compared are the same,
+// the group is pushed without the compare (the same bytes pushed again: the buffer holds what it held, exactly); 1
+// group in 32 is still compared, to follow the rate. Off: every such group compared, as before.
+REXCVAR_DEFINE_BOOL(pgr4_push_constants_skip_compare, true, "PGR4/Enhancements",
+                    "Renut's renderer: a dirty float constant group the pushed buffer holds is pushed again without "
+                    "comparing it while fewer than 1 in 10 of the groups compared turn out the same (PGR4: 4-5 %); "
+                    "1 in 32 is still compared to follow the rate. Exact (the same bytes pushed again)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct ConstCompareRate {
+  u32 seen = 0, same = 0, tick = 0;
+  bool skip = false;
+};
+ConstCompareRate g_const_rate;
+uint64_t g_const_skipped = 0;  // the 10 s line's
+[[gnu::always_inline]] inline bool ConstSkipCompareOn() {
+  static const bool on = REXCVAR_GET(pgr4_push_constants_skip_compare);
+  return on && banjo::renut_gpu::g_ab_off_plain != 300;  // A/B 300
+}
 bool g_diag_draw_no_ps = false;
 inline bool DiagPushOn() {
   static const bool on = REXCVAR_GET(banjo_renut_diag_push_lines);
@@ -5157,10 +5177,24 @@ bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecor
       }
       if (!(registers & ~held) && !((dirty >> bit) & 1))
         continue;  // valid, and the replay has not written it since
+      // pgr4-nx (2026-12-05, pgr4_push_constants_skip_compare): pushed without the compare while it rarely pays.
+      if (g_const_rate.skip && ConstSkipCompareOn() && (++g_const_rate.tick & 31u) != 0) {
+        push |= uint64_t(1) << bit;
+        ++g_const_skipped;
+        continue;
+      }
       const bool differs =
           ConstantGroupDiffers(last.bytes + group * kConstantGroupBytes, constants.Register(group * 4), registers);
       ++g_const_compared;
       g_const_same += !differs;
+      if (ConstSkipCompareOn()) {
+        ++g_const_rate.seen;
+        g_const_rate.same += !differs;
+        if (g_const_rate.seen >= 1024u) {
+          g_const_rate.skip = g_const_rate.same * 10u < g_const_rate.seen;
+          g_const_rate.seen = g_const_rate.same = 0;
+        }
+      }
       if (differs)
         push |= uint64_t(1) << bit;
       else
@@ -5809,6 +5843,33 @@ inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetc
   return g_texture_slot_memo[h >> 20];
 }
 
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task): the lines TextureMemoSlot reads for this texture, fetched
+// ahead and not read: FillTextures' first pass over a draw's slots did the whole lookup there (its compare loads), so
+// each slot's miss came after the last; now they all start together and the second pass finds them arriving.
+REXCVAR_DEFINE_BOOL(pgr4_texture_memo_prefetch, true, "PGR4/Enhancements",
+                    "Renut's renderer: FillTextures' first pass over a draw's texture slots prefetches each one's memo "
+                    "set (both ways, both lines) instead of looking it up, so the slots' cache misses overlap. Prefetches "
+                    "only")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool TextureMemoPrefetchOn() {
+  static const bool on = REXCVAR_GET(pgr4_texture_memo_prefetch);
+  return on && banjo::renut_gpu::g_ab_off_plain != 301;  // A/B 301
+}
+inline void TextureMemoPrefetch(u32 texture_va, const TextureFetch &fetch) {
+  const u32 h = (texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u;
+  if (sasrt::gpu_round::On(sasrt::gpu_round::kRt2TextureMemoTwoWay)) {
+    const char *set = reinterpret_cast<const char *>(&g_texture_slot_memo[(h >> 21) << 1]);
+    __builtin_prefetch(set);
+    __builtin_prefetch(set + 64);
+    __builtin_prefetch(set + 128);
+    __builtin_prefetch(set + 192);
+    return;
+  }
+  const char *e = reinterpret_cast<const char *>(&g_texture_slot_memo[h >> 20]);
+  __builtin_prefetch(e);
+  __builtin_prefetch(e + 64);
+}
+
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): 'slot_fx' (32 entries, or null) receives each bound slot's effects (its
 // memo entry's on a hit, the bind's otherwise) and 'all_memo' whether every bound slot went through the memo (a
 // texture header to key it), for the chain's reuse of the next draw.
@@ -6298,6 +6359,12 @@ u32 FetchByBaseHeader(const TextureFetch &fetch) {
     const SlotLast &last = g_slot_last[r];
     if (persistent && last.valid && last.va == va && SameBytes<24>(last.device, fetches[r].dword))
       continue;  // banjo-nx (2026-10-26): answered by the slot's last (most likely)
+    if (TextureMemoPrefetchOn()) {
+      // pgr4-nx (2026-12-05, pgr4_texture_memo_prefetch): the memo set's lines only, no compare, so the draw's slots'
+      // misses overlap (TextureMemoSlot's compare here waited on each in turn: 53 % of its console samples on it).
+      TextureMemoPrefetch(va, fetches[r]);
+      continue;
+    }
     const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
     if (m.va == va && m.fx.transition[0])
       __builtin_prefetch(&m.fx.transition[0]->layout);
@@ -8240,9 +8307,27 @@ struct MeshProbe {
   u32 ib[4] = {};
 };
 
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task): see MeshObjectHit's reproof.
+REXCVAR_DEFINE_BOOL(pgr4_mesh_reprove_prefetch, true, "PGR4/Enhancements",
+                    "Renut's renderer: a mesh object proven again after a kick fetches every part's copy and first card "
+                    "lines before it proves them, so their cache misses overlap. Prefetches only")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool MeshReprovePrefetchOn() {
+  static const bool on = REXCVAR_GET(pgr4_mesh_reprove_prefetch);
+  return on && banjo::renut_gpu::g_ab_off_plain != 303;  // A/B 303
+}
 inline bool MeshObjectsOn(int ab) {
   static const bool on = REXCVAR_GET(banjo_renut_mesh_objects);
   return on && ab != 42 && banjo::renut_gpu::ExactStreamsOn();
+}
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task): see FastDrawLocked's prefetch of the index buffer header.
+REXCVAR_DEFINE_BOOL(pgr4_ib_header_prefetch, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path prefetches an indexed draw's index buffer header (guest memory) as it "
+                    "starts, before the stages ahead of the geometry. Prefetch only. In-run A/B target 305")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool IbHeaderPrefetchOn() {
+  static const bool on = REXCVAR_GET(pgr4_ib_header_prefetch);
+  return on && banjo::renut_gpu::g_ab_off_plain != 305;
 }
 
 inline uint64_t MeshMix(uint64_t h, uint64_t v) {
@@ -8371,6 +8456,20 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
     return false;
   }
   if (e.proven_flush != g_flush_serial) {
+    // pgr4-nx (2026-12-05, pgr4_mesh_reprove_prefetch): every part's copy and its first card lines fetched before the
+    // proofs below, so their misses overlap (each part's copy, then its cards, waited in turn: ~1,200 such reproofs a
+    // frame in PGR4's race; PagesClean 4.6 % of the render thread, 68 % of it on those loads).
+    if (MeshReprovePrefetchOn()) {
+      for (u32 i = 0; i < p.count; ++i) {
+        if (e.copies[i])
+          __builtin_prefetch(e.copies[i]);
+        PrefetchCards(e.guest[i], e.guest_bytes[i]);
+      }
+      if (call.indexed) {
+        __builtin_prefetch(e.indices);
+        PrefetchCards(e.index_src, e.index_bytes);
+      }
+    }
     // The interval's proof of every part (and their use for the idle passes), as WholeStreamCopy / WholeIndexCopy do.
     for (u32 i = 0; i < p.count; ++i) {
       if (SparseStreamsOn() && !e.copies[i])
@@ -14548,6 +14647,14 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const GuestDevice device(device_state);
   if (!device.valid())
     return FastMiss(kFastNoState);
+  // pgr4-nx (2026-12-05, pgr4_ib_header_prefetch / A/B 305): the index buffer's header in guest memory, which
+  // WholeGeometryTry reads (its byte swaps 8 % of that function's console samples) after the shaders, the targets and the
+  // texture words: fetched now, while those run.
+  if (call.indexed && IbHeaderPrefetchOn()) {
+    if (const u32 ib_va = device.U32(d3d::kDeviceOffsetIndexBuffer))
+      if (const auto *ib = GuestPtr<const d3d::IndexBuffer>(ib_va))
+        __builtin_prefetch(ib);
+  }
 
   // banjo-nx (2026-10-28, host packets): this state's packet, when one holds (its first lines came an op ago). The slot
   // gets this draw's answers at the end when it has none for this state, or stale ones. A/B 65's off half neither takes
@@ -16210,8 +16317,9 @@ std::string FastDrawReport() {
 #if defined(PLUME_DEKO3D)
   if (g_const_compared) {  // banjo-nx (2026-10-28)
     const uint64_t compared = std::exchange(g_const_compared, 0), same = std::exchange(g_const_same, 0);
-    out += fmt::format(" written constant groups compared with the pushed {}, the same {:.1f} %,", compared,
-                       100.0 * double(same) / double(compared));
+    out += fmt::format(" written constant groups compared with the pushed {}, the same {:.1f} %, pushed without the "
+                       "compare {} (pgr4_push_constants_skip_compare),",
+                       compared, 100.0 * double(same) / double(compared), std::exchange(g_const_skipped, 0));
   }
 #endif
   if (HostPacketsOn())  // banjo-nx (2026-10-28, host packets)

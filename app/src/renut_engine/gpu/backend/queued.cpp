@@ -227,6 +227,12 @@ struct DrawCapture {
   u32 resolve_targets[kResolveTargetWords] = {};  // blur-nx (2026-11-13, M-35): a resolve's device words (draw.h)
   float clear_viewport[4] = {};                    // blur-nx (2026-11-13, #55): a clear's viewport (draw.h)
   u32 held = 0;  // bangaio-nx (2026-10-29): the bytes it holds, set when it goes back to the pool (CapturePool::Give)
+  // pgr4-nx (2026-12-05, the user's 24 h render-thread task): 'held' and 'big' measured on the game thread when the
+  // capture is queued (CapturePool::Measure), its vectors' lines there still in that core's cache; the render thread's
+  // Give then reads these two instead of the four vectors' capacities (37 % of Give's console samples on that read,
+  // again in KeepLocked's IsBig 32 captures later). A capture queued another way is measured in Give as before.
+  bool big = false;
+  bool measured = false;
   // blur-nx (2026-11-13, #13, banjo_renut_deferred_narrow): a narrowed whole capture's device (allocated once per
   // pooled capture, not initialised: a narrowed capture writes every byte the render thread reads).
   std::unique_ptr<u8[]> narrow;
@@ -258,6 +264,14 @@ bool DeltasVerifyOn();
 std::atomic<uint64_t> g_pool_new{0}, g_pool_deleted{0};
 class CapturePool {
 public:
+  // pgr4-nx (2026-12-05): see DrawCapture::measured.
+  static void Measure(DrawCapture &c) {
+    if (banjo::renut_gpu::g_ab_off_plain == 302) [[unlikely]]  // A/B 302: measured in Give, as before
+      return;
+    c.held = HeldBytes(c);
+    c.big = IsBig(c);
+    c.measured = true;
+  }
   // bangaio-nx (2026-10-29): room for the most the pool keeps, so that no push under the lock reallocates.
   CapturePool() {
     free_.reserve(kMaxFreeSmall);
@@ -389,7 +403,11 @@ public:
       const bool binding_reset = ::rex::LatchedFlag(binding_reset_latch, [&] { return bool(REXCVAR_GET(deadpool_capture_binding_reset)); });
       if (binding_reset)
         capture->binding = 0;  // deadpool-nx: an undrawn capture's LastBindingOf answer
-      capture->held = HeldBytes(*capture);  // its lines are this thread's now: not read again under the lock
+      if (!capture->measured) {  // pgr4-nx (2026-12-05): measured when queued, else here as before
+        capture->held = HeldBytes(*capture);  // its lines are this thread's now: not read again under the lock
+        capture->big = IsBig(*capture);
+      }
+      capture->measured = false;  // measured again when it is next queued
       if (CaptureBatchesOn() && render_thread) {
         std::vector<DrawCapture *> &given = render_given_;
         given.push_back(capture);
@@ -450,7 +468,7 @@ private:
   // Under mutex_; 'small': SmallCapturesOn().
   bool KeepLocked(DrawCapture *c, bool small) {
     // ssasr-nx (2026-11-27, batch 5 N23): a capture holding a big buffer to big_ (its bytes count toward the same cap).
-    const bool big = ::ssasr::host50::On(::ssasr::host50::N(23)) && IsBig(*c);
+    const bool big = ::ssasr::host50::On(::ssasr::host50::N(23)) && c->big;  // pgr4-nx: measured (Give)
     std::vector<DrawCapture *> &list = big ? big_ : free_;
     std::vector<u32> &held = big ? big_held_ : free_held_;
     const size_t count = free_.size() + big_.size();
@@ -1221,6 +1239,7 @@ bool StagingOn();                    // (the same)
                                            &FinishStagedCapture);
     return;
   }
+  CapturePool::Measure(*capture);  // pgr4-nx (2026-12-05): its lines are this thread's now
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_prefetch_next): the capture and its device bytes, written on the game thread's core,
   // are fetched into the render thread's cache while it does the item before this one.
   render_thread::QueuePrefetchedPlain(capture, capture->narrowed ? capture->narrow.get() : capture->state.data(),
@@ -1236,6 +1255,7 @@ bool StagingOn();                    // (the same)
                                            &FinishStagedCapture);
     return;
   }
+  CapturePool::Measure(*capture);  // pgr4-nx (2026-12-05)
   render_thread::QueuePrefetchedPlain(capture, capture->state.data(), &RunCaptureItem, capture);
 }
 
