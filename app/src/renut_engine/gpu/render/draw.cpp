@@ -1289,6 +1289,65 @@ FetchCopy &FetchCopyFor(const u8 *src, u32 size) {
   return g_fetch_copies[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchCopyBits)];
 }
 
+// pgr4-nx (2026-12-05, the user: "Yes, the copies"): a draw's fetch copy found INSIDE one already queued this kick.
+// PGR4 draws from one big dynamic vertex buffer with a fetch constant per draw that starts at the draw's own offset and
+// runs to the buffer's end (pgr4_fetch_copy_census, Ryujinx: five draws copying 2,520,000 / 2,519,916 / 2,519,888 /
+// 2,519,664 / 2,519,412 bytes ending at the same address; Tokyo on the console: 2.4 MB a draw, 14-37 MB a frame in
+// the slow stretches). Every copy queued since the last kick reads guest memory at the kick (FlushVertexFillsLocked),
+// so a range inside a queued one holds the same bytes there: the draw points into it. Kept per end address and per
+// 16-byte phase of the start: tools/deko3d_glsl_opt.py's aw4 pass needs every slot base a multiple of 16, which an
+// offset of a multiple of 16 into a copy keeps (at most four copies of a buffer a kick, one per phase of its 4-byte
+// aligned starts, instead of one a draw). Same upload chunk only (the slots count from the chunk). Exact.
+REXCVAR_DEFINE_BOOL(pgr4_fetch_copy_contained, true, "PGR4/Enhancements",
+                    "Renut's renderer, deko3d: a draw whose vertex fetch data lies inside a copy another draw queued "
+                    "since the last kick (the same end, a start a multiple of 16 bytes on) reads that copy instead of "
+                    "making its own (PGR4's draws each copied a dynamic buffer from their offset to its end, about "
+                    "2.4 MB a draw). Exact: every queued copy reads guest memory at the kick")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct ContainedCopy {
+  const u8 *src = nullptr;  // the copy's first byte (the lead included)
+  const u8 *end = nullptr;
+  const plume::RenderBuffer *buffer = nullptr;
+  u32 offset = 0;  // in the chunk, as FetchCopy::offset
+  uint64_t generation = 0;
+};
+constexpr u32 kContainedBits = 8;
+ContainedCopy g_contained_copies[1u << kContainedBits];
+uint64_t g_contained_draws = 0, g_contained_bytes = 0;  // the 10 s line's
+
+[[gnu::always_inline]] inline bool FetchContainedOn() {
+  static const bool on = REXCVAR_GET(pgr4_fetch_copy_contained);
+  return on;
+}
+
+ContainedCopy &ContainedFor(const u8 *src, u32 size) {
+  const uintptr_t end = reinterpret_cast<uintptr_t>(src) + size;
+  const uint64_t key = uint64_t(end) ^ (uint64_t(reinterpret_cast<uintptr_t>(src) & 15u) << 52);
+  return g_contained_copies[(key * 0x9E3779B97F4A7C15ull) >> (64 - kContainedBits)];
+}
+
+// The offset of [src, src + size) inside a copy queued this kick into 'chunk', or UINT32_MAX.
+u32 FetchContainedOffset(const u8 *src, u32 size, const plume::RenderBuffer *chunk) {
+  if (!FetchContainedOn() || !src || !chunk)
+    return UINT32_MAX;
+  const ContainedCopy &e = ContainedFor(src, size);
+  if (e.generation != g_fetch_copy_generation || e.buffer != chunk || e.end != src + size || e.src > src ||
+      ((src - e.src) & 15) != 0)
+    return UINT32_MAX;
+  return e.offset + u32(src - e.src);
+}
+
+// A copy just queued: the one later draws of this kick look for (the earliest start of its end and phase wins).
+void FetchContainedNote(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 offset) {
+  if (!FetchContainedOn() || !src || !chunk)
+    return;
+  ContainedCopy &e = ContainedFor(src, size);
+  if (e.generation == g_fetch_copy_generation && e.buffer == chunk && e.end == src + size && e.src <= src &&
+      ((src - e.src) & 15) == 0)
+    return;  // a larger one of the same phase is already there
+  e = {src, src + size, chunk, offset, g_fetch_copy_generation};
+}
+
 // Streams queued in g_stream_fills since the last flush. The fills all read
 // guest memory at the flush, so a later draw that reads the same guest
 // vertices through the same host layout draws from the upload already queued.
@@ -8091,6 +8150,28 @@ uint64_t g_whole_draws = 0, g_range_draws = 0;  // the 10 s line's (WholeBuffers
 uint64_t g_base_draws = 0;  // banjo-nx (2026-10-27): of the whole draws, those drawn with their base vertex (FastDrawLocked)
 uint64_t g_fetch_fill_bytes = 0;  // banjo-nx (2026-10-27): fetch copies' bytes copied at the kicks (FlushVertexFillsLocked)
 uint64_t g_fetch_kept_draws = 0;  // banjo-nx (2026-10-27): draws that kept the fetch data of the draw before (A/B 36)
+// pgr4-nx (2026-12-05, the user: "Yes, the copies"): which guest buffers the fetch-data copies are (Tokyo's last two
+// minutes: 14-37 MB a frame of them in the slow stretches, 0-2.4 MB in the fast ones; each copy is the whole buffer its
+// fetch constant describes). Off: nothing is counted. On: per buffer (its address and size) the copies queued and their
+// bytes, the first vertex shader that asked, and the kicks that copied anything; a "[fetch census]" line every 10 s.
+REXCVAR_DEFINE_BOOL(pgr4_fetch_copy_census, false, "PGR4/Diagnostics",
+                    "A census of the renderer's fetch-data copies by guest buffer (address, size, copies, MB, the first "
+                    "vertex shader), logged every 10 s as \"[fetch census]\" lines. Diagnostics only: no change to "
+                    "what is drawn")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct FetchCensusEntry {
+  u32 size = 0;
+  uint64_t vs = 0;
+  uint64_t copies = 0;
+  uint64_t bytes = 0;
+};
+std::unordered_map<uint64_t, FetchCensusEntry> g_fetch_census;  // key: guest physical address << 32 | size
+uint64_t g_fetch_census_vs = 0;  // the draw's vertex shader, set by UploadVertexFetchData's callers
+uint64_t g_fetch_census_kicks = 0, g_fetch_census_kicks_all = 0;
+[[gnu::always_inline]] inline bool FetchCensusOn() {
+  static const bool on = REXCVAR_GET(pgr4_fetch_copy_census);
+  return on;
+}
 bool AnyPendingExports();
 u32 PendingExportSlotsMemo(u32 which, u32 address, u32 size);
 constexpr u32 kExportAnswerFetch = 0, kExportAnswerCopy = 32, kExportAnswerIndex = 64;
@@ -9437,6 +9518,16 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         FetchCopy &known = FetchCopyFor(c.src, c.size);
         reused[i] = FetchCopyHeld(known, c.src, c.size, chunk);
         reused_offset[i] = known.offset;
+        if (!reused[i]) {
+          // pgr4-nx (2026-12-05, pgr4_fetch_copy_contained): or inside a copy queued this kick.
+          const u32 inside = FetchContainedOffset(c.src, c.size, chunk);
+          if (inside != UINT32_MAX) {
+            reused[i] = true;
+            reused_offset[i] = inside;
+            ++g_contained_draws;
+            g_contained_bytes += c.size;
+          }
+        }
       }
       if (!reused[i])
         needed += (c.size + 15u) & ~15u;
@@ -9462,19 +9553,38 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
       continue;
     }
     if (c.size && !c.exported) {
+      bool queued = false;  // pgr4-nx (pgr4_fetch_copy_census)
       if (c.index == up_fetch_index && call.up_vertices) {
         std::memcpy(dst, c.src, c.size);
       } else if (shared) {
         FetchCopy &known = FetchCopyFor(c.src, c.size);
+        u32 inside = UINT32_MAX;
         if (FetchCopyHeld(known, c.src, c.size, alloc.ref.ref)) {
           at = known.offset;
+        } else if ((inside = FetchContainedOffset(c.src, c.size, alloc.ref.ref)) != UINT32_MAX) {
+          at = inside;  // pgr4-nx (2026-12-05, pgr4_fetch_copy_contained): inside a copy queued this kick
+          ++g_contained_draws;
+          g_contained_bytes += c.size;
         } else {
           g_copy_fills.push_back({c.src, dst, c.size});
+          queued = true;
           known = {c.src, c.size, g_fetch_copy_generation, alloc.ref.ref, at, g_flush_serial + 1, UploadRing::Resets(),
                    0, dst};
+          FetchContainedNote(c.src, c.size, alloc.ref.ref, at);
         }
       } else {
         g_copy_fills.push_back({c.src, dst, c.size});
+        queued = true;
+      }
+      if (queued && FetchCensusOn()) [[unlikely]] {
+        // pgr4-nx (2026-12-05, pgr4_fetch_copy_census): this draw queued a copy of the buffer.
+        FetchCensusEntry &e = g_fetch_census[(uint64_t(PhysicalOf(c.src + c.lead)) << 32) | (c.size - c.lead)];
+        if (!e.copies) {
+          e.size = c.size - c.lead;
+          e.vs = g_fetch_census_vs;
+        }
+        ++e.copies;
+        e.bytes += c.size;
       }
     }
     sc.vertex_fetch_slots[c.index] = (at + c.lead) | c.endian;  // port 406: past the lead bytes
@@ -12941,6 +13051,42 @@ void FlushVertexFillsLocked() {
       std::memset(c.dst + readable, 0, c.size - readable);
     g_fetch_fill_bytes += c.size;  // banjo-nx (2026-10-27): the 10 s line's
   }
+  if (FetchContainedOn()) {
+    // pgr4-nx (2026-12-05, pgr4_fetch_copy_contained): what it saved, every 10 s.
+    static auto next_contained = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    if (std::chrono::steady_clock::now() >= next_contained) {
+      next_contained = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      RGPU_INFO("[renut] fetch copies inside a copy queued this kick (pgr4_fetch_copy_contained), 10 s: {} draws read "
+                "one, {:.1f} MB not copied",
+                g_contained_draws, double(g_contained_bytes) / 1048576.0);
+      g_contained_draws = g_contained_bytes = 0;
+    }
+  }
+  if (FetchCensusOn()) [[unlikely]] {
+    // pgr4-nx (2026-12-05, pgr4_fetch_copy_census): the kicks, and every 10 s the buffers copied most (by bytes).
+    ++g_fetch_census_kicks_all;
+    if (!g_copy_fills.empty())
+      ++g_fetch_census_kicks;
+    static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    if (std::chrono::steady_clock::now() >= next) {
+      next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      std::vector<std::pair<uint64_t, FetchCensusEntry>> top(g_fetch_census.begin(), g_fetch_census.end());
+      std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
+      uint64_t all_bytes = 0, all_copies = 0;
+      for (const auto &t : top) {
+        all_bytes += t.second.bytes;
+        all_copies += t.second.copies;
+      }
+      RGPU_INFO("[fetch census] 10 s: {} copies, {:.1f} MB, of {} buffers; {} of {} kicks copied fetch data",
+                all_copies, double(all_bytes) / 1048576.0, top.size(), g_fetch_census_kicks, g_fetch_census_kicks_all);
+      for (size_t i = 0; i < top.size() && i < 8; ++i)
+        RGPU_INFO("[fetch census]   {:08X} {} bytes: {} copies, {:.1f} MB; first vertex shader {:016X}",
+                  uint32_t(top[i].first >> 32), top[i].second.size, top[i].second.copies,
+                  double(top[i].second.bytes) / 1048576.0, top[i].second.vs);
+      g_fetch_census.clear();
+      g_fetch_census_kicks = g_fetch_census_kicks_all = 0;
+    }
+  }
   g_copy_fills.clear();
   ++g_fetch_copy_generation;
 }
@@ -15051,6 +15197,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     const uint64_t old_data = sc.vertex_fetch_data;
     const u32 old_bytes = sc.vertex_fetch_bytes;
+    if (FetchCensusOn()) [[unlikely]]
+      g_fetch_census_vs = vs->hash;  // pgr4-nx (pgr4_fetch_copy_census)
     const UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
     if (!fetch_alloc)
       return -1;
@@ -19055,6 +19203,8 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     g_fetch_record.count = 0;
     g_fetch_record.unusable = call.up_vertices != nullptr;
   } else {
+    if (FetchCensusOn()) [[unlikely]]
+      g_fetch_census_vs = vs ? vs->hash : 0;  // pgr4-nx (pgr4_fetch_copy_census)
     fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
     // banjo-nx (2026-10-26): what it set: the mask's slots and the data's address and size.
     for (u32 bits = fetch_mask; bits; bits &= bits - 1)
