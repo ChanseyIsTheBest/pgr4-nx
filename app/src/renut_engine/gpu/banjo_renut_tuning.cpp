@@ -1328,13 +1328,18 @@ const char *AbName(int target) {
   case 238: return "runs and resolves wake the render thread as draws do (blur_renut_wake_batch_all, #28)";
   case 239: return "eight viewports kept, not one (blur_renut_viewport_memo, #32)";
   case 240: return "the mesh objects' generation raised only by a whole copy's drop (blur_renut_mesh_gen_whole_only, #36)";
-  // pgr4-nx (2026-12-05, the user's 24 h render-thread task): this port's own targets (256-511).
-  case 300: return "constants pushed without the compare while it rarely pays (pgr4_push_constants_skip_compare)";
-  case 301: return "texture memo sets prefetched before the slots are looked up (pgr4_texture_memo_prefetch)";
-  case 302: return "captures' pool bytes measured on the game thread (pgr4-nx CapturePool::Measure)";
-  case 303: return "mesh reproofs' copies and cards prefetched (pgr4_mesh_reprove_prefetch)";
-  case 304: return "fetch copies read inside a copy queued this kick (pgr4_fetch_copy_contained)";
-  case 305: return "the index buffer header prefetched as the fast path starts (pgr4_ib_header_prefetch)";
+  // pgr4-nx (2026-12-05, the user's 24 h render-thread task): this port's own targets, 460 and up. (They were 300-308
+  // at first, which ssasr-nx's GPU items already use, 300-341: an off half switched those off too.)
+  case 460: return "constants pushed without the compare while it rarely pays (pgr4_push_constants_skip_compare)";
+  case 462: return "captures' pool bytes measured on the game thread, kept on the draw's line (pgr4-nx CapturePool::Measure)";
+  case 463: return "mesh reproofs' copies and cards prefetched (pgr4_mesh_reprove_prefetch)";
+  case 464: return "fetch copies read inside a copy queued this kick (pgr4_fetch_copy_contained)";
+  case 465: return "the index buffer header prefetched as the fast path starts (pgr4_ib_header_prefetch)";
+  case 466: return "the render ring: the next-item test for its prefetch read relaxed, the slot after it prefetched (pgr4-nx)";
+  case 468: return "(removed: the draw trace, measured +3.6 % a draw)";
+  case 469: return "State().mutex kept across published locked draws, 8 at most (pgr4_render_hold_state_lock)";
+  case 470: return "the mesh objects in sets of two entries (pgr4_mesh_objects_2way)";
+  case 471: return "the bound fetches' stream sources from their slot's last source (pgr4_stream_source_memo)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

@@ -39,6 +39,64 @@ Baseline (f727bce2): 32.96 ms (GPU 26.73 ms, 28.5 fps, the 1 % low median 21.1 f
 |---|---|---|---|
 | base | f727bce2 | 32.96 ms | |
 | b1 | constants pushed without the compare while it rarely pays (pgr4_push_constants_skip_compare); five per-draw switches latched inline (ultimate.h) | 31.47 ms | -1.49 ms (-4.5 %) |
+| b2 | (b1 and the capture pool's measure on the game thread) | 31.68 ms | no further change |
+
+The in-run A/B (banjo_renut_ab_targets, 10 s on and 10 s off in turn, the race only): the render thread's us a draw,
+the mean of the per-cycle differences over the cycles (batches 4 and 5 together where both ran a target).
+
+**A caution on these targets.** They were numbered 300-308 at first, but ssasr-nx's GPU items already use 300-341
+(and 401). An off half of 301, 302, 306 or 308 also switched off an item that is on by default
+(ssasr_depth_slice_direct, ssasr_resolve_cleared_as_clear, ssasr_gpu_fetch_conversion_hi, a shader batch item):
+those results measured two changes at once. 300, 303, 304, 305 and 307 collided only with items that are off by
+default, so theirs stand. This port's targets are 460 and up now (300 is 460, and so on).
+
+| A/B | What | Cycles | On - off | Kept |
+|---|---|---|---|---|
+| 300 (460) | constants pushed without the compare while it rarely pays | 5 | -1.2 % (spread 0.09 us) | yes |
+| 301 | texture memo sets prefetched before the slots are looked up | 5 | +1.9 % (mixed with another item) | removed |
+| 302 (462) | the capture's pool bytes measured on the game thread | 12 | +0.9 % (mixed with another item) | moved (below), measured again |
+| 303 (463) | the mesh reproofs' copies and cards prefetched | 12 | -0.1 % | kept (no cost) |
+| 304 (464) | fetch copies read inside a copy queued this kick | 12 | +0.5 % (the stationary car; Tokyo's copies 7.3 -> 1.9 MB a frame) | yes |
+| 305 (465) | the index buffer header prefetched as the fast path starts | 7 | -0.4 % (spread 0.16 us) | kept (no cost) |
+| 307 | the draw path's switches' lines prefetched as a draw starts | 12 | +1.2 % (spread 0.59 us) | removed |
+| 462 | the capture's held / big / measured on the line the draw reads; KeepLocked given them | 12 | -0.5 % (spread 0.43 us) | yes (no cost) |
+| 466 | the render ring: the next-item test for the prefetch relaxed, the slot after it prefetched | 12 | -1.3 % (spread 0.29 us) | yes |
+| 468 | the draw trace: each draw prefetches what the draw at its place read a frame before | 12 | +3.6 % (spread 0.63 us) | removed |
+| 469 | State().mutex kept across published locked draws (8 at most; let go before any wait) | 18 | -1.9 % (spread 0.32 us; the menu: -1.7 %) | yes |
+| 470 | the mesh objects in sets of two entries | 19 | -0.8 % (spread 0.38 us) | yes |
+| 471 | the bound fetches' stream sources from their slot's last source; their elements matched once a shader and declaration | | being measured | |
+
+470's counters, a 10 s report each half: on, ~6,000 objects made and ~62,000 misses for ~506,000 answers; off,
+~31,000 made and ~87,000 misses for ~462,000 answers (the misses left are mostly draws from ranges, dynamic streams).
+
+From batch 9 on, the menus are driven by hand with a screenshot at each step (the script's fixed waits lost a press
+twice and measured the Time Attack menu and the Arcade Challenge screen), then bench_measure.sh starts the race and
+ab_agg.py --after takes the cycles from the race's start on.
+
+The draw trace's own cost was 2.3 % of the render thread (its slots and prefetches), and its prefetches, a few dozen
+lines a draw, many of them wrong, pushed useful lines out of the A57's 32 KB two-way L1: FillTextures went from
+3.2 % to 8.2 % of the render thread with it on.
+
+## Where the render thread goes now (batch 5's profile, functions classified)
+
+| Kind | Share |
+|---|---|
+| Emulation of the 360's GPU and D3D (state translation, vertex caching and proofs, constants, textures, EDRAM, pipeline key) | ~71 % |
+| Replaying the game thread's captures (ring, capture pool, device rebuild, locks) | ~11 % |
+| What a native renderer does too (deko3d commands, binding, the draw call) | ~13 % |
+| Copies and samples without a symbol | ~5 % |
+
+The renderer's counters (a 10 s report, ~2,000 draws a frame): ~2,040 copies proven a frame, 0.3 % of them with a
+written page; mesh objects answered 76 % of the draws, ~143 made again a frame (two live meshes on one entry of the
+direct-mapped table put each other out: A/B 470 makes it two-way); 13 % of the draws from ranges, nearly all streams
+written that frame (dynamic geometry).
+
+Prefetches of per-draw data gave nothing: the lines they ask for come late anyway, or were coming. What the batch 5
+profile showed instead (its ELF kept, so the lines are this build's): single loads of lines another core had just
+written, or that the draw before had let go. 302's measure had moved Give's wait from the vectors' capacities to its
+own flag, on the capture's last line, which the game thread had just written (1.3 % of the render thread on that
+one load); the render ring's next-slot test, an acquire, held every later load of the current draw until the game
+thread's line came over (1.3 %); the first load of each of ~10 switches the draw path reads (~3 % together).
 
 ## Not done, and why
 
