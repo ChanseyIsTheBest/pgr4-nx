@@ -66,6 +66,7 @@ default, so theirs stand. This port's targets are 460 and up now (300 is 460, an
 | 470 | the mesh objects in sets of two entries | 19 + 18 | -0.8 %, then -1.7 % (spread 0.38-0.43 us) | yes |
 | 471 | the bound fetches' stream sources from their slot's last source; their elements matched once a shader and declaration | 18 | +0.6 % (spread 0.52 us: noise) | kept (exact, no cost) |
 | 472 | an eager kick's list ended and submitted by the command stage (no drain at each kick) | 30 | us a draw -0.1 % (the waits are not busy time); fps 29.56 against 29.20, at the game's 30 fps cap | yes |
+| 473 | SMAA's blend-pass framebuffers kept for four target surfaces (no framebuffer destroyed a frame) | 31 (Tokyo) | drains 300 -> 1 a 10 s report, ~195 ms of waits -> ~0.5; us a draw +0.0 %; both halves at 30 fps | yes |
 
 472's own counters: the stage's drains ~899 a 10 s report with it off, ~302 with it on; the render thread's waits in
 them ~650 ms against ~370 ms (about 1 ms a frame off the frame's path). The ~300 left (one a frame) are drains before
