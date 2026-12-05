@@ -1344,6 +1344,8 @@ const char *AbName(int target) {
   case 473: return "SMAA's blend-pass framebuffers kept for four target surfaces (pgr4_smaa_target_framebuffers)";
   case 474: return "(removed: the texture headers' prefetch, neutral in the race)";
   case 475: return "(removed: the render-state numbers' recent four, neutral in the race)";
+  case 476: return "(removed: the draw trace's notes and helper on the system core, +1.9 % a draw)";
+  case 477: return "(removed: the render-state words numbered on the game thread at capture, -0.1 %)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

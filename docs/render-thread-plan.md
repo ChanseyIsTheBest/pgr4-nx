@@ -69,6 +69,8 @@ default, so theirs stand. This port's targets are 460 and up now (300 is 460, an
 | 473 | SMAA's blend-pass framebuffers kept for four target surfaces (no framebuffer destroyed a frame) | 31 (Tokyo) | drains 300 -> 1 a 10 s report, ~195 ms of waits -> ~0.5; us a draw +0.0 %; both halves at 30 fps | yes |
 | 474 | FillTextures' first pass prefetches the slots' guest headers and epoch buckets | 13 | +0.3 % (spread 0.37 us) | removed |
 | 475 | the render-state numbers of the last four contents looked at before the table | 11 | +0.2 % (spread 0.08 us) | removed |
+| 476 | the draw trace: each draw notes the lines it reads first; a helper thread on the system core prefetches the next draws' (from a frame before) into the shared L2 | 16 (Tokyo, helper alone) + 31 (Quebec, notes and helper) | -1.9 % for the helper alone; +1.9 % (spread 0.16 us) with the notes counted | removed |
+| 477 | the call-level prototype: the render-state words gathered and numbered on the game thread at capture; the render thread skips them while the number holds | 15 (Tokyo) | -0.1 % (spread 0.04 us) | removed (and it adds game-thread work) |
 
 **472 broke the queue's one-thread rule, fixed in batch 16.** The render thread's swap-chain acquire at the present (dkQueueAcquireImage, a queue operation) waited only for the stage's last present; with 472 the worker could be submitting the frame's kick lists at that moment. Two threads on one DkQueue: a GPU fault in the menus once (batch 15; "the GPU faulted executing an earlier frame", then the stage's present aborted), and once nvservices itself went down (the console off the network until the user restarted it), within the first hour of 472. The acquire now waits for the stage's last kick submit too (WaitStagedKicksLocked).
 
@@ -88,6 +90,11 @@ ab_agg.py --after takes the cycles from the race's start on.
 The draw trace's own cost was 2.3 % of the render thread (its slots and prefetches), and its prefetches, a few dozen
 lines a draw, many of them wrong, pushed useful lines out of the A57's 32 KB two-way L1: FillTextures went from
 3.2 % to 8.2 % of the render thread with it on.
+
+## Call-level translation and the idle core (the user's two choices, 2026-12-05/06)
+
+- **Call-level (capture-time) translation** can only take what needs nothing the render thread owns. For the pipeline key that is the 20 render-state words and their number (477): -0.1 %. The rest of the key (the shaders' bool masks, the targets' host formats, the spec answers from the shared constants) and every other stage's answers (host textures, surfaces, copies) read the render thread's objects; moving them means the renderer's state on the game thread (a rewrite), and work on a thread that is the bottleneck in many games (the user: options that do not add game-thread work).
+- **The idle core** (the system core, the command stage's, ~75 % idle): what can run there without the render thread waiting is prefetching. The helper (476) made the render thread's first loads L2 hits (-1.9 %), but the notes that tell it what to fetch cost the render thread more (+1.9 % net). Moving real work there (the kick's vertex conversions) changes when guest memory is read: not exact.
 
 ## Where the render thread goes now (batch 5's profile, functions classified)
 
