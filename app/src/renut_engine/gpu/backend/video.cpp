@@ -1185,6 +1185,12 @@ REXCVAR_DEFINE_BOOL(pgr4_stage_kick_submit, true, "PGR4/Enhancements",
                     "ended and submitted by the command stage after its last command, as the frame's last list is, "
                     "instead of the render thread waiting for the stage to drain at each kick")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr4-nx (2026-12-05): the StageCall of the last kick handed to the stage (0: none since the last wait). The render
+// thread's own queue operations wait for it first (WaitStagedKicksLocked): a deko3d queue is one thread's at a time.
+// Without it the swap chain's acquire at the present ran on the render thread while the worker submitted the
+// frame's kick lists: a GPU fault in the menus once, and once nvservices itself went down (the console off the
+// network), both within the first hour of 472.
+uint64_t g_last_kick_call = 0;
 bool StageKickSubmitOn(VideoState &s) {
   static const bool on = REXCVAR_GET(pgr4_stage_kick_submit);
   return on && banjo::renut_gpu::g_ab_off_plain != 472 && StageSubmitOn(s);
@@ -1232,6 +1238,13 @@ plume::RenderCommandList *SlotList(VideoState &s, uint32_t slot) {
 
 // banjo-nx (2026-11-21, item 5): video_internal.h.
 bool SubmitWasStaged(uint32_t slot) { return g_stage_submit[slot] != 0; }
+// pgr4-nx (2026-12-05): video_internal.h.
+void WaitStagedKicksLocked() {
+  if (g_last_kick_call) {
+    banjo::renut_gpu::record::WaitStageCall(g_last_kick_call);
+    g_last_kick_call = 0;
+  }
+}
 
 namespace {
 
@@ -1815,7 +1828,7 @@ void Video::KickLocked() {
   if (eager && !s.pending_list && detail::StageKickSubmitOn(s)) {
     plume::RenderCommandList *current = detail::SlotList(s, cur);
     detail::StageKickArgs args{s.queue.get(), current, ticket};
-    banjo::renut_gpu::record::StageCall(&detail::StageKickCall, &args, sizeof(args));
+    detail::g_last_kick_call = banjo::renut_gpu::record::StageCall(&detail::StageKickCall, &args, sizeof(args));
     banjo::renut_gpu::record::Hand();  // (its chunk goes out for 'current': the next commands are the next list's)
     ++s.kick_lists_used[cur];
     s.slot_list[cur] = next.get();

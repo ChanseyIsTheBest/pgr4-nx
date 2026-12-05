@@ -67,6 +67,10 @@ default, so theirs stand. This port's targets are 460 and up now (300 is 460, an
 | 471 | the bound fetches' stream sources from their slot's last source; their elements matched once a shader and declaration | 18 | +0.6 % (spread 0.52 us: noise) | kept (exact, no cost) |
 | 472 | an eager kick's list ended and submitted by the command stage (no drain at each kick) | 30 | us a draw -0.1 % (the waits are not busy time); fps 29.56 against 29.20, at the game's 30 fps cap | yes |
 | 473 | SMAA's blend-pass framebuffers kept for four target surfaces (no framebuffer destroyed a frame) | 31 (Tokyo) | drains 300 -> 1 a 10 s report, ~195 ms of waits -> ~0.5; us a draw +0.0 %; both halves at 30 fps | yes |
+| 474 | FillTextures' first pass prefetches the slots' guest headers and epoch buckets | 13 | +0.3 % (spread 0.37 us) | removed |
+| 475 | the render-state numbers of the last four contents looked at before the table | 11 | +0.2 % (spread 0.08 us) | removed |
+
+**472 broke the queue's one-thread rule, fixed in batch 16.** The render thread's swap-chain acquire at the present (dkQueueAcquireImage, a queue operation) waited only for the stage's last present; with 472 the worker could be submitting the frame's kick lists at that moment. Two threads on one DkQueue: a GPU fault in the menus once (batch 15; "the GPU faulted executing an earlier frame", then the stage's present aborted), and once nvservices itself went down (the console off the network until the user restarted it), within the first hour of 472. The acquire now waits for the stage's last kick submit too (WaitStagedKicksLocked).
 
 472's own counters: the stage's drains ~899 a 10 s report with it off, ~302 with it on; the render thread's waits in
 them ~650 ms against ~370 ms (about 1 ms a frame off the frame's path). The ~300 left (one a frame) are drains before

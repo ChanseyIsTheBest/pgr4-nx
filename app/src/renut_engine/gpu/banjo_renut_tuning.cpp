@@ -1342,6 +1342,8 @@ const char *AbName(int target) {
   case 471: return "the bound fetches' stream sources from their slot's last source (pgr4_stream_source_memo)";
   case 472: return "an eager kick's list ended and submitted by the command stage, no drain (pgr4_stage_kick_submit)";
   case 473: return "SMAA's blend-pass framebuffers kept for four target surfaces (pgr4_smaa_target_framebuffers)";
+  case 474: return "(removed: the texture headers' prefetch, neutral in the race)";
+  case 475: return "(removed: the render-state numbers' recent four, neutral in the race)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
