@@ -117,7 +117,22 @@ own flag, on the capture's last line, which the game thread had just written (1.
 one load); the render ring's next-slot test, an acquire, held every later load of the current draw until the game
 thread's line came over (1.3 %); the first load of each of ~10 switches the draw path reads (~3 % together).
 
-## Not done, and why
+## PGO + LTO (the user's choice, 2026-12-06)
 
-- PGO + LTO (the largest universal lever: Blur's render thread 14.75 -> 11.56 us a draw once trained again; N&B 17.7 ->
-  23.1 fps): asked of the user (the rule: PGO only when the user says).
+The largest universal lever left (Blur's render thread 14.75 -> 11.56 us a draw once trained again; N&B 17.7 -> 23.1
+fps). The user chose it on 2026-12-06 ("Do PGO+LTO"), asked for training in Tokyo, Time Attack, with the car driven
+forward, and for the full instrumented LTO build ("that's fine just do as many jobs as possible") when it proved long.
+
+- **The build is long.** PGR4's whole-program LTO link has 508 partitions, 1.26 GB of GIMPLE: one of 183 MB, 13 of
+  about 12 MB (about 19 minutes each in the instrumented build), 72 of 3-10 MB, the rest smaller. pgr3-nx's link took
+  12-14 minutes. The instrumented build runs its LTRANS with 14 jobs (`BANJO_SWITCH_LTO_JOBS=14` in the folder's cache;
+  the default 4 would take most of a day). The compile stage needs care too: 8 jobs at once ran out of memory on the
+  hot shards (`banjo_hot_shard_*.cpp`, several GB each), 3 compiled them.
+- **The training drive:** tools/pgr4_drive_minimap.py steers by the minimap (a screenshot a second; the route branch
+  closest to straight ahead; WRONG WAY turns it round; a reverse when the picture stops changing). Blind steering pinned
+  the default car on the start's hairpin; the Mini Cooper S (Class G) laps Tokyo's Shinjuku Kabukicho Loop at 15-60 mph.
+- **The comparison:** the same drive in the same place, 5 minutes, from the race start (the screenshots stall the game
+  about 250 ms a second, so fps is low for both; us a draw is the measure). HEAD's everyday NRO (1b445b16, batch 20),
+  driven: 15.34 us a draw over 29 reports of 10 s (render thread 39.7 ms a frame, GPU 27.6 ms, ~2,590 draws a frame);
+  on the line before the drive, 12.7 us. The render thread's samples while driving: FastDrawLocked 22.3 %,
+  FillTextures 7.0 %, WholeGeometryTry 6.9 %, PushFloatConstants 6.4 %, Run 3.4 %, PagesClean 3.2 %, DeviceForDraw 2.5 %.
