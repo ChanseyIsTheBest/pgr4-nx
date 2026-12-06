@@ -6,6 +6,10 @@ changes (per-draw work only for what changed; zero-copy vertex reads from guest 
 caching table (vertex proofs, texture binding sets, shader constants, the pipeline key, the capture replay, render
 targets / viewport / fixed-function). Universal (any XDK D3D game), pixel-identical.
 
+Outcome: the code changes took the render thread about 6.5 % a draw (Quebec's start, 16.3-16.6 -> ~15.45 us) and about
+2 ms a frame of waits; PGO + LTO, trained on a driven Tokyo race, took 39 % more a draw (15.22 -> 9.22 us driving in
+Tokyo: render thread 39.1 -> 25.4 ms a frame, under the GPU's 27.5). See the last sections.
+
 ## What was found first
 
 - **Dirty tracking exists.** Each draw's capture carries the 64-byte chunks of the D3D device that changed and the
@@ -123,16 +127,39 @@ The largest universal lever left (Blur's render thread 14.75 -> 11.56 us a draw 
 fps). The user chose it on 2026-12-06 ("Do PGO+LTO"), asked for training in Tokyo, Time Attack, with the car driven
 forward, and for the full instrumented LTO build ("that's fine just do as many jobs as possible") when it proved long.
 
-- **The build is long.** PGR4's whole-program LTO link has 508 partitions, 1.26 GB of GIMPLE: one of 183 MB, 13 of
-  about 12 MB (about 19 minutes each in the instrumented build), 72 of 3-10 MB, the rest smaller. pgr3-nx's link took
-  12-14 minutes. The instrumented build runs its LTRANS with 14 jobs (`BANJO_SWITCH_LTO_JOBS=14` in the folder's cache;
-  the default 4 would take most of a day). The compile stage needs care too: 8 jobs at once ran out of memory on the
-  hot shards (`banjo_hot_shard_*.cpp`, several GB each), 3 compiled them.
+**Result: the render thread 39 % cheaper a draw (15.22 -> 9.22 us) in a driven Tokyo race, 35 % a frame (39.1 -> 25.4
+ms, now under the GPU's 27.5 ms), fps 23.7 -> 29.3 and the 1 % low 12.0 -> 17.7 (both with the drive's screenshot
+stalls); the main game thread 22 % cheaper a frame too.** The profile is pgo-inplace/ (562 .gcda, the in-place form),
+trained on 1b445b16's sources (15c5a135 changes only a tool and this file).
+
+- **The build is long.** PGR4's whole-program LTO link has 508 partitions, 1.26 GB of GIMPLE: one of 183 MB (late in
+  GCC's cost order, so cheap: data), 13 of about 12 MB (19 minutes each with 4 jobs, 50 with 14), 72 of 3-10 MB, the
+  rest smaller. pgr3-nx's link took 12-14 minutes. With 14 LTRANS jobs (`BANJO_SWITCH_LTO_JOBS=14` in the folder's
+  cache; the default 4 would take most of a day) the instrumented link took 74 minutes, the optimised one 25. The
+  compile stage needs care too: 8 jobs at once ran out of memory on the hot shards (`banjo_hot_shard_*.cpp`, several
+  GB each); the scratch script built every other object at 14 jobs, then the hot shards and the link at 4.
 - **The training drive:** tools/pgr4_drive_minimap.py steers by the minimap (a screenshot a second; the route branch
-  closest to straight ahead; WRONG WAY turns it round; a reverse when the picture stops changing). Blind steering pinned
-  the default car on the start's hairpin; the Mini Cooper S (Class G) laps Tokyo's Shinjuku Kabukicho Loop at 15-60 mph.
-- **The comparison:** the same drive in the same place, 5 minutes, from the race start (the screenshots stall the game
-  about 250 ms a second, so fps is low for both; us a draw is the measure). HEAD's everyday NRO (1b445b16, batch 20),
-  driven: 15.34 us a draw over 29 reports of 10 s (render thread 39.7 ms a frame, GPU 27.6 ms, ~2,590 draws a frame);
-  on the line before the drive, 12.7 us. The render thread's samples while driving: FastDrawLocked 22.3 %,
-  FillTextures 7.0 %, WholeGeometryTry 6.9 %, PushFloatConstants 6.4 %, Run 3.4 %, PagesClean 3.2 %, DeviceForDraw 2.5 %.
+  closest to straight ahead, blended with the same branch farther on; WRONG WAY turns it round; when the picture stops
+  changing, a reverse at full lock toward the route). Blind steering pinned the default car on the start's hairpin;
+  the Mini Cooper S (Class G) laps Tokyo's Shinjuku Kabukicho Loop at 15-65 mph. The first training session was not
+  kept: after one lap the car stood 7 minutes against a barrier at a wide crossing (the near ring saw the road straight
+  on, the bend came later); the kept one (out/console_logs/pgo/tokyo_train2) drove 10 minutes, 3.5 laps (3:21, 2:11, a
+  session best), two short stops, after the menus and the loading.
+- **The comparison:** the same drive in the same place, 7 minutes from the rolling start (the screenshots stall the
+  game about 250 ms a second, so fps is low for both; us a draw is the measure), 41 reports of 10 s each:
+
+| | HEAD everyday (1b445b16) | PGO + LTO |
+|---|---|---|
+| Render thread, us a draw | 15.22 | 9.22 (-39 %) |
+| Render thread, ms a frame | 39.1 | 25.4 (-35 %) |
+| GPU, ms a frame | 27.0 | 27.5 |
+| fps / 1 % low | 23.7 / 12.0 | 29.3 / 17.7 |
+| Draws a frame | ~2,570 | ~2,750 |
+| Profile samples a frame: render thread / main game thread | 370 / 266 | 221 / 208 |
+
+  The halves of each run differ by about 1.5 %; a first baseline run (an older driver, 5 minutes) gave 15.34 us. The
+  render thread's split stays the same (FastDrawLocked 22 %, FillTextures 6 %, WholeGeometryTry 6 %,
+  PushFloatConstants 6 %): every part got cheaper. The NRO is the everyday shader form (the shader table built in); a
+  distributable one is `tools/build_switch_release.bat` with the same profile.
+- **Train again after a change to the draw path** (docs/building.md): a function changed since the instrumented build
+  keeps no profile. The instrumented folder (app/out/switch-pgo-gen) is kept for that.

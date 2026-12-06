@@ -41,8 +41,36 @@ def grab(bot):
     return raw, Image.open(io.BytesIO(raw)).convert('RGB')
 
 
+def branches(whites, ax, ay, r0, r1):
+    """The route's branches crossing the ring r0..r1 around the arrow: [(angle in degrees: 0 up, + right; pixels)]."""
+    angles = []
+    for (x, y) in whites:
+        dx, dy = x - ax, y - ay
+        if r0 <= math.hypot(dx, dy) <= r1:
+            angles.append(math.degrees(math.atan2(dx, -dy)))
+    if not angles:
+        return []
+    angles.sort()
+    clusters = [[angles[0]]]
+    for a in angles[1:]:
+        if a - clusters[-1][-1] > 25:
+            clusters.append([a])
+        else:
+            clusters[-1].append(a)
+    if len(clusters) > 1 and clusters[0][0] + 360 - clusters[-1][-1] <= 25:  # a branch across +-180
+        clusters[0] = [a + 360 for a in clusters[-1]] + clusters[0]
+        clusters.pop()
+    out = []
+    for c in clusters:
+        if len(c) >= 4:
+            m = (sum(c) / len(c) + 180) % 360 - 180
+            out.append((m, len(c)))
+    return out
+
+
 def analyse(im):
-    """(arrow x, y, [(branch angle in degrees: 0 up, + right; pixels)]) or None when there is no arrow."""
+    """(arrow x, y, the branches near the arrow (20-42 px), the branches farther on (40-65 px)) or None when there is
+    no arrow."""
     x0, y0, _, _ = REGION
     crop = im.crop(REGION)
     w, h = crop.size
@@ -61,29 +89,11 @@ def analyse(im):
     if on < 25:
         return None
     ax, ay = ox / on, oy / on
-    angles = []
-    for (x, y) in whites:
-        dx, dy = x - ax, y - ay
-        if 20 <= math.hypot(dx, dy) <= 42:
-            angles.append(math.degrees(math.atan2(dx, -dy)))
-    if not angles:
-        return ax + x0, ay + y0, []
-    angles.sort()
-    clusters = [[angles[0]]]
-    for a in angles[1:]:
-        if a - clusters[-1][-1] > 25:
-            clusters.append([a])
-        else:
-            clusters[-1].append(a)
-    if len(clusters) > 1 and clusters[0][0] + 360 - clusters[-1][-1] <= 25:  # a branch across +-180
-        clusters[0] = [a + 360 for a in clusters[-1]] + clusters[0]
-        clusters.pop()
-    out = []
-    for c in clusters:
-        if len(c) >= 4:
-            m = (sum(c) / len(c) + 180) % 360 - 180
-            out.append((m, len(c)))
-    return ax + x0, ay + y0, out
+    return ax + x0, ay + y0, branches(whites, ax, ay, 20, 42), branches(whites, ax, ay, 45, 78)
+
+
+def angle_diff(a, b):
+    return (a - b + 180) % 360 - 180
 
 
 def wrong_way(im):
@@ -121,6 +131,7 @@ def main():
     throttle = False
     prev = None
     still = 0
+    stuck_n = 0
     last_angle = 0.0
 
     def set_throttle(on):
@@ -140,27 +151,51 @@ def main():
             diff = sum(abs(p - q) for p, q in zip(cur, prev)) / len(cur) if prev is not None else 99.0
             prev = cur
             note = ''
+            bend = 0.0
             if res is None or not res[2]:
                 angle = last_angle * 0.5
                 note = 'no arrow' if res is None else 'no route'
-            elif wrong_way(im):
-                angle = max(res[2], key=lambda c: abs(c[0]))[0]  # the other branch: turn round
-                last_angle = angle
-                note = 'wrong way'
             else:
-                angle = min(res[2], key=lambda c: abs(c[0]))[0]
+                if wrong_way(im):
+                    near = max(res[2], key=lambda c: abs(c[0]))[0]  # the other branch: turn round
+                    note = 'wrong way'
+                else:
+                    near = min(res[2], key=lambda c: abs(c[0]))[0]
+                # farther along the same branch (the bend after a corner the near ring does not see yet)
+                far = [c[0] for c in res[3] if abs(angle_diff(c[0], near)) <= 60]
+                if far:
+                    far_a = min(far, key=lambda f: abs(angle_diff(f, near)))
+                    bend = angle_diff(far_a, near)
+                    angle = near + 0.75 * bend
+                else:
+                    bend = 0.0
+                    angle = near
                 last_angle = angle
             steer = max(-1.0, min(1.0, a.gain * angle / 90.0))
             still = still + 1 if throttle and diff < 2.5 else 0  # the picture barely changes on the throttle
             if still >= 3:
+                # back out at full lock the other way, so the nose swings toward the route: the side it points to, or
+                # bends to farther on, or (straight ahead: a wall square across it) each side in turn
+                stuck_n += 1
+                if abs(angle) > 8:
+                    side = 1 if angle > 0 else -1
+                elif abs(bend) > 4:
+                    side = 1 if bend > 0 else -1
+                else:
+                    side = 1 if stuck_n % 2 else -1
                 note += ' stuck: reverse'
                 set_throttle(False)
-                bot.send('setStick LEFT %d 0' % int(-steer * 32767))
+                bot.send('setStick LEFT %d 0' % (-side * 32767))
                 bot.send('press ZL')
-                time.sleep(1.8)
+                time.sleep(2.2)
                 bot.send('release ZL')
+                bot.send('setStick LEFT %d 0' % (side * 32767))
+                set_throttle(True)
+                time.sleep(1.0)
                 still = 0
                 prev = None
+                print('%6.1f s stuck: reversed with the stick %s' % (time.time() - t0, 'left' if side > 0 else 'right'),
+                      flush=True)
                 continue
             bot.send('setStick LEFT %d 0' % int(steer * 32767))
             if abs(angle) > 100 and diff > a.fast:
@@ -174,11 +209,12 @@ def main():
                 note += ' coast'
             else:
                 set_throttle(True)
-            line = '%6.1f s #%d shot %4.0f ms diff %5.1f branches %s -> angle %6.1f steer %5.2f thr %d %s' % (
-                time.time() - t0, n, shot_ms, diff,
-                [('%.0f' % c[0], c[1]) for c in (res[2] if res else [])], angle, steer, throttle, note)
+            line = '%6.1f s #%d shot %4.0f ms diff %5.1f near %s far %s -> angle %6.1f steer %5.2f thr %d %s' % (
+                time.time() - t0, n, shot_ms, diff, [('%.0f' % c[0], c[1]) for c in (res[2] if res else [])],
+                [('%.0f' % c[0], c[1]) for c in (res[3] if res else [])], angle, steer, throttle, note)
             print(line, flush=True)
             log.write(line + '\n')
+            log.flush()
             if a.save and n % a.save == 0:
                 with open(os.path.join(a.out, 'mm_%04d.jpg' % n), 'wb') as f:
                     f.write(raw)
