@@ -938,7 +938,15 @@ emulation (no inlining or layout work: PGO and LTO do that).
   line back across cores, for fields read again only after the capture is taken again. The game thread now clears
   them as it takes the capture (Fresh, every Take path), and the give-back only reads it. The same values. A first run
   (e47) left RunCaptureItem's own clear of the binding after it is applied, a store into the same line at nearly
-  every draw: +0.2 %, no change; e48 leaves that one to Fresh too. Ryujinx e47v and e48v: 0 differ.
+  every draw: +0.2 %, no change; e48 leaves that one to Fresh too. Ryujinx e47v and e48v: 0 differ. Console e48 (73
+  cycles): **+1.0 % a draw** (+0.13 us, spread 1.00: about one standard error), no gain: off by default.
+- **`pgr4_upload_clean_evict` (A/B 521):** the ring cleaner's publish of upload ranges cleaned the lines and kept them
+  (dc cvac, "for the ring's next pass"); PGR4's race writes ~3.3 MB of uploads a frame, more than the shared 2 MB L2,
+  so a kept line is evicted before the next pass and meanwhile holds room. Now cleaned and dropped (dc civac). The
+  same bytes for the GPU. Ryujinx e49v: 260-274k draws verified a window, 0 differ. Console e49 (73 cycles): **+0.7 %
+  a draw, -0.4 fps** (about two standard errors on the fps): off by default.
+- **Defaults after this round (e50):** every pgr4 switch on but the seven that measured no gain or worse (491's
+  pool, 507, 508, 513, 519, 520, 521) and 518's cap (0: it cost fps).
 - **The stage's commands by kind (pgr4_proxy_op_census, run e28, the race, ~760k draws a 10 s):** float constant pushes
   1.24-1.35M (1.7 a draw), DrawIndexed 757-819k, SetVertexBuffers 740-791k (each mesh's copies are another binding),
   shared constant pushes 623-661k and their line notes 280-306k, SetPipeline 157-167k, SetIndexBuffer 84-97k (the

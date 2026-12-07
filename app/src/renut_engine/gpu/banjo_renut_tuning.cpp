@@ -1388,6 +1388,7 @@ const char *AbName(int target) {
   case 518: return "the game thread kept within 512 items of the render thread (pgr4_ring_backlog_cap)";
   case 519: return "the next draw's whole capture delta prefetched (pgr4_ring_prefetch_whole_delta)";
   case 520: return "the render thread's capture give-back writes nothing into it (pgr4_capture_give_readonly)";
+  case 521: return "the published upload lines dropped from the caches (pgr4_upload_clean_evict)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

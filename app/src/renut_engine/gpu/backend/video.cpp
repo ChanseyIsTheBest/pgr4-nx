@@ -1018,6 +1018,17 @@ uint32_t PieceDraws(const VideoState &s) {
   return std::max(kPieceMinDraws, s.last_frame_draws / kPiecesAFrame);
 }
 
+// pgr4-nx (2026-12-08): see RingCleaner::Clean.
+// Off by default: console e49 +0.7 % a draw and -0.4 fps (73 cycles), no gain.
+REXCVAR_DEFINE_BOOL(pgr4_upload_clean_evict, false, "PGR4/Enhancements",
+                    "Renut's renderer, the Switch: the upload ring's published ranges cleaned and dropped from the CPU "
+                    "caches (dc civac) instead of cleaned and kept (dc cvac), leaving the shared L2 to the render "
+                    "thread. The same bytes for the GPU. In-run A/B 521")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool UploadCleanEvictOn() {
+  static const bool on = REXCVAR_GET(pgr4_upload_clean_evict);
+  return on && banjo::renut_gpu::g_ab_off_plain != 521;
+}
 class RingCleaner {
 public:
   // The ranges, cleaned in order; the ticket that Wait takes for them.
@@ -1072,6 +1083,22 @@ private:
   };
 
   static void Clean(const UploadRing::Range &r) {
+#if defined(__aarch64__)
+    // pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_upload_clean_evict, A/B 521): the published upload lines cleaned and
+    // dropped from the caches (dc civac) rather than cleaned and kept (dc cvac, CPU proposal 14, so that the ring's
+    // next pass would find them): ~3.3 MB of uploads a frame in PGR4's race, more than the cores' shared 2 MB L2, so a
+    // kept line is gone before the next pass writes it, and meanwhile holds L2 room the render thread's lines need
+    // (A/B 518 found the render thread slowed by what shares the L2). The GPU reads the same bytes from memory.
+    if (UploadCleanEvictOn()) {
+      if (auto *cpu = static_cast<uint8_t *>(r.buffer->map(0, nullptr))) {
+        const uintptr_t end = uintptr_t(cpu + r.end);
+        for (uintptr_t p = uintptr_t(cpu + r.begin) & ~uintptr_t(63); p < end; p += 64)
+          asm volatile("dc civac, %0" ::"r"(p) : "memory");
+        asm volatile("dsb ish" ::: "memory");
+        return;
+      }
+    }
+#endif
     const plume::RenderRange range(r.begin, r.end);
     r.buffer->unmap(0, &range);  // plume: cleans the range of a persistently mapped buffer
   }

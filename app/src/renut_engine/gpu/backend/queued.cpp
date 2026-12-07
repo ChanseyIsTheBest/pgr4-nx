@@ -286,7 +286,8 @@ inline bool BindingResetOn() {
   return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(deadpool_capture_binding_reset)); });
 }
 // pgr4-nx (2026-12-08): see CapturePool::Give.
-REXCVAR_DEFINE_BOOL(pgr4_capture_give_readonly, true, "PGR4/Enhancements",
+// Off by default: console e48 +1.0 % a draw (73 cycles, about one standard error), no gain.
+REXCVAR_DEFINE_BOOL(pgr4_capture_give_readonly, false, "PGR4/Enhancements",
                     "Renut's renderer: the render thread writes nothing into a capture it gives back to the pool (the "
                     "game thread clears its binding and measured flag when it takes it again). The same values. "
                     "In-run A/B 520")
