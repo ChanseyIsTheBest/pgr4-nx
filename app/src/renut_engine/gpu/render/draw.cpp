@@ -1344,6 +1344,15 @@ u32 FetchContainedOffset(const u8 *src, u32 size, const plume::RenderBuffer *chu
   return e.offset + u32(src - e.src);
 }
 
+// pgr4-nx (2026-12-07, pgr4_range_census): whether [guest, guest + bytes) lies inside a fetch copy queued this kick (its
+// raw bytes already on their way to the GPU). Census only: a walk of the whole table.
+bool RangeRawQueued(const u8 *guest, size_t bytes) {
+  for (const ContainedCopy &e : g_contained_copies)
+    if (e.generation == g_fetch_copy_generation && e.src && e.src <= guest && guest + bytes <= e.end)
+      return true;
+  return false;
+}
+
 // A copy just queued: the one later draws of this kick look for (the earliest start of its end and phase wins).
 void FetchContainedNote(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 offset) {
   if (!FetchContainedOn() || !src || !chunk)
@@ -2126,8 +2135,10 @@ struct RangeCensusShader {
   u32 stride = 0, guest_stride = 0, copy = 0, expand = 0;
   bool one_pass = false;
   uint64_t draws = 0, bytes = 0;
+  uint64_t raw_bytes = 0;  // of those, inside a fetch copy queued this kick (the raw bytes already on their way)
 };
 RangeCensusShader g_range_census_shaders[64];
+bool RangeRawQueued(const u8 *guest, size_t bytes);  // below, with the fetch copies (census only)
 // A range with no entry converted afresh (BindStreams, no queued conversion of its key taken): where its bytes were met.
 [[gnu::noinline, gnu::cold]] void RangeCensusConverted(const StreamKey &key, uint64_t vs_hash, const HostVertexStream &hs) {
   static std::vector<RangeCensusContent> contents(65536);
@@ -2156,6 +2167,8 @@ RangeCensusShader g_range_census_shaders[64];
       }
       ++s.draws;
       s.bytes += bytes;
+      if (RangeRawQueued(key.guest, bytes))
+        s.raw_bytes += bytes;
       break;
     }
   }
@@ -2197,10 +2210,11 @@ std::string RangeCensusReport() {
     }
     std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) { return a.bytes > b.bytes; });
     for (size_t i = 0; i < list.size() && i < 8; ++i)
-      shaders += fmt::format("{}VS {:016X} {}->{} bytes ({} swapped, {} decoded{}) {} draws {:.1f} MB",
+      shaders += fmt::format("{}VS {:016X} {}->{} bytes ({} swapped, {} decoded{}) {} draws {:.1f} MB ({:.1f} MB raw "
+                             "already queued)",
                              i ? "; " : " by shader and layout: ", list[i].vs, list[i].guest_stride, list[i].stride,
                              list[i].copy, list[i].expand, list[i].one_pass ? ", one pass" : "", list[i].draws,
-                             double(list[i].bytes) * mb);
+                             double(list[i].bytes) * mb, double(list[i].raw_bytes) * mb);
   }
   return fmt::format(
       "\nrange census (pgr4_range_census): {} streams drawn without an entry, {:.1f} MB; why: an empty sightings slot "

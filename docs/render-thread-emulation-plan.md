@@ -614,3 +614,17 @@ Taken on rather than set aside, each read against the code first:
   console) and a format-by-format check that the shader's decode matches the vertex fetch's; its GPU cost decides it in
   St Petersburg, where the GPU is the limit. Sized next by a census of which shaders and formats draw the converted
   ranges.
+- **The census (pgr4_range_census by shader and layout, Ryujinx run rcs1):** one layout carries most of the converted
+  bytes, vertex shader 61BB1E0DFFAFF94A's 24-byte vertices (over 1 GB in 9 minutes, ~80 % of a window's), whose three
+  elements are 16-bit pairs copied with their halves swapped back; the next, DFC0B8B00EDDF172's 36-byte one, already
+  converts in one pass. Those are permutations of the guest's bytes, not decodes: the CPU's part is a copy, and a
+  shader form would trade it for a raw upload of the same size unless the raw bytes go to the GPU anyway. Whether they
+  do in the driven race (the fetch copies of the rewritten buffer) is the census's last column ("raw already queued"),
+  to be read on the console: phase 7 waits for it.
+- **`pgr4_vertex_halves_one_pass` (A/B 487), from that census:** a stream whose elements all swap their halves back (laid
+  out as the guest's) converted through ConvertVertices' chunked path, an element at a time into a stack chunk and then a
+  copy out, because one swap mode a stream was all its one-pass case took. All halves swapped is one permutation too
+  (the endian mode ^ 3): one pass straight into upload memory, the same bytes. Checked under the store-cards verify
+  against the element-by-element conversion.
+  Ryujinx run vf7 (every verify on, 10 minutes): the one pass took VS 013CCFACAECEC7B9's 24-byte layout and never
+  differed from the element-by-element conversion.

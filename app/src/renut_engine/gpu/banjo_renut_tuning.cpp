@@ -1355,6 +1355,7 @@ const char *AbName(int target) {
   case 484: return "the fast draw's targets taken again only when the target words changed (pgr4_fast_target_words)";
   case 485: return "the chain's changed fields from the changed words, not chunks (pgr4_chain_word_fields)";
   case 486: return "the pushed float constants modelled by groups, no compares (pgr4_constants_by_group)";
+  case 487: return "a stream whose elements all swap their halves converted in one pass (pgr4_vertex_halves_one_pass)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
