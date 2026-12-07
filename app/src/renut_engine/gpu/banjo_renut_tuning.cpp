@@ -1358,7 +1358,10 @@ const char *AbName(int target) {
   case 487: return "a stream whose elements all swap their halves converted in one pass (pgr4_vertex_halves_one_pass)";
   case 488: return "the present's swap chain image taken on the CPU, the queue's wait at the stage's submit (pgr4_present_cpu_acquire)";
   case 489: return "the kept key's spec compares only after the spec answers were made again (pgr4_key_spec_kept)";
-  case 491: return "the spec answers of the last 8 states kept and taken again (pgr4_spec_keeps)";
+  case 491: return "the spec answers of the last 9 states, each in a keep of its own, taken again (pgr4_spec_keeps)";
+  case 492: return "a texture fill's slots with the last fill's inputs kept, the others filled (pgr4_texture_slots_kept)";
+  case 493: return "the page serials read by 16-page groups' newest where older than the proof (pgr4_page_serial_groups)";
+  case 494: return "the texture slot memo with 8,192 entries, 4,096 sets of two (pgr4_texture_memo_8k)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

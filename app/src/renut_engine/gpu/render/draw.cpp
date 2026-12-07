@@ -2294,6 +2294,21 @@ IntervalHash g_interval_hashes[4096];
 // byte's page only, so an unaligned store that runs into the next page leaves that page's cards clean: a page also
 // counts as written when the page before it was.
 uint32_t g_page_serial[0x20000];
+// pgr4-nx (2026-12-07, pgr4_page_serial_groups, A/B 493): each 16 pages' newest serial, set with every page's (the
+// serials only grow, and PagesClean, on the render thread, is their one writer): a group older than a proof's interval
+// holds no page written since, so its 16 serials are not read. A range whose cards are clean read its serials as well,
+// 64 bytes a 16 pages: the textures' content checks (~500 a frame in the console's Tokyo race, each its whole extent's
+// cards and serials, mostly cold) and the mesh objects' reproofs (~1,300 a frame) went that way.
+uint32_t g_page_serial_group[0x20000 / 16];
+REXCVAR_DEFINE_BOOL(pgr4_page_serial_groups, true, "PGR4/Enhancements",
+                    "Renut's renderer: the store cards' page serials kept with each 16 pages' newest, so a range whose "
+                    "cards are clean reads only its groups' newest serials where they are older than the proof. Exact "
+                    "(the serials only grow). false: every page's serial read")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool PageSerialGroupsOn() {
+  static const bool on = REXCVAR_GET(pgr4_page_serial_groups);
+  return on && banjo::renut_gpu::g_ab_off_plain != 493;  // A/B 493
+}
 
 // banjo_renut_store_cards_verify (PC): what the checks found. [0] pages read, [1] found written, [2..5] by the view
 // 0xA0000000 / 0xC0000000 / 0xE0000000 / 0x7F000000, [6] copies written only through the page before theirs,
@@ -2370,6 +2385,16 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
   bool clean = true;
   const u32 own_first = offset >> 12;
   bool own_written = false;
+  // pgr4-nx (A/B 493): pages first..last's groups all older than the proof: none of their serials is.
+  const bool groups = PageSerialGroupsOn();
+  const auto groups_older = [&](u32 first, u32 last_page) {
+    if (!groups)
+      return false;
+    for (u32 g = first >> 4; g <= (last_page >> 4); ++g)
+      if (g_page_serial_group[g] >= u32(proven))
+        return false;
+    return true;
+  };
   for (; page <= last; ++page) {
 #if defined(__aarch64__)
     // banjo-nx (2026-10-23, render-thread round): sixteen pages at a time where none of their cards is written (all
@@ -2380,6 +2405,10 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x16_t ce = vld1q_u8(cards + 0xE0000u + page - 1);
       const uint8x16_t cf = page < 0x1000u ? vld1q_u8(cards + 0x7F000u + page) : ca;
       if (vminvq_u8(vminq_u8(vminq_u8(ca, cc), vminq_u8(ce, cf))) != 0) {
+        if (groups_older(page, page + 15)) {
+          page += 15;  // pgr4-nx (A/B 493): clean cards, serials all older (the loop's ++page makes 16)
+          continue;
+        }
         const uint32x4_t p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer = vorrq_u32(vorrq_u32(vcgeq_u32(vld1q_u32(serials), p), vcgeq_u32(vld1q_u32(serials + 4), p)),
@@ -2397,6 +2426,10 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x8_t ce = vld1_u8(cards + 0xE0000u + page - 1);
       const uint8x8_t cf = page < 0x1000u ? vld1_u8(cards + 0x7F000u + page) : ca;
       if (vminv_u8(vmin_u8(vmin_u8(ca, cc), vmin_u8(ce, cf))) != 0) {
+        if (groups_older(page, page + 7)) {
+          page += 7;  // pgr4-nx (A/B 493)
+          continue;
+        }
         const uint32x4_t p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer = vorrq_u32(vcgeq_u32(vld1q_u32(serials), p), vcgeq_u32(vld1q_u32(serials + 4), p));
@@ -2419,6 +2452,11 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x8_t ce = vld1_u8(cards + 0xE0000u + page - 1);
       const uint8x8_t cf = page < 0x1000u ? vld1_u8(cards + 0x7F000u + page) : ca;
       if (vminv_u8(vorr_u8(vmin_u8(vmin_u8(ca, cc), vmin_u8(ce, cf)), outside)) != 0) {
+        if (groups_older(page, page + n - 1)) {
+          sasrt::gpu_round::Count(sasrt::gpu_round::kRt2PagesTail);
+          page += n - 1;  // pgr4-nx (A/B 493)
+          continue;
+        }
         const uint32x4_t nn = vdupq_n_u32(n), p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer =
@@ -2456,8 +2494,9 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       __atomic_store_n(e, u8(1), __ATOMIC_RELAXED);
       __atomic_store_n(f, u8(1), __ATOMIC_RELAXED);
       g_page_serial[page] = serial;
+      g_page_serial_group[page >> 4] = serial;  // pgr4-nx (A/B 493): the group's newest (serials only grow)
     }
-    if (g_page_serial[page] >= u32(proven))
+    if ((!groups || g_page_serial_group[page >> 4] >= u32(proven)) && g_page_serial[page] >= u32(proven))
       clean = false;
   }
   if (diag && !clean && !own_written && own_first != 0 && g_page_serial[own_first - 1] >= u32(proven))
@@ -6216,12 +6255,24 @@ static_assert(sizeof(TextureSlotMemo) == 128);
 // fetch constants a frame, which the 512 direct-mapped entries conflicted on, each conflict a bind's slow path.
 // banjo-nx (2026-10-27, render thread night): 4,096 (512 KB): the setters2 city run's binds missed 2,048 by another
 // entry 130 times a frame, each a bind's slow path; the entries a frame touches are the same either way.
-constexpr uint32_t kTextureMemoEntries = 4096;
+// pgr4-nx (2026-12-07, pgr4_texture_memo_8k, A/B 494): 8,192 (1 MB), 4,096 sets of two. The console's Tokyo race missed
+// the 2,048 sets ~20k times a 10 s by "another entry" (~70 a frame: three textures of a frame in a set evict each other,
+// the victim is the older frame's way, the first at a tie), each a whole bind (~10-20 us with its fill). Half the
+// textures a set; the A/B's off half indexes the first 4,096 as before (an entry under the other mapping is a miss).
+constexpr uint32_t kTextureMemoEntries = 8192;
 TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
+bool TextureMemo8kOn();
 
 inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetch) {
-  static_assert(kTextureMemoEntries == 1u << 12);
+  static_assert(kTextureMemoEntries == 1u << 13);
   const u32 h = (texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u;
+  if (TextureMemo8kOn() && sasrt::gpu_round::On(sasrt::gpu_round::kRt2TextureMemoTwoWay)) {
+    TextureSlotMemo *const set = &g_texture_slot_memo[(h >> 20) << 1];  // pgr4-nx (A/B 494): 4,096 sets
+    for (u32 w = 0; w < 2; ++w)
+      if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+        return set[w];
+    return set[0].frame <= set[1].frame ? set[0] : set[1];
+  }
   // sasrt-nx (2026-11-20, sasrt_rt2_texture_memo_two_way; the second render-thread round's #2): 2,048 sets of two (the
   // same 4,096 entries): the entry of this texture and fetch words when either way holds it, else the way bound in an
   // earlier frame (Sonic Transformed's four-player race missed ~1,950 a second by "another entry", each a whole
@@ -6235,6 +6286,14 @@ inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetc
     return set[0].frame <= set[1].frame ? set[0] : set[1];
   }
   return g_texture_slot_memo[h >> 20];
+}
+REXCVAR_DEFINE_BOOL(pgr4_texture_memo_8k, true, "PGR4/Enhancements",
+                    "Renut's renderer: the texture slot memo with 8,192 entries (4,096 sets of two) instead of 4,096: "
+                    "fewer binds of a texture whose entry another took. Exact (every use checks the entry). false: 4,096")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool TextureMemo8kOn() {
+  static const bool on = REXCVAR_GET(pgr4_texture_memo_8k);
+  return on && banjo::renut_gpu::g_ab_off_plain != 494;  // A/B 494
 }
 
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): 'slot_fx' (32 entries, or null) receives each bound slot's effects (its
@@ -6404,6 +6463,7 @@ uint64_t g_texture_fills = 0;
 // entry of an earlier frame, of an earlier texture epoch, of an earlier depth epoch, other words).
 uint64_t g_tex_last = 0, g_tex_memo = 0, g_tex_bind = 0, g_tex_refresh = 0;
 uint64_t g_tex_miss_other = 0, g_tex_miss_frame = 0, g_tex_miss_epoch = 0, g_tex_miss_depth = 0, g_tex_miss_words = 0;
+std::string BindCensusReport();  // pgr4-nx (2026-12-07, pgr4_bind_census), below
 std::string TextureAnswersReportLocal() {
   const uint64_t all = g_tex_last + g_tex_memo + g_tex_bind;
   if (!all)
@@ -6424,6 +6484,84 @@ std::string TextureAnswersReportLocal() {
     out += fmt::format("; slot skip verify: {} checked, {} differ, {} with the object answering other words since",
                        std::exchange(g_tex_slot_skip_checked, 0), std::exchange(g_tex_slot_skip_differ, 0),
                        std::exchange(g_tex_slot_skip_unheld, 0));
+  out += BindCensusReport();  // pgr4-nx (2026-12-07, pgr4_bind_census: off)
+  return out;
+}
+// pgr4-nx (2026-12-07, pgr4_bind_census, diagnostics): the binds whose memo entry was another's or none (the race's ~100
+// a frame, "another entry"): whether the same header address and fetch words, the same fetch words alone, or the same
+// data (base page and data words) were bound in this frame or one of the 3 before (a key's age when met again). High
+// rates by fetch words or data but not by header address: the headers move (temporaries), and a memo by data would
+// answer; high rates for all: the memo loses them (size, ways); low: the textures are new.
+REXCVAR_DEFINE_BOOL(pgr4_bind_census, false, "PGR4/Diagnostics",
+                    "Renut's renderer: a 10 s census of the texture binds the slot memo had no entry for: whether the "
+                    "same header and fetch words, the same fetch words or the same data were bound in the last 4 "
+                    "frames. Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool BindCensusOn() {
+  static const bool on = REXCVAR_GET(pgr4_bind_census);
+  return on;
+}
+struct BindAgeTable {
+  struct Entry {
+    uint64_t key = 0, frame = 0;
+  };
+  static constexpr u32 kSize = 8192, kProbe = 16, kAges = 4;
+  Entry t[kSize];
+  uint64_t met[kAges] = {};
+  void Note(uint64_t key, uint64_t frame) {
+    const u32 home = u32((key * 0x9E3779B97F4A7C15ull) >> 51) & (kSize - 1);
+    Entry *free_slot = nullptr;
+    for (u32 p = 0; p < kProbe; ++p) {
+      Entry &e = t[(home + p) & (kSize - 1)];
+      const bool live = e.key && e.frame + kAges > frame;
+      if (live && e.key == key) {
+        ++met[std::min<uint64_t>(frame - e.frame, kAges - 1)];
+        e.frame = frame;
+        return;
+      }
+      if (!live && !free_slot)
+        free_slot = &e;
+    }
+    Entry &e = free_slot ? *free_slot : t[home];
+    e.key = key;
+    e.frame = frame;
+  }
+};
+struct BindCensus {
+  BindAgeTable by[3];  // header and fetch words; fetch words; data (base page and data words)
+  uint64_t binds = 0;
+};
+BindCensus *g_bind_census = nullptr;
+[[gnu::cold, gnu::noinline]] void BindCensusNote(u32 va, const TextureFetch &fetch) {
+  if (!g_bind_census)
+    g_bind_census = new BindCensus();
+  BindCensus &c = *g_bind_census;
+  ++c.binds;
+  const uint64_t frame = TextureFrameLocked() + 8;
+  uint64_t h[3] = {0x9E3779B97F4A7C15ull ^ va, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull};
+  for (u32 k = 0; k < 6; ++k) {
+    h[0] = (h[0] ^ fetch.dword[k]) * 0xFF51AFD7ED558CCDull;
+    h[1] = (h[1] ^ fetch.dword[k]) * 0xFF51AFD7ED558CCDull;
+  }
+  for (u32 k = 0; k < 3; ++k)  // the data's words: pitch and tiling, base address with format and endian, size
+    h[2] = (h[2] ^ fetch.dword[k]) * 0xFF51AFD7ED558CCDull;
+  for (u32 k = 0; k < 3; ++k)
+    c.by[k].Note(h[k] | 1, frame);
+}
+std::string BindCensusReport() {
+  if (!g_bind_census || !g_bind_census->binds)
+    return {};
+  BindCensus &c = *g_bind_census;
+  const double pct = 100.0 / double(c.binds);
+  std::string out = fmt::format("; bind census (pgr4_bind_census): {} binds with no memo entry; met again this frame / 1 / "
+                                "2 / 3 frames before, by header and fetch:", c.binds);
+  static constexpr const char *kBy[3] = {"", "; by fetch words:", "; by data:"};
+  for (u32 k = 0; k < 3; ++k) {
+    out += fmt::format("{} {:.1f}/{:.1f}/{:.1f}/{:.1f} %", kBy[k], double(c.by[k].met[0]) * pct,
+                       double(c.by[k].met[1]) * pct, double(c.by[k].met[2]) * pct, double(c.by[k].met[3]) * pct);
+    std::fill(std::begin(c.by[k].met), std::end(c.by[k].met), 0);
+  }
+  c.binds = 0;
   return out;
 }
 // A bind's slot words (dimension, texture index word, sampler word): FillTextures' bind path and Phase A's verify.
@@ -6623,7 +6761,7 @@ u32 FetchByBaseHeader(const TextureFetch &fetch) {
 // constant propagation made three 18-20 KB copies of it, and both ran every draw (the instruction cache; 1.0.2 had one).
 [[gnu::noclone]] void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
                   bool *all_memo = nullptr, const TextureFetch *draw_fetches = nullptr, bool *same_as_last = nullptr,
-                  const FetchFilterOverrides *filters = nullptr) {
+                  const FetchFilterOverrides *filters = nullptr, u32 keep_mask = 0) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kFillTextures);  // blur-nx (2026-11-17)
   const u32 as_stacked = g_fetch_3d_mask & fetch_mask;  // kameo-nx (2026-11-03)
   if (as_stacked)
@@ -6685,13 +6823,14 @@ u32 FetchByBaseHeader(const TextureFetch &fetch) {
   // only the set slots gone through below (all 26 were tested).
   fetch_mask &= (1u << d3d::kTextureFetchSlots) - 1u;
   if (persistent) {
-    for (u32 bits = g_draw_sc_track.texture_slots & ~fetch_mask; bits; bits &= bits - 1) {
+    // pgr4-nx (A/B 492): 'keep_mask', the fast path's slots kept as they are (their words stay, not put back).
+    for (u32 bits = g_draw_sc_track.texture_slots & ~fetch_mask & ~keep_mask; bits; bits &= bits - 1) {
       SetSlotDefaults(sc, u32(std::countr_zero(bits)));
       g_slot_last[std::countr_zero(bits)].valid = false;
       g_slot_last[std::countr_zero(bits)].obj = nullptr;  // banjo-nx (2026-10-27, Phase A)
       g_slot_last[std::countr_zero(bits)].obj_fx = nullptr;  // banjo-nx (2026-10-28)
     }
-    g_draw_sc_track.texture_slots = fetch_mask;
+    g_draw_sc_track.texture_slots = fetch_mask | keep_mask;
   }
   // Storage only (TextureFetch's member initialisers would zero all 26, 624 bytes, at every draw); set slots are written.
   union FetchSlots {
@@ -7016,8 +7155,11 @@ u32 FetchByBaseHeader(const TextureFetch &fetch) {
     }
     ++g_tex_bind;
     if (memo) {
-      if (m.va != texture_va || !SameBytes<24>(m.device, fetch.dword))
+      if (m.va != texture_va || !SameBytes<24>(m.device, fetch.dword)) {
         ++g_tex_miss_other;
+        if (BindCensusOn()) [[unlikely]]
+          BindCensusNote(texture_va, fetch);  // pgr4-nx (2026-12-07, pgr4_bind_census)
+      }
       else if (m.frame != TextureFrameLocked())
         ++g_tex_miss_frame;
       else if (m.epoch != BindingEpoch(m.fx, fetch, texture_va))
@@ -10734,7 +10876,12 @@ struct SpecKeep {
   u32 tex0[32] = {}, tex1[32] = {}, tex2[32] = {}, sampler[32] = {}, slots[32] = {};
   uint64_t dims_epoch = 0;  // ssasr-nx (2026-12-01): Video::TextureSlotDimsEpochLocked when made
 };
-SpecKeep g_spec_keep;
+// pgr4-nx (2026-12-07, A/B 491): the keeps, the current one a pointer into them (one keep when pgr4_spec_keeps is off:
+// the first, as the single g_spec_keep was).
+constexpr u32 kSpecPool = 9;
+SpecKeep g_spec_pool[kSpecPool];
+SpecKeep *g_spec_cur = &g_spec_pool[0];
+u32 g_spec_pool_next = 0;
 uint64_t g_spec_kept = 0, g_spec_by_words = 0, g_spec_made = 0, g_spec_verify_differ = 0;
 // pgr4-nx (2026-12-07, pgr4_key_spec_kept, A/B 489): raised whenever the spec answers are made again (their only
 // writer, FastDrawLocked's miss branch): the same number, the same answers.
@@ -10742,24 +10889,44 @@ uint64_t g_spec_gen = 1;
 uint64_t g_key_spec_kept = 0, g_key_spec_verify_differ = 0;  // the 10 s line's: draws whose key's spec compares were left out
 bool KeySpecKeptOn();
 // pgr4-nx (2026-12-07, pgr4_spec_keeps, A/B 491): the answers of earlier states (FastDrawLocked's spec section).
-constexpr u32 kSpecKeeps = 8;
-SpecKeep g_spec_keeps[kSpecKeeps];
-u32 g_spec_keep_next = 0;
 uint64_t g_spec_from_keeps = 0;  // the 10 s line's
+// pgr4-nx (2026-12-07, pgr4_spec_census, diagnostics): why the answers were made again, by the current keep: none,
+// other shaders (entries or bound fetches), other instancing or A/B word, other targets' colour words, another slot
+// dims epoch (all else held), or other words read; and the misses a keep of the pool held but for the dims epoch.
+REXCVAR_DEFINE_BOOL(pgr4_spec_census, false, "PGR4/Diagnostics",
+                    "Renut's renderer: a 10 s census of why the fast path's spec answers were made again (no keep, "
+                    "other shaders, instancing, targets, the texture slots' dims epoch, other words read). Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool SpecCensusOn() {
+  static const bool on = REXCVAR_GET(pgr4_spec_census);
+  return on;
+}
+uint64_t g_spec_why[6] = {}, g_spec_pool_dims_only = 0, g_spec_dims_moves = 0, g_spec_dims_last = 0;
+std::string SpecCensusReport() {
+  if (!SpecCensusOn())
+    return {};
+  std::string out = fmt::format("; spec census (pgr4_spec_census): made again for no keep {}, shaders {}, instancing {}, "
+                                "targets {}, the dims epoch {}, words {}; pool keeps held but for the dims epoch {}; dims "
+                                "epoch moves {}",
+                                g_spec_why[0], g_spec_why[1], g_spec_why[2], g_spec_why[3], g_spec_why[4], g_spec_why[5],
+                                g_spec_pool_dims_only, g_spec_dims_moves);
+  std::fill(std::begin(g_spec_why), std::end(g_spec_why), 0);
+  g_spec_pool_dims_only = g_spec_dims_moves = 0;
+  return out;
+}
 REXCVAR_DEFINE_BOOL(pgr4_spec_keeps, false, "PGR4/Enhancements",
-                    "OFF by default: slower on the console (Tokyo, A/B 491: +3.4 % a draw; a quarter of the remakes "
-                    "found, each miss a 1 KB copy). Renut's renderer: the fast path keeps the spec answers of the last "
-                    "8 render states besides the current one; a state met again takes its kept answers when the words "
-                    "they read are the same (the kept answers' own test), instead of making them again. false: one "
-                    "keep, as before")
+                    "OFF by default: slower on the console (Tokyo, A/B 491, run e12b: +5.0 % a draw; ~120k searches a "
+                    "10 s found ~20k). Renut's renderer: the fast path keeps the spec answers of the last 9 render "
+                    "states, each in a keep of its own; a state met again takes its kept answers when the words they "
+                    "read are the same (the kept answers' own test), instead of making them again. false: one keep, as "
+                    "before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SpecKeepsOn() {
   static const bool on = REXCVAR_GET(pgr4_spec_keeps);
   return on;
 }
 void ForgetSpecKeepLocked() {
-  g_spec_keep.valid = false;
-  for (SpecKeep &k : g_spec_keeps)  // pgr4-nx (A/B 491)
+  for (SpecKeep &k : g_spec_pool)  // pgr4-nx (A/B 491): every keep
     k.valid = false;
 }
 [[gnu::always_inline]] inline void SpecScalarsOf(const SharedConstants &sc, u32 out[kSpecScalars]) {
@@ -14567,6 +14734,7 @@ struct FastState {
   bool textures_valid = false;
   u32 texture_mask = 0;
   uint64_t texture_frame = 0, texture_epoch = 0, depth_epoch = 0;
+  uint64_t texture_bind_gen = 0;  // pgr4-nx (A/B 492): g_texture_bind_gen after the last fill (0: unknown)
   u32 texture_va[32] = {};
   u32 texture_header[32][6] = {};
   const TextureObject *texture_obj[32] = {};  // banjo-nx (2026-10-27, Phase A): the slots' objects at the last fill
@@ -15313,6 +15481,17 @@ inline bool TexSlotChunksOn() {
   return on && banjo::renut_gpu::g_ab_off_plain != 483;  // A/B 483
 }
 uint64_t g_tex_fields_by_bytes = 0;  // the 10 s line's: of those, found by the slots' bytes (their chunks changed)
+// pgr4-nx (2026-12-07, A/B 492): see FastDrawLocked's fill (the slots whose inputs are the last fill's kept).
+REXCVAR_DEFINE_BOOL(pgr4_texture_slots_kept, true, "PGR4/Enhancements",
+                    "Renut's renderer: at a fast draw's texture fill, the slots whose device bytes, header and texture "
+                    "epochs are the last fill's keep their words (as the slot's last answer would give them) and only "
+                    "the others are filled. Exact. false: every sampled slot filled")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool TexSlotsKeptOn() {
+  static const bool on = REXCVAR_GET(pgr4_texture_slots_kept);
+  return on;
+}
+uint64_t g_tex_slots_kept = 0, g_tex_slots_kept_draws = 0, g_tex_slots_kept_differ = 0;  // the 10 s line's
 // After a fill of the fast path: the sampled slots' device bytes, for the next draws' compare (A/B 483). Slots 24-25's
 // fetch chunk holds the vertex fetch constants and slots 0-1's texture words share theirs with the stream words, so a
 // changed chunk is then asked byte by byte.
@@ -15432,9 +15611,13 @@ struct SteadyCensus {
   uint64_t fields_bits[18] = {};  // the chain's fields at the draws whose fields were not the geometry's alone
   // The fast path's time (counter ticks) at steady draws and the others: in all, and in the geometry's part.
   uint64_t ticks[2] = {}, geometry_ticks[2] = {};
+  // By section: before the geometry, the geometry, to the textures, the textures, bools to the constants, the
+  // constants, the key and pipeline, binds and the draw.
   uint64_t section_ticks[2][8] = {};
-  uint64_t sub_ticks[2][16] = {};  // the sub-timers (FastDrawLocked's steady_sub)  // by section: before the geometry, the geometry, to the textures, the textures,
-                                     // bools to the constants, the constants, the key and pipeline, binds and the draw
+  uint64_t sub_ticks[2][16] = {};  // the sub-timers (FastDrawLocked's steady_sub)
+  // By case (whatever the draw's kind): FillTextures calls with a bind, with memo answers (no bind), with the slots' last
+  // answers only; the spec answers made, kept by their words, kept; the fetch data none, kept, uploaded.
+  uint64_t case_ticks[9] = {}, case_count[9] = {}, case_slots[3] = {};
 };
 SteadyCensus g_steady_census;
 [[gnu::always_inline]] inline uint64_t SteadyTicks() {
@@ -15454,6 +15637,14 @@ double SteadyTicksPerUs() {
 #else
   return double(std::chrono::steady_clock::period::den) / double(std::chrono::steady_clock::period::num) / 1e6;
 #endif
+}
+// pgr4-nx (pgr4_steady_census): a case's time since 'since' (SteadyCensus::case_ticks).
+inline void SteadyCase(u32 k, uint64_t since, u32 slots = 0) {
+  SteadyCensus &c = g_steady_census;
+  c.case_ticks[k] += SteadyTicks() - since;
+  ++c.case_count[k];
+  if (k < 3)
+    c.case_slots[k] += slots;
 }
 
 int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
@@ -15997,11 +16188,84 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     f.layout_epoch = g_layout_epoch;
   } else if (textures_inputs) {
   uint64_t steady_sub_t2 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: FillTextures
+    // pgr4-nx (2026-12-07, pgr4_texture_slots_kept, A/B 492): the slots whose inputs are the last fill's kept as that
+    // fill left them (FillTextures would answer them by the slot's last answer, words already in the block): sampled
+    // then and now, filled through the memo then (textures_valid), the same device bytes (fetch constant and texture
+    // word, KeepTextureBytes), the same header, no texture binding, frame, epoch or depth epoch moved since, no depth
+    // source, hand-over or stacked 3D sampling. The console's Tokyo race changed texture inputs at 28 % of its draws, a
+    // fill of every sampled slot at ~1 us a slot; three quarters of the slots were their last answer.
+    u32 keep_mask = 0;
+    if (f.textures_valid && f.tex_bytes_valid && !tex_objects && TexSlotsKeptOn() && ab != 492 &&
+        f.texture_frame == TextureFrameLocked() && f.texture_epoch == g_texture_epoch &&
+        f.depth_epoch == g_depth_epoch && f.texture_bind_gen == g_texture_bind_gen) {
+      const u32 candidates = texture_mask & f.tex_bytes_mask & ~g_fetch_3d_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+      for (u32 bits = candidates; bits; bits &= bits - 1) {
+        const u32 r = u32(std::countr_zero(bits));
+        const BindEffects &fx = f.fx[r];
+        if (fx.depth_source || fx.handover_surface || fx.handover_image)
+          continue;
+        if (std::memcmp(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r, 24) != 0 ||
+            std::memcmp(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4) != 0)
+          continue;
+        const auto *header = SlotHeader(f.texture_va[r]);
+        if (!header || !SameBytes<24>(f.texture_header[r], &header->Format))
+          continue;
+        keep_mask |= 1u << r;
+      }
+      if (keep_mask) {
+        // Their transitions when a layout changed since they last held (as the slot's last answer does), and counts.
+        for (u32 bits = keep_mask; bits; bits &= bits - 1) {
+          const BindEffects &fx = f.fx[std::countr_zero(bits)];
+          if (f.layout_epoch != g_layout_epoch)
+            for (HostTexture *tex : fx.transition)
+              if (tex && tex->layout != plume::RenderTextureLayout::SHADER_READ)
+                TransitionTextureLocked(tex, plume::RenderTextureLayout::SHADER_READ);
+          if (fx.float_sampled)
+            banjo::renut_gpu::CountDepthFloatSampled();
+          if (fx.words_viewed)
+            banjo::renut_gpu::CountDepthWords(true);
+        }
+        g_tex_slots_kept += uint64_t(std::popcount(keep_mask));
+        ++g_tex_slots_kept_draws;
+      }
+    }
     bool all_memo = false;
+    const uint64_t bind_gen_before = g_texture_bind_gen;
     g_handover_targets = &targets;
-    FillTextures(device, texture_mask, sc, f.fx, &all_memo, fetches, nullptr);
+    const bool fill_census = SteadyCensusOn();  // pgr4-nx (pgr4_steady_census): the call's case and time
+    const uint64_t fill_t0 = fill_census ? SteadyTicks() : 0;
+    const uint64_t fill_last0 = g_tex_last, fill_memo0 = g_tex_memo, fill_bind0 = g_tex_bind;
+    FillTextures(device, texture_mask & ~keep_mask, sc, f.fx, &all_memo, fetches, nullptr, nullptr, keep_mask);
+    if (fill_census) [[unlikely]] {
+      const u32 binds = u32(g_tex_bind - fill_bind0), memos = u32(g_tex_memo - fill_memo0);
+      SteadyCase(binds ? 0 : memos ? 1 : 2, fill_t0, binds + memos + u32(g_tex_last - fill_last0));
+    }
     g_handover_targets = nullptr;
     f.textures_valid = all_memo;
+    if (keep_mask && verify) [[unlikely]] {
+      // pgr4-nx (A/B 492): the kept slots' words against a fill of them.
+      SharedConstants made{};
+      g_handover_targets = &targets;
+      FillTextures(device, keep_mask, made, nullptr, nullptr, fetches, nullptr);
+      g_handover_targets = nullptr;
+      for (u32 bits = keep_mask; bits; bits &= bits - 1) {
+        const u32 r = u32(std::countr_zero(bits));
+        if (made.texture_indices[0][r] != sc.texture_indices[0][r] ||
+            made.texture_indices[1][r] != sc.texture_indices[1][r] ||
+            made.texture_indices[2][r] != sc.texture_indices[2][r] || made.sampler_indices[r] != sc.sampler_indices[r]) {
+          ++g_tex_slots_kept_differ;
+          static uint32_t logged = 0;
+          if (logged++ < 8)
+            RGPU_WARN("pgr4_texture_slots_kept: slot {}'s kept words differ from a fill (VS {:016X})", r, vs->hash);
+          for (u32 d = 0; d < 3; ++d)
+            SetShared(sc, sc.texture_indices[d][r], made.texture_indices[d][r]);
+          SetShared(sc, sc.sampler_indices[r], made.sampler_indices[r]);
+        }
+      }
+    }
+    // pgr4-nx (A/B 492): the generation this fill's answers hold at; none when its own binds moved it (they may have
+    // moved a bucket an earlier answer of the mask reads: the next fill asks every slot again).
+    f.texture_bind_gen = g_texture_bind_gen == bind_gen_before ? g_texture_bind_gen : 0;
   if (SteadyCensusOn()) [[unlikely]]
     steady_sub[2] += SteadyTicks() - steady_sub_t2;
   uint64_t steady_sub_t3 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: after the fill
@@ -16289,8 +16553,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
 #endif
   }
   CheckBoundFetchEndians(sc, bound_entries);  // pgr3-nx (2026-12-02)
-  if (SteadyCensusOn()) [[unlikely]]
+  if (SteadyCensusOn()) [[unlikely]] {
     steady_sub[6] += SteadyTicks() - steady_sub_t6;
+    SteadyCase(keep_fetch ? 7 : fetch_mask == 0 ? 6 : 8, steady_sub_t6);  // none, kept, uploaded
+  }
 
   // The float constants (the groups the recording says changed), then the shared constants' marked lines.
   if (SteadyCensusOn()) [[unlikely]]
@@ -16429,7 +16695,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const ShaderCacheEntry *const ps_entry = ps ? ps->entry : nullptr;
   // banjo-nx (2026-11-21, A/B 172): the spec answers kept (SpecKeep) or made.
   uint64_t steady_sub_t10 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: spec
-  SpecKeep &sk = g_spec_keep;
+  SpecKeep *sk_ptr = g_spec_cur;  // pgr4-nx (A/B 491): the current keep, or another of the pool below
   const u32 sk_mask = AsuraSpecWrittenTargetsOn() ? (u32(dev.m_ValuesPacket.ColorMask) & 0xFFFFu) : 0xFFFFu;  // asura-nx
   const u32 sk_colors = std::min<u32>(targets.color_count, 4u);
   const bool sk_cacheable = !(vs->entry && vs->entry->memExportConstants[0]) && ab_off != 172;
@@ -16447,37 +16713,75 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         return false;
     return true;
   };
-  bool sk_hit = sk_cacheable && sk_holds(sk);
+  const uint64_t spec_case_t0 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
+  bool sk_hit = sk_cacheable && sk_holds(*sk_ptr);
   bool sk_by_words = false;
   if (sk_hit && (g_spec_lines_seen & kSpecLines) != 0) {
-    sk_hit = sk_by_words = SpecInputsSame(sk, sc);  // a line they read was written: the words they read
+    sk_hit = sk_by_words = SpecInputsSame(*sk_ptr, sc);  // a line they read was written: the words they read
     if (sk_hit)
       g_spec_lines_seen = 0;  // the words kept are the block's again
   }
-  // pgr4-nx (2026-12-07, pgr4_spec_keeps, A/B 491): the answers of the last states before, kept: one made for this
-  // state's inputs whose words read are the block's (SpecInputsSame, as a kept answer's own test after a line it reads
-  // was written) is this draw's, swapped in; else the current ones are kept there before they are made again. The
-  // console's Tokyo race made the answers again at 15-21 % of its draws (~3.5 us each): the single keep is another
-  // state's at every material change.
+  // pgr4-nx (2026-12-07, pgr4_spec_keeps, A/B 491): the answers of the last states before, each in a keep of its own
+  // (a pool of nine, the current one a pointer into it): one made for this state's inputs whose words read are the
+  // block's (SpecInputsSame, as a kept answer's own test after a line it reads was written) becomes the current; else
+  // the answers are made in the pool's next keep (round robin, never the current), the current ones staying where they
+  // are. No keep is copied (the first form copied the 1 KB keep at every miss: slower on the console). The console's
+  // Tokyo race made the answers again at 15-21 % of its draws (~3 us each).
+  const SpecKeep *const sk_before = sk_ptr;  // pgr4-nx (pgr4_spec_census)
   if (!sk_hit && sk_cacheable && SpecKeepsOn() && ab_off != 491) {
-    bool found = false;
-    for (SpecKeep &o : g_spec_keeps) {
-      if (sk_holds(o) && SpecInputsSame(o, sc)) {
-        std::swap(sk, o);
-        found = true;
+    SpecKeep *found = nullptr;
+    for (SpecKeep &o : g_spec_pool) {
+      if (&o != sk_ptr && sk_holds(o) && SpecInputsSame(o, sc)) {
+        found = &o;
         break;
       }
     }
     if (found) {
+      sk_ptr = found;
       sk_hit = sk_by_words = true;
       g_spec_lines_seen = 0;
       ++g_spec_gen;  // (A/B 489: other answers)
       ++g_spec_from_keeps;
-    } else if (sk.valid) {
-      g_spec_keeps[g_spec_keep_next] = sk;
-      g_spec_keep_next = (g_spec_keep_next + 1) % kSpecKeeps;
+    } else if (sk_ptr->valid) {
+      g_spec_pool_next = (g_spec_pool_next + 1) % kSpecPool;
+      if (&g_spec_pool[g_spec_pool_next] == sk_ptr)
+        g_spec_pool_next = (g_spec_pool_next + 1) % kSpecPool;
+      sk_ptr = &g_spec_pool[g_spec_pool_next];  // made below, over the oldest
+    }
+    g_spec_cur = sk_ptr;
+  }
+  if (SpecCensusOn()) [[unlikely]] {
+    // pgr4-nx (2026-12-07, pgr4_spec_census): why the answers are made again (the keep current before the pool's
+    // search), and the pool's keeps that held but for the dims epoch.
+    if (sk_dims != g_spec_dims_last) {
+      ++g_spec_dims_moves;
+      g_spec_dims_last = sk_dims;
+    }
+    if (sk_cacheable && !sk_hit) {
+      const SpecKeep &k = *sk_before;
+      bool colors_same = k.color_count == targets.color_count && k.color_mask == sk_mask;
+      for (u32 i = 0; i < sk_colors && colors_same; ++i)
+        colors_same = k.color_info[i] == (targets.colors[i] ? targets.colors[i]->color_info_word : 0u);
+      const u32 why = !k.valid ? 0u
+                      : (k.vs_entry != vs->entry || k.ps_entry != ps_entry || k.bound_fetches != sk_bound) ? 1u
+                      : (k.per_instance != geometry.per_instance || k.ab != ab_off) ? 2u
+                      : !colors_same ? 3u
+                      : k.dims_epoch != sk_dims ? 4u
+                                                : 5u;
+      ++g_spec_why[why];
+      for (const SpecKeep &o : g_spec_pool) {
+        if (o.valid && o.dims_epoch != sk_dims) {
+          SpecKeep probe = o;  // (diagnostics only: a copy with this epoch, asked as the search asks)
+          probe.dims_epoch = sk_dims;
+          if (sk_holds(probe) && SpecInputsSame(probe, sc)) {
+            ++g_spec_pool_dims_only;
+            break;
+          }
+        }
+      }
     }
   }
+  SpecKeep &sk = *sk_ptr;
   if (sk_hit && verify) [[unlikely]] {
     const FetchSpec vf = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);
     const SasrtSpecWords vw = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets, sk_mask);
@@ -16520,8 +16824,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     g_spec_lines_seen = 0;
   }
-  if (SteadyCensusOn()) [[unlikely]]
+  if (SteadyCensusOn()) [[unlikely]] {
     steady_sub[10] += SteadyTicks() - steady_sub_t10;
+    SteadyCase(!sk_hit ? 3 : sk_by_words ? 4 : 5, spec_case_t0);  // made, kept by their words, kept
+  }
   const FetchSpec &fetch_spec = sk.fetch;
   // banjo-nx (2026-10-27, shadow sort): the key reads the shaders through their cache entries and the declaration
   // through its layout hash (MakeKey, BoolSpecMask), so another shader object of the same contents (N&B makes one per
@@ -16981,6 +17287,20 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   return 1;
 }
 
+// pgr4-nx (2026-12-07, pgr4_steady_census): the cases, count and us each.
+std::string SteadyCaseReport(const SteadyCensus &c, double per_us) {
+  static constexpr const char *kNames[9] = {"fills with a bind", "fills with memo answers", "fills of last answers only",
+                                            "spec made", "spec kept by words", "spec kept", "fetch data none",
+                                            "fetch data kept", "fetch data uploaded"};
+  std::string out = "; cases (count, us each):";
+  for (u32 k = 0; k < 9; ++k) {
+    out += fmt::format("{} {} {} {:.2f}", k ? "," : "", kNames[k], c.case_count[k],
+                       c.case_count[k] ? double(c.case_ticks[k]) / per_us / double(c.case_count[k]) : 0.0);
+    if (k < 3 && c.case_count[k])
+      out += fmt::format(" ({:.1f} slots)", double(c.case_slots[k]) / double(c.case_count[k]));
+  }
+  return out;
+}
 // pgr4-nx (2026-12-07, pgr4_steady_census): the sub-timers, us a draw (steady / others).
 std::string SteadySubReport(const SteadyCensus &c, double per_us) {
   static constexpr const char *kNames[16] = {"targets and hand-over", "texture prefetch", "FillTextures", "after the fill",
@@ -17037,7 +17357,7 @@ std::string SteadyCensusReport() {
                      us(c.section_ticks[1][2], others), us(c.section_ticks[1][3], others),
                      us(c.section_ticks[1][4], others), us(c.section_ticks[1][5], others),
                      us(c.section_ticks[1][6], others), us(c.section_ticks[1][7], others)) +
-         SteadySubReport(c, per_us);
+         SteadySubReport(c, per_us) + SteadyCaseReport(c, per_us);
 }
 
 // After a draw of DrawStateLocked's own: what the next draw's FastDrawLocked starts from, when it can.
@@ -21810,14 +22130,16 @@ std::string WholeBuffersReport() {
                      "ranges marked changing drawn without a lookup {} (pgr4_range_changing_first, A/B 481); draws of "
                      "a buffer with waiting streams not tried whole {} ({} notes; pgr4_whole_dynamic_buffers, A/B 482); "
                      "draws whose key's spec compares were left out {} (pgr4_key_spec_kept, A/B 489; verify: {} differ); "
-                     "spec answers taken from the earlier states' {} (pgr4_spec_keeps, A/B 491)",
+                     "spec answers taken from the earlier states' {} (pgr4_spec_keeps, A/B 491); texture slots kept at a "
+                     "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ)",
                      std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
                      std::exchange(g_written_backoff_skipped, 0), std::exchange(g_written_backoff_pages, 0),
                      std::exchange(g_written_backoff_started, 0), std::exchange(g_changing_first, 0),
                      std::exchange(g_dynamic_gated, 0), std::exchange(g_dynamic_noted, 0),
                      std::exchange(g_key_spec_kept, 0), g_key_spec_verify_differ,
-                     std::exchange(g_spec_from_keeps, 0)) +
-         KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
+                     std::exchange(g_spec_from_keeps, 0), std::exchange(g_tex_slots_kept, 0),
+                     std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ) +
+         SpecCensusReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
 }
 
 std::string RepeatCensusReport() {

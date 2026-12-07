@@ -694,3 +694,40 @@ emulation (no inlining or layout work: PGO and LTO do that).
 - **The console's clock:** run e4_steady ran at CPU 2397 MHz (the console charging with a clock profile): 15 ms a frame,
   not comparable; every run's rex_profile.log "clocks:" line is checked since. From 20:20 the user's performance overlay
   is on screen in the runs: the render thread measured ~34-36 ms a frame in them (31 before).
+
+- **`pgr4_texture_slots_kept` (A/B 492):** at a fast draw's texture fill, the slots whose device bytes (fetch constant and
+  texture word), header and texture generations are the last fill's keep their words; only the others go through
+  FillTextures. Ryujinx tk1: ~420k slots kept a 10 s (4.3 a fill), verify clean. Console e9_ab492 (63 cycles): +0.9 % a
+  draw, within the noise: a slot answered by its last answer was already cheap.
+- **Where FillTextures' time is (the census's cases, run e10_cases):** fills with a bind ~25k a 10 s at 13-22 us; fills
+  whose slots went through the memo ~75k at ~2.6 us; the rest (~85k at ~4.5 us) are mostly the memo's frame check
+  (RefreshBindingLocked: 150-200k a 10 s, ~500 a frame, each texture's content proven by its cards once a frame). The
+  spec answers made ~100k at ~3 us (kept by their words 1 us, kept 0.15 us); fetch data uploaded 20-95k at 3.4-12 us.
+- **The vertex conversion on the command stage (the user's one-off exception, 22:05): measured and not taken.** The
+  fills converted at the kick (FlushVertexFillsLocked) are ~2 % of the render thread (ExpandElement 1.0 %, SwapWords 0.5 %,
+  CopyElementWords 0.3 %, the rest 0.2 %) plus the fetch copies' memcpy. Moved to core 3 they would have to be done before
+  the frame is marked done (QueueFrame's ++g_frames_done releases the game thread, which then writes the next frame's
+  vertices) and before any fence completion: the render thread would wait for the stage there, the wait 488 removed
+  (0.4-1.0 s a 10 s in Tokyo): more than the conversions save.
+- **`pgr4_page_serial_groups` (A/B 493):** each 16 pages' newest serial kept with the page serials (one writer, serials
+  only grow), so PagesClean reads a clean range's serials only where its group is not older than the proof: the textures'
+  frame checks and the mesh reproofs read 64 bytes of serials a 16 pages, mostly cold. Console e11_ab493 (32 cycles,
+  in-run A/B with 492): 493 +0.4 % a draw, 492 -0.3 %: both within the noise (spread ~0.9 %). Kept on: exact, verified.
+- **Where the texture slots go (e11, a 10 s):** the slot's last 165-450k, the memo 200k, the memo with the frame's check
+  only 175k (~580 a frame: each texture's content proven once a frame), bound 34k (~115 a frame). The memo's misses
+  before a bind: "another entry" 30k, an earlier frame 2.5k, an earlier texture epoch 1.6k. So nearly every bind is a
+  texture whose memo entry another took (or never had one): `pgr4_texture_memo_8k` (A/B 494) doubles the memo.
+- **`pgr4_spec_keeps` again, by pointer (A/B 491):** nine keeps, the current one a pointer into them; a miss makes the
+  answers in the next keep (round robin, never the current) and nothing is copied. Ryujinx sp1 (every verify on):
+  clean. Console e12b_clean (31 cycles, no census): **+5.0 % a draw** (spread 1.35): ~120k searches a 10 s found ~20k,
+  and a search reads each keep's far lines and asks SpecInputsSame of every keep with the draw's shaders. Off again.
+- **`pgr4_texture_memo_8k` (A/B 494):** e12b_clean -0.8 % a draw (spread 1.02), within the noise; "another entry"
+  misses ~30k a 10 s before, 15-27k with it on half the time: most binds are not the memo's conflicts. On (exact).
+- **The material census by field (pgr4_material_classes; e12, the console's race):** ~564 material changes a frame;
+  18 % were met earlier in the same frame, **1.4 % in the frame before**. Without the bools field (bool and integer
+  constants, the clip planes) 25.6 % came back from the frame before; without the targets 13.7 %; without the texture
+  fields 60 % were met within the frame; the shaders and declaration alone ~100 % within two frames. So a material is
+  new frame to frame because of the clip planes or targets, and within a frame mostly because of its textures. Census
+  v2 (run e15) splits the bools field and counts up to 3 frames back; the bind census (pgr4_bind_census) asks whether
+  the binds' textures come back by header, fetch words or data; the spec census (pgr4_spec_census) why the spec
+  answers are made again (shaders, targets, the slot dims epoch, words).

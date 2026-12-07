@@ -1089,11 +1089,208 @@ void MaterialCensusNote(uint64_t key) {
     }
   }
 }
+// pgr4-nx (2026-12-07, pgr4_material_classes; the user's 16.5 ms goal): which device fields keep a material from being
+// met again. The material key split by field (each material word in the field of its lowest DrawField bit): a key a
+// field, kept a delta at a time as the material key is, and variants of the whole (the whole; the whole but one field;
+// the whole but both texture fields; the shaders and declaration alone). At each change of a variant's key, a table of
+// the keys met this frame and the frame before (a frame: from one Rebase to the next) says whether it was met again
+// there. A field whose leaving out lifts the rate is what makes materials new frame to frame. Diagnostics, off.
+// Run sp1 (Ryujinx): with every field no material came back a frame later, and without the bools field 23-28 % did:
+// the bools field in its three parts here (classes 18-20: the bool constants, the integer constants, the clip planes),
+// and the variants leave one field out of the key without the clip planes.
+constexpr u32 kClassFields = 21;
+constexpr u32 kClassBoolsB = 1u << 18, kClassInts = 1u << 19, kClassClip = 1u << 20;
+constexpr u32 ClassOfOffset(u32 at) {
+  const u32 f = FieldOfOffset(at) & kMaterialFields;
+  if (!f)
+    return kClassFields;
+  if (f & kFieldBools)
+    return at < 0x27A0 ? 18u : at < 0x2820 ? 19u : 20u;  // d3d::Device: B +0x2780, I +0x27A0, m_ClipPlanes +0x2820
+  return u32(std::countr_zero(f));
+}
+struct MaterialClassWords {
+  uint16_t words[kDeltaChunks][kClassFields] = {};
+};
+constexpr MaterialClassWords MakeMaterialClassWords() {
+  MaterialClassWords t{};
+  for (u32 c = 0; c < kDeltaChunks; ++c) {
+    const u32 at = DeltaChunkOffset(c), words = DeltaChunkSize(c) / 4;
+    for (u32 w = 0; w < words; ++w) {
+      const u32 k = ClassOfOffset(at + 4 * w);
+      if (k < kClassFields)
+        t.words[c][k] |= uint16_t(1u << w);
+    }
+  }
+  return t;
+}
+constexpr MaterialClassWords kMaterialClassWords = MakeMaterialClassWords();
+constexpr u32 kClassAll = (kMaterialFields & ~kFieldBools) | kClassBoolsB | kClassInts | kClassClip;
+constexpr u32 kClassBase = kClassAll & ~kClassClip;
+constexpr u32 kClassVariants[] = {
+    kClassAll,
+    kClassBase,
+    kClassAll & ~kClassInts,
+    kClassAll & ~kClassBoolsB,
+    kClassBase & ~kFieldFetch,
+    kClassBase & ~kClassInts,
+    kClassBase & ~kClassBoolsB,
+    kClassBase & ~kFieldDest,
+    kClassBase & ~kFieldViewPackets,
+    kClassBase & ~kFieldMisc,
+    kClassBase & ~kField29C0,
+    kClassBase & ~kFieldPrivate,
+    kClassBase & ~kFieldDecl,
+    kClassBase & ~kFieldTail,
+    kClassBase & ~kFieldTargets,
+    kClassBase & ~kFieldTexWords,
+    kClassBase & ~kFieldScissor,
+    kClassBase & ~kFieldShaders,
+    kClassBase & ~kFieldPredication,
+    kClassBase & ~(kFieldFetch | kFieldTexWords),
+    kClassBase & ~(kFieldFetch | kFieldTexWords | kClassInts),
+    kClassBase & ~(kFieldFetch | kFieldTexWords | kFieldTargets),
+    kFieldShaders | kFieldDecl,
+};
+constexpr const char *kClassVariantNames[] = {
+    "all", "-clip", "-ints", "-boolsB", "-clip-fetch", "-clip-ints", "-clip-boolsB", "-clip-dest", "-clip-viewpk",
+    "-clip-misc", "-clip-29C0", "-clip-private", "-clip-decl", "-clip-tail", "-clip-targets", "-clip-texwords",
+    "-clip-scissor", "-clip-shaders", "-clip-predication", "-clip-textures", "-clip-textures-ints",
+    "-clip-textures-targets", "shaders+decl only",
+};
+constexpr u32 kClassVariantCount = sizeof(kClassVariants) / sizeof(kClassVariants[0]);
+static_assert(sizeof(kClassVariantNames) / sizeof(kClassVariantNames[0]) == kClassVariantCount);
+// e12 (the console, v1): without the targets 13.7 % came back from the frame before (targets that alternate frame to
+// frame?): a key met up to three frames back, by age.
+constexpr u32 kClassTable = 8192, kClassProbe = 16, kClassAges = 4;
+struct MaterialClasses {
+  uint64_t part[kDeltaChunks][kClassFields] = {};
+  uint64_t field_key[kClassFields] = {};
+  bool valid = false;
+  u32 frame = 2;
+  uint64_t last[kClassVariantCount] = {};
+  struct Entry {
+    uint64_t key;
+    u32 frame;
+  };
+  Entry table[kClassVariantCount][kClassTable] = {};
+  // The 10 s line's (one writer, the render thread; plain loads and stores).
+  std::atomic<uint64_t> changes[kClassVariantCount] = {}, met[kClassVariantCount][kClassAges] = {}, frames{0};
+};
+MaterialClasses *g_material_classes = nullptr;
+REXCVAR_DEFINE_BOOL(pgr4_material_classes, false, "PGR4/Diagnostics",
+                    "Renut's renderer: a 10 s census of which device fields keep a material from being met again "
+                    "(the material key split by field; at each change of the whole key, of the key without one field, "
+                    "and of the shaders' alone: whether it was met this frame or the frame before). Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool MaterialClassesOn() {
+  static const bool on = REXCVAR_GET(pgr4_material_classes);
+  return on;
+}
+inline uint64_t MaterialClassPart(const u8 *chunk, u32 c, u32 f, u16 words) {
+  alignas(16) u8 kept[kDeltaUnitBytes] = {};
+  for (u32 m = words; m; m &= m - 1) {
+    const u32 w = u32(std::countr_zero(m));
+    std::memcpy(kept + 4 * w, chunk + 4 * w, 4);
+  }
+  uint64_t h = banjo::renut_gpu::ContentHash64(kept, kDeltaUnitBytes) ^
+               (uint64_t(c * kClassFields + f + 1) * 0x9E3779B97F4A7C15ull);
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDull;
+  h ^= h >> 33;
+  h *= 0xC4CEB9FE1A85EC53ull;
+  h ^= h >> 33;
+  return h;
+}
+void MaterialClassChunk(MaterialClasses &m, const u8 *device, u32 c) {
+  const u8 *chunk = device + DeltaChunkOffset(c);
+  for (u32 f = 0; f < kClassFields; ++f) {
+    const u16 words = kMaterialClassWords.words[c][f];
+    if (!words)
+      continue;
+    const uint64_t part = MaterialClassPart(chunk, c, f, words);
+    m.field_key[f] ^= m.part[c][f] ^ part;
+    m.part[c][f] = part;
+  }
+}
+// After the device copy took a delta (changed: its chunks; null: every chunk, a Rebase, which also starts a frame).
+void MaterialClassesNote(const u8 *device, const uint64_t *changed) {
+  if (!g_material_classes)
+    g_material_classes = new MaterialClasses();
+  MaterialClasses &m = *g_material_classes;
+  if (!changed || !m.valid) {
+    std::memset(m.part, 0, sizeof(m.part));
+    std::memset(m.field_key, 0, sizeof(m.field_key));
+    for (u32 c = 0; c < kDeltaChunks; ++c)
+      MaterialClassChunk(m, device, c);
+    m.valid = true;
+  } else {
+    for (u32 w = 0; w < 2; ++w)
+      for (uint64_t bits = changed[w]; bits; bits &= bits - 1)
+        MaterialClassChunk(m, device, w * 64 + u32(std::countr_zero(bits)));
+  }
+  if (!changed) {
+    ++m.frame;
+    m.frames.store(m.frames.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+  for (u32 v = 0; v < kClassVariantCount; ++v) {
+    uint64_t key = 0;
+    for (u32 f = 0; f < kClassFields; ++f)
+      if (kClassVariants[v] & (1u << f))
+        key ^= m.field_key[f];
+    if (key == m.last[v])
+      continue;
+    m.last[v] = key;
+    m.changes[v].store(m.changes[v].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    MaterialClasses::Entry *t = m.table[v];
+    const u32 home = u32((key * 0x9E3779B97F4A7C15ull) >> 52) & (kClassTable - 1);
+    MaterialClasses::Entry *free_slot = nullptr, *hit = nullptr;
+    for (u32 p = 0; p < kClassProbe; ++p) {
+      MaterialClasses::Entry &e = t[(home + p) & (kClassTable - 1)];
+      const bool live = e.frame + (kClassAges - 1) >= m.frame;
+      if (live && e.key == key) {
+        hit = &e;
+        break;
+      }
+      if (!live && !free_slot)
+        free_slot = &e;
+    }
+    if (hit) {
+      auto &count = m.met[v][std::min<u32>(m.frame - hit->frame, kClassAges - 1)];
+      count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      hit->frame = m.frame;
+    } else {
+      MaterialClasses::Entry &e = free_slot ? *free_slot : t[home];
+      e.key = key;
+      e.frame = m.frame;
+    }
+  }
+}
+std::string MaterialClassesReport() {
+  if (!g_material_classes)
+    return {};
+  MaterialClasses &m = *g_material_classes;
+  const uint64_t frames = m.frames.exchange(0, std::memory_order_relaxed);
+  std::string line = fmt::format("; material classes (pgr4_material_classes), {} frames, changes a frame and met again "
+                                 "this frame / 1 / 2 / 3 frames before:", frames);
+  for (u32 v = 0; v < kClassVariantCount; ++v) {
+    const uint64_t changes = m.changes[v].exchange(0, std::memory_order_relaxed);
+    uint64_t met[kClassAges];
+    for (u32 a = 0; a < kClassAges; ++a)
+      met[a] = m.met[v][a].exchange(0, std::memory_order_relaxed);
+    const double pct = changes ? 100.0 / double(changes) : 0.0;
+    line += fmt::format(" {} {:.0f} {:.1f}/{:.1f}/{:.1f}/{:.1f} %;", kClassVariantNames[v],
+                        frames ? double(changes) / double(frames) : 0.0, double(met[0]) * pct, double(met[1]) * pct,
+                        double(met[2]) * pct, double(met[3]) * pct);
+  }
+  return line;
+}
+
 std::string MaterialCensusReport() {
   MaterialCensus &c = g_material_census;
+  const std::string classes = MaterialClassesOn() ? MaterialClassesReport() : std::string();  // pgr4-nx (2026-12-07)
   const uint64_t deltas = c.deltas.exchange(0, std::memory_order_relaxed);
   if (!deltas)
-    return {};
+    return classes;
   const uint64_t changes = c.changes.exchange(0, std::memory_order_relaxed);
   uint64_t hits[3];
   for (u32 p = 0; p < 3; ++p)
@@ -1102,7 +1299,8 @@ std::string MaterialCensusReport() {
   return fmt::format("; material census (pgr4_material_census): {} deltas, the material changed at {} ({:.1f} %); met "
                      "again in a pool of 64 {:.1f} %, 128 {:.1f} %, 256 {:.1f} %",
                      deltas, changes, pct(changes, deltas), pct(hits[0], changes), pct(hits[1], changes),
-                     pct(hits[2], changes));
+                     pct(hits[2], changes)) +
+         classes;
 }
 
 // The key a draw's packet is found by: the state's with what of the call the answers read (the primitive, indexed or
@@ -1481,6 +1679,8 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       RebuildMaterialKey(g_delta_device);
       MaterialCensusNote(g_material_key.state);
     }
+    if (MaterialClassesOn()) [[unlikely]]  // pgr4-nx (2026-12-07, pgr4_material_classes): a frame's first draw
+      MaterialClassesNote(g_delta_device, nullptr);
   } else {
     const u8 *from = capture.state.data();
     DeltaHeader h;
@@ -1539,6 +1739,8 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         RebuildMaterialKey(g_delta_device);
       MaterialCensusNote(g_material_key.state);
     }
+    if (MaterialClassesOn()) [[unlikely]]  // pgr4-nx (2026-12-07, pgr4_material_classes)
+      MaterialClassesNote(g_delta_device, h.chunks);
     for (const auto [dirty, base] : {std::pair{h.vs, kDeltaVertexF}, std::pair{h.ps, kDeltaPixelF}}) {
       ForEachGroupRun(dirty, [&](u32 first, u32 count) {
         if (DeltaCopiesOn()) {  // deadpool-nx: a fixed-size copy a group
@@ -3093,7 +3295,7 @@ std::string SnapshotDeltaReport() {
                         "made whole while one waited", cross);
   line += DrawerCensus();  // blur-nx (2026-11-13, M-31)
   line += WordCensusReport();  // pgr4-nx (2026-12-07, pgr4_word_census: off)
-  if (MaterialKeyOn())
+  if (MaterialKeyOn() || MaterialClassesOn())
     line += MaterialCensusReport();  // pgr4-nx (2026-12-07, pgr4_material_census: off)
   // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the deltas whose fields the words narrowed.
   if (const uint64_t wd = g_word_fields_deltas.exchange(0, std::memory_order_relaxed))
