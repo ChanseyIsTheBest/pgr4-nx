@@ -810,6 +810,10 @@ emulation (no inlining or layout work: PGO and LTO do that).
   decoded a word at every draw for nothing. Also the steady census's switch read once a draw (43 calls) and its
   arrays zeroed only with it on. Run e24 is void (the nav reached the main menu's marketplace dialog, no race); e25
   (nav_tokyo_slow.sh): **501 -1.6 % a draw (36 cycles, spread 0.97), 502 -0.7 % (37, spread 0.80)**; the run 13.13 us a
-  draw, 34.6 ms a frame, 27.1 fps. e9 14.65 us a draw (37.2 ms a
+  draw, 34.6 ms a frame, 27.1 fps.
+- **A/B 503:** TexelStepKnown at scale code 0 (most textures) is the slot's size test alone; kept per slot as a byte
+  beside its sizes (set where they are) instead of a call into the video state for them at every texture word the
+  spec answers make or compare (SsasrTexelStepWords 0.6-0.8 % of the thread). Ryujinx ts1 clean; console e26
+  **-0.5 % a draw** (73 cycles, spread 0.98); the run 12.88 us a draw, 32.4 ms a frame, 27.7 fps. e9 14.65 us a draw (37.2 ms a
   frame), e11 14.01 (36.1), e12b 13.88 (38.4), e17 14.26 (35.9); before the overlay e2 12.5 (32.6). The steps since
   489 are within the runs' spread; the overlay itself costs ~12 %.

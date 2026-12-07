@@ -182,6 +182,9 @@ struct VideoState {
   // (TextureSlotDimsLocked, render/draw.cpp's stacked layer counts and texel step sizes).
   std::vector<std::array<uint32_t, 3>> texture_slot_dims;
   uint64_t texture_slot_dims_epoch = 0;
+  // pgr4-nx (2026-12-08, A/B 503): per slot, whether its width and height are known and at most 16384 (the texel step
+  // words' test at scale code 0), kept with the sizes (TextureSlotDimsOk: one byte read instead of a call a word).
+  std::vector<uint8_t> texture_slot_dims_ok;
   std::vector<bool> sampler_slot_used;
   std::unique_ptr<plume::RenderTexture> null_texture;
   std::unique_ptr<plume::RenderTextureView> null_texture_view;
@@ -467,6 +470,9 @@ public:
   // ssasr-nx (2026-12-01): slot's level-0 query size as the shaders' texture size buffer has it (3 words; zeros for a
   // slot out of range or off deko3d), and a count that changes whenever any slot's size does.
   static const uint32_t *TextureSlotDimsLocked(uint32_t slot);
+  // pgr4-nx (2026-12-08, A/B 503): the slots' TextureSlotDimsOk bytes and their count (render thread; valid once the
+  // null textures are made).
+  static const uint8_t *TextureSlotDimsOkLocked(uint32_t &count);
   static uint64_t TextureSlotDimsEpochLocked();
   // The bindless texture slots taken (freed ones count until the in-flight
   // frames are done with them).

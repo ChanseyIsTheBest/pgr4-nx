@@ -334,6 +334,8 @@ bool BuildNullTexture(VideoState &s) {
     plume::Deko3DViewQuerySize(s.null_texture.get(), s.null_texture_view.get(), null_dims.data());
 #endif
     s.texture_slot_dims.assign(kTextureDescriptorCount, null_dims);
+    const bool null_ok = null_dims[0] && null_dims[1] && null_dims[0] <= 16384 && null_dims[1] <= 16384;
+    s.texture_slot_dims_ok.assign(kTextureDescriptorCount, uint8_t(null_ok));  // pgr4-nx (A/B 503)
     NoteTextureSlotDims(s, kNullTexture3DSlot, s.null_texture_3d.get(), s.null_texture_3d_view.get());
     NoteTextureSlotDims(s, kNullTextureCubeSlot, s.null_texture_cube.get(), s.null_texture_cube_view.get());
   }
@@ -1911,6 +1913,8 @@ void NoteTextureSlotDims(VideoState &s, uint32_t slot, plume::RenderTexture *tex
 #endif
   if (s.texture_slot_dims[slot] != dims) {
     s.texture_slot_dims[slot] = dims;
+    if (slot < s.texture_slot_dims_ok.size())  // pgr4-nx (A/B 503)
+      s.texture_slot_dims_ok[slot] = uint8_t(dims[0] && dims[1] && dims[0] <= 16384 && dims[1] <= 16384);
     ++s.texture_slot_dims_epoch;
   }
 }
@@ -1923,6 +1927,11 @@ const uint32_t *Video::TextureSlotDimsLocked(uint32_t slot) {
 }
 
 uint64_t Video::TextureSlotDimsEpochLocked() { return State().texture_slot_dims_epoch; }
+const uint8_t *Video::TextureSlotDimsOkLocked(uint32_t &count) {  // pgr4-nx (A/B 503)
+  auto &s = State();
+  count = uint32_t(s.texture_slot_dims_ok.size());
+  return s.texture_slot_dims_ok.data();
+}
 
 uint32_t Video::AllocateTextureSlotLocked() {
   auto &s = State();

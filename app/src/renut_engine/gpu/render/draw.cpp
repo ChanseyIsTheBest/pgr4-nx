@@ -11120,6 +11120,15 @@ struct TexelStepMemo {
 TexelStepMemo g_texel_step_memo[256];
 bool TexelStepKnown(u32 slot, u32 code, u32 heights) {
 #if defined(PLUME_DEKO3D)
+  // pgr4-nx (2026-12-08, A/B 503): at scale code 0 the answer is the slot's sizes' test alone, kept with them.
+  if ((code & 7u) == 0 && banjo::renut_gpu::g_ab_off_plain != 503) {
+    // (Assigned once at the video's start, at the descriptor count: kept here, asked again until it has a size.)
+    static const uint8_t *ok = nullptr;
+    static u32 count = 0;
+    if (!count) [[unlikely]]
+      ok = Video::TextureSlotDimsOkLocked(count);
+    return slot < count && ok[slot];
+  }
   const u32 *dims = Video::TextureSlotDimsLocked(slot);
   if (!dims[0] || !dims[1] || dims[0] > 16384 || dims[1] > 16384)
     return false;
