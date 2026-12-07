@@ -645,3 +645,52 @@ Taken on rather than set aside, each read against the code first:
   Ryujinx run sg1 (the command stage on, any core; every verify on; in-run A/B 488 at 10 s): no fault in 10 minutes,
   St Petersburg's race drawn; the kick-submit wait 0-1 ms a 10 s with it on, ~290 ms off; the wait for the last present
   stayed 19-32 ms. (Ryujinx's timings say nothing of the console's.)
+
+### The console's numbers (2026-12-07 evening, build e2 = 4371109c, driven Tokyo, no PGO or LTO)
+
+Time Attack, Tokyo's Shinjuku Kabukicho Loop, the Mini Cooper S, steered by the minimap (scratchpad nav_tokyo.sh and
+bench_tokyo.sh), the in-run A/B at 5 s halves, two runs of 7 minutes:
+- **The render thread busy 30.9-31.4 ms a frame, 28.4-28.8 fps** (b20 of 12-05: 39.1 ms, 24.2 fps; the PGO build of
+  12-06: 24.7 ms, 29.3 fps). 11.7 us a draw, ~2,650 draws a frame; about 85 % of it emulation (rt_areas.py).
+- **A/B, 13 cycles each (us a draw):** 479 -2.5 %, 480 -3.0 %, 482 -2.7 %, 485 -1.4 %, 486 -1.4 %, 484 -0.7 %; 481,
+  483 and 487 within the noise; 488 +1.25 fps (both runs). **478 +7.5 % (worse)** with host packets on, and host packets
+  themselves (A/B 65, two more runs) neutral: `banjo_renut_host_packets` stays off, so 478 does nothing.
+- **The range census:** "raw already queued" 0 MB for every shader: the converted ranges' raw bytes do not reach the
+  GPU, and their decode is ~2-3 % of the render thread: phase 7's ceiling.
+- **The submit worker and draw runs (run e2_sw):** 32.0 ms a frame, no better (and a busier core 2): stay off.
+- **The steady census (pgr4_steady_census, run e3_steady):** ~60 % of the fast path's draws change only their geometry and
+  constants (68 % only geometry fields); the others move texture inputs (28 %), render state (15 %), spec answers
+  (15-21 %), key inputs and the bound pipeline (17-18 %), shaders (6-10 %).
+- **Mesh objects:** ~600k draws a 10 s, 65 % of them proving their copies for a new interval (three intervals a frame):
+  ~1,300 reproofs a frame, the bulk of PagesClean's 2.9 % and MeshObjectHit's share of WholeGeometryTry.
+
+The user's goal from here (19:05): the render thread busy at 20 ms a frame in this race without PGO or LTO, by removing
+emulation (no inlining or layout work: PGO and LTO do that).
+
+- **`pgr4_key_spec_kept` (A/B 489):** the fast path compared the kept pipeline key with the spec answers (its spec words,
+  plain fetches, clip bit and FetchSpecDiffers: 0.7 % of the thread alone) at every draw. Only the spec answers' remake
+  can change them (g_spec_gen counts remakes; consecutive fast draws cannot touch the key's cache entry in between), so
+  the compares run only after a remake or with another key. Ryujinx kv1 (every verify on): ~230k draws a 10 s skipped
+  them, the verify's full compare never differed.
+
+- **Where a draw's time goes (pgr4_steady_census with its section and sub-timers, run e6_subtimers at 1020 MHz;
+  the timers add ~0.5-1 us a draw):** a steady fast draw ~6.4 us, the others ~20 us. The others' extra: FillTextures
+  3.2-4.0 us, the fetch data 1.9-2.7 (DescribeBoundFetches and UploadVertexFetchData), the spec answers made again 1.7,
+  streams 1.3 (0.45 steady), float constants 1.24 (0.75), shared constants 0.84 (0.3), texture prefetch, render state,
+  key and pipeline ~0.6 each, bools and viewport ~0.2 each. The non-steady 40 % of the draws are over half the thread.
+- **Per-material fast states, measured first and not built (pgr4_material_census, run e7_material):** a key over every
+  device word but the geometry's (kept a delta at a time) changes at 25-35 % of the deltas, and a 2-way pool finds the
+  new material again 10-18 % of the time (64 entries 10-16 %, 256 entries 13-18 %): ~630 material changes a frame, met
+  again too far apart for a pool of whole fast states (~6.5 KB each with the shared block) to hold.
+- **The fetch copies (pgr4_fetch_copy_census, run e7_fetch):** 344-1,466 MB a 10 s. The largest by far: vertex shader
+  9C00C7A0A8B29A79's two fetch constants into the rewritten buffer, each from the draw's offset to the buffer's end
+  (~2.45 MB, the same end): up to 236 copies a 10 s each, already one a kick (pgr4_fetch_copy_contained reuses the later
+  draws' ranges inside the first). A GPU mirror would still copy the ~2.5 MB the game rewrites every frame: near the floor.
+- **`pgr4_spec_keeps` (A/B 491), off:** the spec answers of the last 8 states kept and swapped back in when their inputs
+  hold. On the console (run e8_ab491, 33 cycles) +3.4 % a draw: a quarter of the remakes found, and every miss copied the
+  1 KB keep into the ring. Left in, off.
+- **489 on the console (run e8_ab491, 31 cycles):** -0.6 % a draw, within the noise: the compares it leaves out were
+  cheaper than the profile's share suggested. Left on (exact, verified).
+- **The console's clock:** run e4_steady ran at CPU 2397 MHz (the console charging with a clock profile): 15 ms a frame,
+  not comparable; every run's rex_profile.log "clocks:" line is checked since. From 20:20 the user's performance overlay
+  is on screen in the runs: the render thread measured ~34-36 ms a frame in them (31 before).

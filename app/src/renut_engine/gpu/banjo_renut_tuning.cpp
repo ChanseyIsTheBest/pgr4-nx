@@ -1357,6 +1357,8 @@ const char *AbName(int target) {
   case 486: return "the pushed float constants modelled by groups, no compares (pgr4_constants_by_group)";
   case 487: return "a stream whose elements all swap their halves converted in one pass (pgr4_vertex_halves_one_pass)";
   case 488: return "the present's swap chain image taken on the CPU, the queue's wait at the stage's submit (pgr4_present_cpu_acquire)";
+  case 489: return "the kept key's spec compares only after the spec answers were made again (pgr4_key_spec_kept)";
+  case 491: return "the spec answers of the last 8 states kept and taken again (pgr4_spec_keeps)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

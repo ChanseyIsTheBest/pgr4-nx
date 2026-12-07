@@ -979,6 +979,132 @@ void UpdateImmediatePacketKey(const u8 *device, const uint64_t changed[2]) {
   }
 }
 
+// pgr4-nx (2026-12-07, pgr4_material_states / pgr4_material_census; the user's 20 ms goal): the material key, the
+// device words a draw's derived state reads besides its geometry and float constants (every field but the vertex
+// fetch constants, the streams, the index buffer and the unread words), kept a delta at a time as the packet key is:
+// the XOR of each such chunk's part (its material words hashed with the chunk's number). Equal keys: the same shaders,
+// declaration, targets, texture fetch constants and words, bools, packets, scissor and private state.
+constexpr u32 kMaterialFields = kFieldsAll & ~(kFieldVertexFetch | kFieldStreams | kFieldIndex | kFieldUnread);
+constexpr ImmediatePacketWords MakeMaterialWords() {
+  ImmediatePacketWords t{};
+  for (u32 c = 0; c < kDeltaChunks; ++c) {
+    const u32 at = DeltaChunkOffset(c), words = DeltaChunkSize(c) / 4;
+    for (u32 w = 0; w < words; ++w)
+      if (FieldOfOffset(at + 4 * w) & kMaterialFields)
+        t.words[c] |= uint16_t(1u << w);
+    if (t.words[c]) {
+      t.chunks[c / 64] |= uint64_t(1) << (c % 64);
+      t.whole[c] = t.words[c] == uint16_t((1u << words) - 1u);
+    }
+  }
+  return t;
+}
+constexpr ImmediatePacketWords kMaterialWords = MakeMaterialWords();
+inline uint64_t MaterialPart(const u8 *device, u32 c) {
+  const u32 size = DeltaChunkSize(c);
+  const u8 *src = device + DeltaChunkOffset(c);
+  alignas(16) u8 kept[kDeltaUnitBytes] = {};
+  if (!kMaterialWords.whole[c]) {
+    for (u32 m = kMaterialWords.words[c]; m; m &= m - 1) {
+      const u32 w = u32(std::countr_zero(m));
+      std::memcpy(kept + 4 * w, src + 4 * w, 4);
+    }
+    src = kept;
+  }
+  uint64_t h = banjo::renut_gpu::ContentHash64(src, size) ^ (uint64_t(c + 1) * 0x9E3779B97F4A7C15ull);
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDull;
+  h ^= h >> 33;
+  h *= 0xC4CEB9FE1A85EC53ull;
+  h ^= h >> 33;
+  return h;
+}
+struct alignas(64) MaterialKey {
+  uint64_t state = 0;
+  bool valid = false;
+  uint64_t part[kDeltaChunks] = {};
+};
+MaterialKey g_material_key;
+REXCVAR_DEFINE_BOOL(pgr4_material_census, false, "PGR4/Diagnostics",
+                    "Renut's renderer: a 10 s census of the material key (the device words a draw's derived state "
+                    "reads besides its geometry and float constants): how often it changes from a draw to the next, and "
+                    "how 2-way pools of 64, 128 and 256 materials would hold the materials met again. Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool MaterialKeyOn() {
+  static const bool on = REXCVAR_GET(pgr4_material_census);
+  return on;
+}
+void RebuildMaterialKey(const u8 *device) {
+  MaterialKey &k = g_material_key;
+  k.state = 0;
+  for (u32 w = 0; w < 2; ++w) {
+    for (uint64_t bits = kMaterialWords.chunks[w]; bits; bits &= bits - 1) {
+      const u32 c = w * 64 + u32(std::countr_zero(bits));
+      k.part[c] = MaterialPart(device, c);
+      k.state ^= k.part[c];
+    }
+  }
+  k.valid = true;
+}
+void UpdateMaterialKey(const u8 *device, const uint64_t changed[2]) {
+  MaterialKey &k = g_material_key;
+  for (u32 w = 0; w < 2; ++w) {
+    for (uint64_t bits = changed[w] & kMaterialWords.chunks[w]; bits; bits &= bits - 1) {
+      const u32 c = w * 64 + u32(std::countr_zero(bits));
+      const uint64_t part = MaterialPart(device, c);
+      k.state ^= k.part[c] ^ part;
+      k.part[c] = part;
+    }
+  }
+}
+// The census: at each material change, whether 2-way pools of 64, 128 and 256 entries (least recently met way out)
+// would hold the new material. One writer (the render thread); the 10 s line reads its counters.
+struct MaterialCensus {
+  uint64_t keys[3][256][2] = {};
+  uint64_t stamp[3][256][2] = {};
+  uint64_t tick = 0;
+  uint64_t last = 0;
+  std::atomic<uint64_t> deltas{0}, changes{0}, hits[3] = {};
+};
+MaterialCensus g_material_census;
+void MaterialCensusNote(uint64_t key) {
+  MaterialCensus &c = g_material_census;
+  c.deltas.store(c.deltas.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  if (key == c.last)
+    return;
+  c.last = key;
+  c.changes.store(c.changes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  ++c.tick;
+  static constexpr u32 kSets[3] = {32, 64, 128};
+  for (u32 p = 0; p < 3; ++p) {
+    const u32 set = u32((key * 0x9E3779B97F4A7C15ull) >> 40) & (kSets[p] - 1);
+    uint64_t *k = c.keys[p][set], *s = c.stamp[p][set];
+    if (k[0] == key || k[1] == key) {
+      s[k[0] == key ? 0 : 1] = c.tick;
+      c.hits[p].store(c.hits[p].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    } else {
+      const u32 way = s[0] <= s[1] ? 0 : 1;
+      k[way] = key;
+      s[way] = c.tick;
+    }
+  }
+}
+std::string MaterialCensusReport() {
+  MaterialCensus &c = g_material_census;
+  const uint64_t deltas = c.deltas.exchange(0, std::memory_order_relaxed);
+  if (!deltas)
+    return {};
+  const uint64_t changes = c.changes.exchange(0, std::memory_order_relaxed);
+  uint64_t hits[3];
+  for (u32 p = 0; p < 3; ++p)
+    hits[p] = c.hits[p].exchange(0, std::memory_order_relaxed);
+  const auto pct = [](uint64_t a, uint64_t b) { return b ? 100.0 * double(a) / double(b) : 0.0; };
+  return fmt::format("; material census (pgr4_material_census): {} deltas, the material changed at {} ({:.1f} %); met "
+                     "again in a pool of 64 {:.1f} %, 128 {:.1f} %, 256 {:.1f} %",
+                     deltas, changes, pct(changes, deltas), pct(hits[0], changes), pct(hits[1], changes),
+                     pct(hits[2], changes));
+}
+
 // The key a draw's packet is found by: the state's with what of the call the answers read (the primitive, indexed or
 // not, tessellation), as command_buffers.cpp's PacketKeyOf. Never 0.
 inline uint64_t ImmediatePacketKeyOf(uint64_t state, const DrawCall &call) {
@@ -1351,6 +1477,10 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.fields = kFieldsAll;
     if (ImmediatePacketKeysOn())  // pgr4-nx (2026-12-07): every packet chunk again
       RebuildImmediatePacketKey(g_delta_device);
+    if (MaterialKeyOn()) {  // pgr4-nx (2026-12-07, pgr4_material_census): every material chunk again
+      RebuildMaterialKey(g_delta_device);
+      MaterialCensusNote(g_material_key.state);
+    }
   } else {
     const u8 *from = capture.state.data();
     DeltaHeader h;
@@ -1402,6 +1532,13 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     // consecutive or not) into the packet key. Not in the A/B off half's test: the key stays the device's either way.
     if (g_immediate_key.valid && ImmediatePacketKeysOn())
       UpdateImmediatePacketKey(g_delta_device, h.chunks);
+    if (MaterialKeyOn()) {  // pgr4-nx (2026-12-07, pgr4_material_census)
+      if (g_material_key.valid)
+        UpdateMaterialKey(g_delta_device, h.chunks);
+      else
+        RebuildMaterialKey(g_delta_device);
+      MaterialCensusNote(g_material_key.state);
+    }
     for (const auto [dirty, base] : {std::pair{h.vs, kDeltaVertexF}, std::pair{h.ps, kDeltaPixelF}}) {
       ForEachGroupRun(dirty, [&](u32 first, u32 count) {
         if (DeltaCopiesOn()) {  // deadpool-nx: a fixed-size copy a group
@@ -2956,6 +3093,8 @@ std::string SnapshotDeltaReport() {
                         "made whole while one waited", cross);
   line += DrawerCensus();  // blur-nx (2026-11-13, M-31)
   line += WordCensusReport();  // pgr4-nx (2026-12-07, pgr4_word_census: off)
+  if (MaterialKeyOn())
+    line += MaterialCensusReport();  // pgr4-nx (2026-12-07, pgr4_material_census: off)
   // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the deltas whose fields the words narrowed.
   if (const uint64_t wd = g_word_fields_deltas.exchange(0, std::memory_order_relaxed))
     line += fmt::format("; fields by changed words (pgr4_chain_word_fields) {} deltas, {} with fewer fields than their "
