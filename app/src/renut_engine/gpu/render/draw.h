@@ -143,6 +143,9 @@ void PrefetchGeometryCopies(const GeometryObject *o, bool index);
 // offset (PrefetchCards' lines), and the offset PhysicalOf gives for AddressPtr(address) (UINT32_MAX: no cards there).
 // Replay takes them from a record's header words alone (PrefetchRecordCards). Prefetches only.
 void PrefetchCardsAt(u32 offset);
+// pgr4-nx (2026-12-08, A/B 513): the lines PagesClean reads for the physical pages [page, page + pages): each view's
+// cards and the serial groups, at the range's first and last 64 pages (a texture's guest extent). Prefetches only.
+void PrefetchCardRange(u32 page, u32 pages);
 // banjo-nx (2026-11-21, batch 2's cache-warming helper): whether 'o' is one of the geometry objects' pool (the helper on
 // another core reads an object only then: the pool is never freed).
 bool GeometryObjectPooled(const GeometryObject *o);
@@ -499,6 +502,7 @@ std::string FastCensusReport();  // banjo-nx (2026-10-26, banjo_renut_diag_fast_
 // kept state dropped (a shader or vertex declaration record destroyed).
 std::string FastDrawReport();
 std::string TextureAnswersReport();  // banjo-nx (2026-10-27): FillTextures' answers by kind
+std::string CheckAheadReport();  // pgr4-nx (2026-12-08, A/B 513; render/textures.cpp)
 // banjo-nx (2026-10-27, banjo_renut_diag_draw_kinds): the replay's draws by kind (shadow: a depth target and no pixel
 // shader; other draws without one; colour draws), with the render thread's time from the op's state to the draw's end,
 // the fields that changed, and the runs of one kind. Replay times each draw op when DrawKindsCensusOn().

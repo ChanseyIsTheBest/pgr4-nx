@@ -815,7 +815,8 @@ REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
                      "banjo_renut_smaa (2026-10-21; was banjo_late_input_gpu until 36s); 256-511 a port's own targets (the base's are 1-255). The part is "
                      "switched off and on every banjo_renut_ab_s seconds; the \"[renut A/B]\" line every 10 s gives "
                      "both halves' frame rate, render thread and GPU time")
-    .range(0, 511);  // banjo-nx (2026-10-27): was 19, which refused every target from 20 on; 2026-10-28: 127 (64, 65);
+    .range(0, 1023);  // banjo-nx (2026-10-27): was 19, which refused every target from 20 on; 2026-10-28: 127 (64, 65);
+                      // pgr4-nx (2026-12-08): 1023 (its own targets passed 511);
                      // sasrt-nx (2026-11-08): 255 (the third GPU round's targets, 120 and up)
                      // renut-ultimate (2026-11-19, port 188; sasrt-nx's sync: its own 240 met the base's 240, Blur's
                      // #36): 511. The base's targets are 1-255; 256-511 are a port's own, and the base never takes a
@@ -1165,7 +1166,8 @@ struct Stats {
   // banjo-nx (2026-10-20, banjo_renut_ab_targets): the list's halves by target, and the place in it.
   // banjo-nx (2026-10-27): 64 (targets 32-40 exist; AbTargets dropped them at 32). 2026-10-28: 128 (target 64, A/B of the
   // night_gpu packages' renut_ab.toml, was dropped silently at 64: the same trap again; 65 the host packets).
-  Half by_target[512][2];  // sasrt-nx (2026-11-08): 256 (targets up to 255); port 188: 512 (256-511 a port's own)
+  // pgr4-nx (2026-12-08): 1024 (its own targets passed 511: 512 and 513 were left out of a console run).
+  Half by_target[1024][2];  // sasrt-nx (2026-11-08): 256 (targets up to 255); port 188: 512 (256-511 a port's own)
   uint32_t cycle = 0;
   std::chrono::steady_clock::time_point half_start{};
   uint64_t cpu_mark = 0;  // banjo-nx (2026-10-28): TotalThreadTicks at the half's start
@@ -1377,6 +1379,11 @@ const char *AbName(int target) {
   case 507: return "the mesh objects linked to the next two mesh draws' and fetched ahead (pgr4_mesh_next_prefetch)";
   case 508: return "FillTextures' first pass prefetches the texture epoch buckets (pgr4_texture_epoch_prefetch)";
   case 509: return "a draw's rect noted only into tracked resolves not yet whole (pgr4_rr_covered_skip)";
+  case 512: return "the lock ring scanned only for the locks since a texture's last check (pgr4_lock_scan_since)";
+  case 513: return "the texture content checks' order kept, the next one's lines prefetched (pgr4_texture_check_ahead)";
+  case 514: return "the user clip plane kept while its words are (pgr4_clip_plane_kept)";
+  case 515: return "a fetch copy inside a queued one read there before the copies' table (pgr4_fetch_contained_first)";
+  case 516: return "FillTextures' prefetch pass left out after the fast path's own (pgr4_fill_first_pass_skip)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1409,11 +1416,11 @@ const std::vector<int> &AbTargets() {
         n = n * 10 + (c - '0');
         digit = true;
       } else {
-        if (digit && n > 0 && n < 512)  // banjo-nx (2026-10-27): was 32, which dropped targets 32-40 silently; sasrt-nx: 256;
-                                        // port 188: 512 (256-511 a port's own)
+        if (digit && n > 0 && n < 1024)  // banjo-nx (2026-10-27): was 32, which dropped targets 32-40 silently; sasrt-nx: 256;
+                                         // port 188: 512 (256-511 a port's own); pgr4-nx (2026-12-08): 1024
           v.push_back(n);
-        else if (digit && n >= 512)
-          REXLOG_WARN("[renut] banjo_renut_ab_targets: target {} is past the last one (511): left out", n);
+        else if (digit && n >= 1024)
+          REXLOG_WARN("[renut] banjo_renut_ab_targets: target {} is past the last one (1023): left out", n);
         n = 0;
         digit = false;
       }
@@ -1632,6 +1639,7 @@ void StatsGameFrame() {
     REXLOG_INFO("[renut] {}", fd);
   if (const std::string ta = ::renut::gpu::TextureAnswersReport(); !ta.empty())  // banjo-nx (2026-10-27)
     REXLOG_INFO("[renut] {}", ta);
+  REXLOG_INFO("[renut] {}", ::renut::gpu::CheckAheadReport());  // pgr4-nx (2026-12-08, A/B 513)
   if (const std::string dd = ::renut::gpu::DroppedDrawsReport(); !dd.empty())  // halo3-nx (2026-11-03)
     REXLOG_WARN("[renut] {}", dd);
   if (const std::string dk = ::renut::gpu::DrawKindsReport(); !dk.empty())  // banjo-nx (2026-10-27)

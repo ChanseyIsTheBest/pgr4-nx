@@ -854,10 +854,49 @@ emulation (no inlining or layout work: PGO and LTO do that).
   (the mask against the destinations, a closed entry's union against the whole target): Ryujinx rc1 and e33v, no
   find, 258-275k draws verified a window, 0 differ, partial resolve copies still taken. Console e33 **-3.0 % a draw**
   (74 cycles, -0.39 us, spread 1.14 us: ~3 standard errors), 12.64 against 13.03 us.
+- **The steady census with FillTextures' parts (run e35_steady, 509 on, 507/508 off), a 10 s of the race:** steady
+  draws 6.9 us, the others 20.3 us (textures 6.0 of it). The fills' slots by path: the memo's answers 182k at 0.59 us,
+  answered at once by the content check (GPU-written, checked this frame) 31k at 0.97, linear textures 290 at 14,
+  **tiled textures proven by their store cards 148k at 2.79 us** (~4 % of the render thread: the frame's content check
+  of each texture at its first use), hashed 1.6k at 7.6. Fills with a bind (a new texture's lookups and descriptors)
+  6.7k at 38.8 us a call (2.1 slots), ~2.6 %. The "fills of last answers only" of before were these content checks
+  (counted neither as memo answers nor as binds).
 - **Two exact trims with it (no A/B of their own, under the noise):** 498's copy of the 32 fetch slots is taken where
   the fetch section starts, not at every draw (the section is skipped at ~60 % of the race's draws, A/B 500, and writes
   nothing then); the EDRAM stencil note takes the four key fields it reads from the fast path's hot copy (KeyHot)
   instead of the key's third and fourth lines at every fast draw (EdramStencilNoteDrawLocked ~0.8 % in e28).
+- **`pgr4_lock_scan_since` (A/B 512):** a texture's content check after any CPU lock scanned all 64 slots of the lock
+  ring (four atomics each); it now visits only the slots of the serials since the texture's last check (serial s is in
+  slot s & 63; a slot holding another serial, or 0 while written, is one the whole scan skips too). Exact.
+- **`pgr4_texture_check_ahead` (A/B 513):** the content checks come once a frame per texture, in nearly the last
+  frame's order, a few draws apart, and their cost is cold lines (the texture's record, its extent's cards in four
+  views and their serial groups). Each check is kept in this frame's list (the record and its extent's pages), and
+  asks for the lines of the check that came after it in the last frame's list, found by its place there (kept in the
+  record, so an order that shifts finds its place again at the next check). Unlike 507, nothing is read to find what
+  to ask for: the lists are dense and read in order. Prefetches only. Ryujinx e37v clean (267-270k draws verified a
+  window, 0 differ). The console run e37 measured nothing: the A/B list took targets up to 511 only and left 512/513
+  out (it says so in the log); the range now goes to 1023. In e37 ~152k checks a 10 s were asked for ahead and 99.6 %
+  of them were the next check: the order holds. Console e38 (75 cycles): **+0.6 % a draw** (+0.08 us, spread 1.32:
+  half a standard error): no gain; off by default. With 507 and 508 the third look-ahead prefetch that does not pay
+  on the A57: a prefetch a draw or more ahead hides a miss the draw would have overlapped anyway, and costs its own
+  issue slots and fill buffers; what pays is not reading the lines at all.
+- **`pgr4_clip_plane_kept` (A/B 514):** the user clip plane read the control packet's line at every fast draw (a miss
+  at most: SetUserClipPlane ~0.8 % of the render thread in e37). The fast path keeps the plane while the control
+  packet and the clip planes (kFieldViewPackets, kFieldBools) did not change since the chain draw before it set them;
+  the full path's calls and the block's set-up end it. Exact; checked under the fast-draw verify.
+- **`pgr4_fetch_contained_first` (A/B 515):** 505's test already finds each fetch copy inside one queued this kick; the
+  copies were then looked up in the fetch copies' table first, whose entry for PGR4's rewritten-buffer ranges is an
+  earlier flush's copy proven by the cards of the whole range (a draw's offset to the buffer's end, ~2.4 MB) and found
+  written, before the contained offset was taken again. Now the contained offsets found once are used first. Exact:
+  both hold the range's guest bytes as the kick reads them.
+- **`pgr4_fill_first_pass_skip` (A/B 516):** with 506, FillTextures' first pass only asks for lines, and the fast
+  path's own texture section asked for the same ones (headers, memo sets, the slots' last answers tested) just before
+  calling it: the census's "first pass" ~0.55 us a fill. Left out for that call. Prefetches only. Console e40 (74
+  cycles): **-0.7 % a draw** (-0.08 us, spread 1.04: under one standard error), kept: it removes repeated work.
+- **514 and 515 on the console (run e40, both on in both halves):** 452k clip planes kept a 10 s; 58-78k fetch copies
+  a 10 s read inside a queued copy before the copies' table (515 never fires in Ryujinx, whose race car stands still).
+  Ryujinx e39v (514) and e40v (514-516): 259-297k draws verified a window, 0 differ, the kept planes the device's, no
+  card verify find.
 - **The stage's commands by kind (pgr4_proxy_op_census, run e28, the race, ~760k draws a 10 s):** float constant pushes
   1.24-1.35M (1.7 a draw), DrawIndexed 757-819k, SetVertexBuffers 740-791k (each mesh's copies are another binding),
   shared constant pushes 623-661k and their line notes 280-306k, SetPipeline 157-167k, SetIndexBuffer 84-97k (the

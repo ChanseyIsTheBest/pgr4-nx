@@ -1342,6 +1342,17 @@ inline bool FetchPoolSkipContainedOn() {
   return on && FetchContainedOn() && banjo::renut_gpu::g_ab_off_plain != 505;  // A/B 505
 }
 uint64_t g_fetch_pool_skipped = 0;  // the 10 s line's
+// pgr4-nx (2026-12-08): see UploadVertexFetchData (A/B 515).
+REXCVAR_DEFINE_BOOL(pgr4_fetch_contained_first, true, "PGR4/Enhancements",
+                    "Renut's renderer, deko3d: a vertex fetch copy inside one queued since the last kick is read there "
+                    "before the fetch copies' table is asked (whose entry for the range is an earlier flush's copy, "
+                    "proven by the whole range's cards). Exact. In-run A/B 515")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool FetchContainedFirstOn() {
+  static const bool on = REXCVAR_GET(pgr4_fetch_contained_first);
+  return on && banjo::renut_gpu::g_ab_off_plain != 515;
+}
+uint64_t g_contained_first = 0;  // the 10 s line's: copies read inside a queued one before the table was asked
 
 ContainedCopy &ContainedFor(const u8 *src, u32 size) {
   const uintptr_t end = reinterpret_cast<uintptr_t>(src) + size;
@@ -2385,7 +2396,33 @@ void PrefetchCardLines(u32 offset) {
   __builtin_prefetch(&g_page_serial[page]);
 }
 
+// pgr4-nx (2026-12-08, pgr4_steady_census): the card proofs timed while the census is on (the fast path sets the
+// switch at each draw): calls, pages, ticks; and the mesh objects' reproofs (MeshObjectHit).
+bool g_cards_census = false;
+uint64_t g_cards_census_calls = 0, g_cards_census_pages = 0, g_cards_census_ticks = 0;
+uint64_t g_mesh_reprove_census_n = 0, g_mesh_reprove_census_ticks = 0;
+[[gnu::always_inline]] inline uint64_t CardTicks() {
+#if defined(__aarch64__)
+  uint64_t v;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(v));
+  return v;
+#else
+  return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+bool PagesCleanImpl(const u8 *data, size_t bytes, uint64_t proven);
 bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
+  if (!g_cards_census) [[likely]]
+    return PagesCleanImpl(data, bytes, proven);
+  const uint64_t t0 = CardTicks();
+  const bool clean = PagesCleanImpl(data, bytes, proven);
+  const uint64_t t1 = CardTicks();
+  ++g_cards_census_calls;
+  g_cards_census_pages += (bytes + 4095) >> 12;
+  g_cards_census_ticks += t1 - t0;
+  return clean;
+}
+bool PagesCleanImpl(const u8 *data, size_t bytes, uint64_t proven) {
   u8 *cards = StoreCards();
   const u32 offset = cards && bytes ? PhysicalOf(data) : UINT32_MAX;
   const bool diag = banjo::renut_gpu::StoreCardsVerifyOn();
@@ -6044,6 +6081,28 @@ inline void SetLoopConstants(SharedConstants &sc, const d3d::Device &dev) {
 // those games use; the log says if a draw asks for more. Bit 16 of PA_CL_CLIP_CNTL is clip_disable, as the emulated GPU reads it.
 // deadpool-nx (deadpool_clip_plane_skip): g_draw_sc's plane 0 is not zeros (InitDrawSharedLocked clears it with the block).
 bool g_draw_sc_clip_plane = false;
+// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_clip_plane_kept, A/B 514): the chain seq of the fast draw that last set
+// g_draw_sc's plane (0: none since the block was made). The next chain draw whose control packet and clip planes did
+// not change (kFieldViewPackets, kFieldBools) finds the same plane there: SetUserClipPlane's read of the control
+// packet's line (cold at most draws: ~0.8 % of the render thread in e37) is left out. Exact: the same words, the same
+// plane; the full path's calls and the block's set-up end it.
+uint64_t g_clip_kept_seq = 0, g_clip_kept = 0, g_clip_kept_differ = 0;
+REXCVAR_DEFINE_BOOL(pgr4_clip_plane_kept, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path keeps the user clip plane while the control packet and clip "
+                    "planes are unchanged since the draw before set it. Exact. In-run A/B 514")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool ClipPlaneKeptOn() {
+  static const bool on = REXCVAR_GET(pgr4_clip_plane_kept);
+  return on && banjo::renut_gpu::g_ab_off_plain != 514;
+}
+// The plane SetUserClipPlane leaves in the block for 'dev' (the verify's).
+inline void ClipPlaneOf(const d3d::Device &dev, float plane[4]) {
+  const u32 clip_control = dev.m_ControlPacket.ClipControl;
+  const u32 bits = clip_control & 0x3Fu;
+  const bool active = bits && !(clip_control & 0x10000u) && banjo::renut_gpu::UserClipPlaneOn();
+  for (u32 i = 0; i < 4; ++i)
+    plane[i] = active && (bits & 1u) ? float(dev.m_ClipPlanes[0][i]) : 0.0f;
+}
 inline void SetUserClipPlane(SharedConstants &sc, const d3d::Device &dev, uint64_t vs_hash) {
   static const bool skip = REXCVAR_GET(deadpool_clip_plane_skip);
   const u32 clip_control = dev.m_ControlPacket.ClipControl;
@@ -6224,6 +6283,23 @@ inline u32 SamplerWord(u32 slot) { return IsDeko3D() ? slot << 20 : slot; }
 
 // banjo-nx (2026-11-21, A/B 181): render/draw.h.
 void PrefetchCardsAt(u32 offset) { PrefetchCardLines(offset); }
+// pgr4-nx (2026-12-08, A/B 513): render/draw.h. PagesClean's pages for [page, page + pages) start a page before it.
+void PrefetchCardRange(u32 page, u32 pages) {
+  u8 *cards = StoreCards();
+  if (!cards || !pages || page >= 0x20000u)
+    return;
+  const u32 first = page - (page != 0), last = std::min<u32>(page + pages - 1, 0x1FFFFu);
+  for (const u32 p : {first, last}) {
+    __builtin_prefetch(cards + 0xA0000u + p);
+    __builtin_prefetch(cards + 0xC0000u + p);
+    __builtin_prefetch(cards + 0xE0000u + p - (p != 0));
+    if (p < 0x1000u)
+      __builtin_prefetch(cards + 0x7F000u + p);
+    __builtin_prefetch(&g_page_serial_group[p >> 4]);
+    if (last - first < 64)
+      break;  // (one line a view holds the whole range)
+  }
+}
 u32 CardOffsetOfAddress(u32 address) {
   if (address < 0x20000000u)
     return address;  // AddressPtr's physical memory
@@ -6909,6 +6985,17 @@ u32 FetchByBaseHeader(const TextureFetch &fetch) {
 // [7] their count; [8-12] the content check's answers' time by g_refresh_kind (textures.h), [13-17] their counts.
 bool g_fill_timing = false;
 uint64_t g_fill_t[18] = {};
+// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_fill_first_pass_skip, A/B 516): set by the fast path around its
+// FillTextures call when its texture section prefetched the slots for the same fetch words (see FillTextures).
+bool g_fill_prefetched = false;
+REXCVAR_DEFINE_BOOL(pgr4_fill_first_pass_skip, true, "PGR4/Enhancements",
+                    "Renut's renderer: FillTextures' prefetch pass is left out when the fast path's texture section "
+                    "prefetched the same slots just before. Prefetches only. In-run A/B 516")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool FillFirstPassSkipOn() {
+  static const bool on = REXCVAR_GET(pgr4_fill_first_pass_skip);
+  return on && banjo::renut_gpu::g_ab_off_plain != 516;
+}
 [[gnu::always_inline]] inline uint64_t FillTicks() {
 #if defined(__aarch64__)
   uint64_t v;
@@ -7015,7 +7102,11 @@ uint64_t g_fill_t[18] = {};
     g_fill_t[0] += now - fill_tick;
     fill_tick = now;
   }
-  for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
+  // pgr4-nx (2026-12-08, A/B 516): the pass below only asks for lines when the caller gave the fetch words; the fast
+  // path's own texture section asked for the same ones (headers, memo sets, the slots' last answers tested) a moment
+  // before, for these words: then it is left out.
+  const bool first_pass = !(g_fill_prefetched && draw_fetches && FillFirstPassSkipOn());
+  for (u32 bits = first_pass ? fetch_mask : 0u; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
     if (!draw_fetches) {
       slots.f[r] = DeviceTextureFetch(dev, r);
@@ -7449,6 +7540,7 @@ inline u32 last_dim(const SharedConstants &sc, u32 r) {
   g_draw_sc_track = {};
   g_draw_sc_track.ready = true;
   g_draw_sc_clip_plane = false;  // deadpool-nx (deadpool_clip_plane_skip): the memset above
+  g_clip_kept_seq = 0;  // pgr4-nx (A/B 514): the memset above
   g_sc_dirty = kAllSharedLines;
 }
 [[gnu::always_inline]] inline SharedConstants &DrawSharedLocked() {
@@ -9476,6 +9568,7 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
     return false;
   }
   if (e.proven_flush != g_flush_serial) {
+    const uint64_t reprove_t0 = g_cards_census ? CardTicks() : 0;  // pgr4-nx (pgr4_steady_census)
     // pgr4-nx (2026-12-05, pgr4_mesh_reprove_prefetch): every part's copy and its first card lines fetched before the
     // proofs below, so their misses overlap (each part's copy, then its cards, waited in turn: ~1,200 such reproofs a
     // frame in PGR4's race; PagesClean 4.6 % of the render thread, 68 % of it on those loads).
@@ -9507,6 +9600,10 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
     }
     e.proven_flush = g_flush_serial;
     ++g_mesh_reproved;
+    if (g_cards_census) [[unlikely]] {
+      ++g_mesh_reprove_census_n;
+      g_mesh_reprove_census_ticks += CardTicks() - reprove_t0;
+    }
   }
   for (u32 i = 0; i < p.count; ++i) {
     copies[e.streams[i]] = e.copies[i];
@@ -10646,12 +10743,30 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // e28 census's "fetch data uploaded" ~70k a 10 s at ~4.4 us. The copies come from the queued one below, as without
   // the cache. Exact: both read the guest bytes the GPU is meant to.
   bool in_queued_copy = false;
+  // pgr4-nx (2026-12-08, A/B 515): each copy's place inside a copy queued this kick in the current chunk, found once
+  // (UINT32_MAX: not inside); valid with contained_known.
+  u32 contained_at[32];
+  bool contained_known = false;
+  const plume::RenderBuffer *contained_chunk = nullptr;
+  const bool contained_first = FetchContainedFirstOn();
   if (shared && copy_count && FetchPoolSkipContainedOn()) {
     const plume::RenderBuffer *chunk_now = Video::UploadsLocked().CurrentBuffer();
-    for (u32 i = 0; i < copy_count && !in_queued_copy; ++i) {
-      const Copy &c = copies[i];
-      in_queued_copy = c.size && !(c.index == up_fetch_index && call.up_vertices) &&
-                       FetchContainedOffset(c.src, c.size, chunk_now) != UINT32_MAX;
+    contained_chunk = chunk_now;
+    if (contained_first) {
+      for (u32 i = 0; i < copy_count; ++i) {
+        const Copy &c = copies[i];
+        contained_at[i] = c.size && !c.exported && !(c.index == up_fetch_index && call.up_vertices)
+                              ? FetchContainedOffset(c.src, c.size, chunk_now)
+                              : UINT32_MAX;
+        in_queued_copy |= contained_at[i] != UINT32_MAX;
+      }
+      contained_known = true;
+    } else {
+      for (u32 i = 0; i < copy_count && !in_queued_copy; ++i) {
+        const Copy &c = copies[i];
+        in_queued_copy = c.size && !(c.index == up_fetch_index && call.up_vertices) &&
+                         FetchContainedOffset(c.src, c.size, chunk_now) != UINT32_MAX;
+      }
     }
     g_fetch_pool_skipped += in_queued_copy;
   }
@@ -10719,18 +10834,30 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   u32 reused_offset[32] = {};
   u32 needed = total;
   const plume::RenderBuffer *chunk = shared ? Video::UploadsLocked().CurrentBuffer() : nullptr;
+  if (contained_known && chunk != contained_chunk)
+    contained_known = false;  // (A/B 515: the fetch cache's tries allocated into another chunk since)
   if (shared && chunk) {
     needed = 16;
     for (u32 i = 0; i < copy_count; ++i) {
       const Copy &c = copies[i];
-      if (c.size && !c.exported && !(c.index == up_fetch_index && call.up_vertices)) {
+      // pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_fetch_contained_first, A/B 515): a copy inside one queued this kick
+      // (found above) is read there, before the fetch copies' table is asked: that entry, when it is this range's, is
+      // an earlier flush's copy, proven by the cards of the whole range (PGR4's rewritten buffer: a draw's offset to
+      // the buffer's end, ~2.4 MB) and found written. Exact: both hold the range's guest bytes as the kick reads them.
+      if (contained_known && contained_at[i] != UINT32_MAX) {
+        reused[i] = true;
+        reused_offset[i] = contained_at[i];
+        ++g_contained_draws;
+        g_contained_bytes += c.size;
+        ++g_contained_first;
+      } else if (c.size && !c.exported && !(c.index == up_fetch_index && call.up_vertices)) {
         // banjo-nx (2026-10-23, batch 6): or kept from an earlier flush of the frame (FetchCopyHeld).
         FetchCopy &known = FetchCopyFor(c.src, c.size);
         reused[i] = FetchCopyHeld(known, c.src, c.size, chunk);
         reused_offset[i] = known.offset;
         if (!reused[i]) {
           // pgr4-nx (2026-12-05, pgr4_fetch_copy_contained): or inside a copy queued this kick.
-          const u32 inside = FetchContainedOffset(c.src, c.size, chunk);
+          const u32 inside = contained_known ? contained_at[i] : FetchContainedOffset(c.src, c.size, chunk);
           if (inside != UINT32_MAX) {
             reused[i] = true;
             reused_offset[i] = inside;
@@ -16138,6 +16265,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // pgr4-nx (2026-12-08): the census switch read once (a call and a guard at ~40 places a draw before), and its arrays
   // zeroed only with it on.
   const bool steady_on = SteadyCensusOn();
+  g_cards_census = steady_on;  // pgr4-nx (2026-12-08): the card proofs' census (PagesClean)
   const uint64_t steady_t0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
   uint64_t steady_st[9];  // the sections' boundaries (pgr4_steady_census)
   uint64_t steady_sub[16];  // the sub-timers' sums
@@ -16662,7 +16790,24 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     SetShared(sc, sc.point_state, kZero4);
     g_draw_sc_track.point = false;
   }
-  SetUserClipPlane(sc, device.dev(), vs->hash);  // rr6-nx / vivapinata-nx: plane 0 or zeros, every draw
+  // rr6-nx / vivapinata-nx: plane 0 or zeros, every draw; pgr4-nx (A/B 514): kept while its words are.
+  if (ClipPlaneKeptOn() && g_clip_kept_seq && g_clip_kept_seq + 1 == chain.seq &&
+      !(fields & (kFieldViewPackets | kFieldBools))) {
+    ++g_clip_kept;
+    if (cfg.verify) [[unlikely]] {
+      float plane[4];
+      ClipPlaneOf(device.dev(), plane);
+      if (std::memcmp(plane, sc.user_clip_planes[0], sizeof(plane)) != 0) {
+        ++g_clip_kept_differ;
+        static uint32_t logged = 0;
+        if (LogLimited(logged, 16))
+          RGPU_WARN("pgr4_clip_plane_kept: the kept clip plane differs from the device's (VS {:016X})", vs->hash);
+      }
+    }
+  } else {
+    SetUserClipPlane(sc, device.dev(), vs->hash);
+  }
+  g_clip_kept_seq = chain.seq;
   if (g_draw_sc_track.memexport) {
     std::memset(sc.memexport_streams, 0, sizeof(sc.memexport_streams));
     MarkShared(sc, sc.memexport_streams, sizeof(sc.memexport_streams));
@@ -16740,7 +16885,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     const uint64_t fill_t0 = fill_census ? SteadyTicks() : 0;
     const uint64_t fill_last0 = g_tex_last, fill_memo0 = g_tex_memo, fill_bind0 = g_tex_bind;
+    g_fill_prefetched = ab != 178;  // pgr4-nx (A/B 516): the texture section above asked for every slot's lines
     FillTextures(device, texture_mask & ~keep_mask, sc, f.fx, &all_memo, fetches, nullptr, nullptr, keep_mask);
+    g_fill_prefetched = false;
     if (fill_census) [[unlikely]] {
       g_fill_timing = false;
       const u32 binds = u32(g_tex_bind - fill_bind0), memos = u32(g_tex_memo - fill_memo0);
@@ -17909,6 +18056,17 @@ std::string SteadyCaseReport(const SteadyCensus &c, double per_us) {
     const uint64_t n = c.fill_paths[i == 0 ? 1 : 6 + i], t = c.fill_paths[i == 0 ? 0 : 1 + i];
     out += fmt::format("{} {} {} {:.2f}", i ? "," : "", kPaths[i], n, n ? double(t) / per_us / double(n) : 0.0);
   }
+  // pgr4-nx (2026-12-08): the card proofs (every PagesClean while the census is on) and the mesh objects' reproofs.
+  {
+    const uint64_t calls = std::exchange(g_cards_census_calls, 0), pages = std::exchange(g_cards_census_pages, 0),
+                   ticks = std::exchange(g_cards_census_ticks, 0);
+    const uint64_t rn = std::exchange(g_mesh_reprove_census_n, 0), rt = std::exchange(g_mesh_reprove_census_ticks, 0);
+    out += fmt::format("; card proofs {} ({:.1f} pages, {:.2f} us each, {:.1f} ms in all); mesh reproofs {} ({:.2f} us "
+                       "each, {:.1f} ms in all)",
+                       calls, calls ? double(pages) / double(calls) : 0.0,
+                       calls ? double(ticks) / per_us / double(calls) : 0.0, double(ticks) / per_us / 1000.0, rn,
+                       rn ? double(rt) / per_us / double(rn) : 0.0, double(rt) / per_us / 1000.0);
+  }
   // pgr4-nx (2026-12-07, with pgr4_material_classes): the others by material, and their sub-timers.
   if (c.mat_draws[0] + c.mat_draws[1] + c.mat_draws[2]) {
     static constexpr const char *kMat[3] = {"material kept", "material changed and met", "material changed and new"};
@@ -18415,6 +18573,8 @@ std::string FastDrawReport() {
                      "(pgr4_fast_target_words),",
                      std::exchange(g_tex_fields_narrowed, 0), std::exchange(g_tex_fields_by_bytes, 0),
                      std::exchange(g_target_words_same, 0));
+  out += fmt::format(" clip planes kept {} (pgr4_clip_plane_kept, A/B 514; verify: {} differ),",
+                     std::exchange(g_clip_kept, 0), std::exchange(g_clip_kept_differ, 0));
   // banjo-nx (2026-11-21): the spec answers kept (A/B 172)
   out += fmt::format(" spec answers kept {} of {} ({} by their words){},", g_spec_kept + g_spec_by_words,
                      g_spec_kept + g_spec_by_words + g_spec_made, g_spec_by_words,
@@ -22766,6 +22926,7 @@ std::string WholeBuffersReport() {
                      "made again {} (pgr4_spec_bound_only, A/B 495); fetch uploads not counted as spec writes {} "
                      "(pgr4_spec_lines_narrow, A/B 498); fetch sections skipped {} (pgr4_fetch_none_kept, A/B 500); "
                      "fetch cache not tried for a queued copy's range {} (A/B 505); "
+                     "fetch copies read inside a queued one first {} (A/B 515); "
                      "texture slots kept at a "
                      "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ)",
                      std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
@@ -22775,7 +22936,7 @@ std::string WholeBuffersReport() {
                      std::exchange(g_key_spec_kept, 0), g_key_spec_verify_differ,
                      std::exchange(g_spec_from_keeps, 0), std::exchange(g_spec_bound_only, 0),
                      std::exchange(g_spec_lines_exempted, 0), std::exchange(g_fetch_none_kept, 0),
-                     std::exchange(g_fetch_pool_skipped, 0),
+                     std::exchange(g_fetch_pool_skipped, 0), std::exchange(g_contained_first, 0),
                      std::exchange(g_tex_slots_kept, 0),
                      std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ) +
          SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();

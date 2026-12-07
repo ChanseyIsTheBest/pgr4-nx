@@ -124,6 +124,10 @@ struct HostTexture {
   bool sample_known = false;
   uint32_t sample_pages[2] = {};
   uint32_t sample_sizes[2] = {};
+  // pgr4-nx (2026-12-08, A/B 513): its place in the content checks' order of frame 'check_order_frame'
+  // (render/textures.cpp CheckAheadStep).
+  uint32_t check_order = 0;
+  uint64_t check_order_frame = 0;
   // dishonored-nx (2026-10-31, dishonored_renut_zero_level_recheck; port 104): a tiled texture with a level whose guest
   // data was all zeros at the upload. Its whole guest extent is hashed (zero_hash) every 8 frames (zero_check_frame)
   // until it changes, then uploaded again: SampleHash reads the ends and eight 64-byte probes, and a game's streaming
