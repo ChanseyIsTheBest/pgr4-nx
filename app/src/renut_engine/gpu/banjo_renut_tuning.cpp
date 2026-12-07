@@ -1356,6 +1356,7 @@ const char *AbName(int target) {
   case 485: return "the chain's changed fields from the changed words, not chunks (pgr4_chain_word_fields)";
   case 486: return "the pushed float constants modelled by groups, no compares (pgr4_constants_by_group)";
   case 487: return "a stream whose elements all swap their halves converted in one pass (pgr4_vertex_halves_one_pass)";
+  case 488: return "the present's swap chain image taken on the CPU, the queue's wait at the stage's submit (pgr4_present_cpu_acquire)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1817,6 +1818,8 @@ void StatsGameFrame() {
                 ::renut::gpu::render_thread::LateInputReport());
     if (const std::string trim = ::renut::gpu::Video::LatencyTrimReport(); !trim.empty())
       REXLOG_INFO("[latency] {}", trim);  // banjo-nx (2026-10-20, banjo_deko3d_latency_trim)
+    if (const std::string waits = ::renut::gpu::Video::PresentWaitReport(); !waits.empty())
+      REXLOG_INFO("[latency] {}", waits);  // pgr4-nx (2026-12-07, pgr4_present_cpu_acquire)
     // banjo-nx (2026-10-19, latency batch 3): the display's refresh, the phase and input -> display.
     if (const std::string display = banjo::display_sync::Report(); !display.empty())
       REXLOG_INFO("[display] {}", display);

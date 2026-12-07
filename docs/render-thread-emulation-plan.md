@@ -599,7 +599,9 @@ Taken on rather than set aside, each read against the code first:
   six draws a ring slot. For PGR4 it is a validation, not a build: Ryujinx run sw1 (with 486 and the verifies) sent 6.9 M
   captures in 1.17 M runs (5.9 draws a slot: 4.4 times fewer ring items for the render thread). Its cost is a fourth
   busy thread on core 2, which the game's threads share: only the console can price that (two runs, the keys are read
-  at start).
+  at start). Run sw2 added the setter log (`ssasr_setter_log`, the setters' chunks rebuilt from logged entries): 10.7 M
+  captures in 1.81 M runs, ~700k chunks a 10 s rebuilt from ~1.8 M entries (under 1,000 draws overflowed the log), and
+  every verify clean (the old "first byte 472" pipeline notes only).
 - **Idea 2, the MMU: blocked by the OS, not by its size.** A guest page is seen through up to four views; only one
   alias of a backing chunk can be code memory (the shadow), where Horizon allows permission changes, and the views the
   game writes through cannot be made read-only. No layout of the views gets every write to fault.
@@ -628,3 +630,18 @@ Taken on rather than set aside, each read against the code first:
   against the element-by-element conversion.
   Ryujinx run vf7 (every verify on, 10 minutes): the one pass took VS 013CCFACAECEC7B9's 24-byte layout and never
   differed from the element-by-element conversion.
+- **`pgr4_present_cpu_acquire` (A/B 488): the render thread's wait at each present.** With the frame's submit made by
+  the command stage, PresentLocked waited for the stage to have submitted every kick list of the frame
+  (WaitStagedKicksLocked, fix 0006 of A/B 472) before the swap chain's acquire, because dkQueueAcquireImage is a queue
+  operation and a deko3d queue is one thread's at a time. The console's stage waits (the record worker's line, the
+  present's most of them): 1.7-2.5 s of every 10 s of the render thread in the user's St Petersburg run of 12-06
+  (median, 90th percentile), 0.4-1.0 s in Tokyo (b20): the render thread and the stage in step once a frame. The acquire is
+  two halves in deko3d: dkSwapchainAcquireImage (the CPU's: the window's next buffer and its release fence, NWindow under
+  its own mutex, no queue) and dkQueueWaitFence (the queue's). The render thread now takes the image on the CPU
+  (plume `Deko3DAcquireImageOnCpu`), the fence rides on the frame's acquire semaphore, and the thread that submits the
+  frame (the stage) puts the queue's wait in right before the frame's lists (executeCommandLists): the same queue order
+  as before. The wait for the stage's last present stays (the window gives a buffer only after the last one is queued,
+  and dequeue blocks holding the window's mutex). The 10 s `[latency] present waits` line times the three waits.
+  Ryujinx run sg1 (the command stage on, any core; every verify on; in-run A/B 488 at 10 s): no fault in 10 minutes,
+  St Petersburg's race drawn; the kick-submit wait 0-1 ms a 10 s with it on, ~290 ms off; the wait for the last present
+  stayed 19-32 ms. (Ryujinx's timings say nothing of the console's.)

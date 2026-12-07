@@ -420,6 +420,9 @@ public:
   // and banjo_deko3d_latency_trim's 10 s report line (empty when off).
   static void NotePresentingSwap(uint64_t swap);
   static std::string LatencyTrimReport();
+  // pgr4-nx (2026-12-07, pgr4_present_cpu_acquire; backend/present.cpp): the render thread's waits at its presents, the
+  // 10 s line (atomics: any thread; empty with no present).
+  static std::string PresentWaitReport();
   // banjo-nx (2026-10-19, latency batch 3, renut_engine/display_sync.cpp): the guest presents so far, and whether the
   // GPU has finished the frame of the 'index'-th (1-based): 1 yes, 0 not yet, -1 unknown (no such present, or a back
   // end without fence copies). Any thread; PresentDone never waits.
