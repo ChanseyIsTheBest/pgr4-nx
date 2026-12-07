@@ -579,3 +579,38 @@ skip that is exact and needs no shader or plume change:
 
 So the exact, contained skips are the ones taken (478-482); what remains is either the floor or a larger change
 (idea 5, level b) whose worth the console's A/B of 478-482 should decide first.
+
+### The big redesigns (the user, 2026-12-07 ~16:50: "Dont skip big redesigns please")
+
+Taken on rather than set aside, each read against the code first:
+- **Idea 5, constants by group, in its CPU form (`pgr4_constants_by_group`, A/B 486).** The shaders read one
+  `float4 g_CArr[256]` buffer a stage (XenosRecomp, precompiled), so the translator form (a uniform buffer a group) means
+  regenerating every shader, more binds a draw, and the capture's groups in GPU memory: either a second game-thread copy
+  or the render thread's copy all the same. The CPU form keeps the one buffer and replaces its model: instead of what
+  each register holds and its bytes (valid, gpu_valid, literal_regs, lit_owner, the compares and their rate), two masks
+  a stage, the groups whose pushed bytes may not be the device's (written since their push; all after another replay's
+  draw; another shader's literal groups) and the current shader's literal groups. A draw pushes (pending & the groups
+  its shader reads) and its literal runs when they are not the buffer's or were just written over; no compare, no kept
+  bytes (one copy of a pushed group instead of two). The push-constants verify checks every register a shader reads
+  against a copy kept for it. In-run A/B 486 resets both models at each switch.
+- **Idea 3, the hand-over in batches: already built, by ssasr-nx's thread batch** (`ssasr_submit_worker`,
+  `ssasr_draw_runs`, off by default: checked in ssasr-nx only, and Katamari's PC renderer presented no frame with the
+  runs on). A submit worker (core 2) finishes the staged captures off the game thread and hands the render thread up to
+  six draws a ring slot. For PGR4 it is a validation, not a build: Ryujinx run sw1 (with 486 and the verifies) sent 6.9 M
+  captures in 1.17 M runs (5.9 draws a slot: 4.4 times fewer ring items for the render thread). Its cost is a fourth
+  busy thread on core 2, which the game's threads share: only the console can price that (two runs, the keys are read
+  at start).
+- **Idea 2, the MMU: blocked by the OS, not by its size.** A guest page is seen through up to four views; only one
+  alias of a backing chunk can be code memory (the shadow), where Horizon allows permission changes, and the views the
+  game writes through cannot be made read-only. No layout of the views gets every write to fault.
+- **Level b, recorded commands: low value by what the stream holds.** The render thread records cheap proxy commands;
+  their deko3d encoding is the command stage's, on core 3. The commands that repeat are already not emitted when
+  unchanged; replayed words would relieve core 3, not the render thread, which is the limit.
+- **Phase 7, the shader form of the dynamic fast lane: real, and the largest left.** XenosRecomp already decodes vertex
+  data in the shader for fetches by computed address (vfetchMemory, the run-time format decode), and PGR4's rewritten
+  buffer already goes to the GPU raw at each kick (the fetch copies). Reading the stream inputs of its draws from that
+  raw copy would take their conversions and fills off the render thread. It needs a specialised form of every vertex
+  shader (the SPIR-V cache, the Switch tables and the deko3d GLSL package rebuilt, every shader compiled again on the
+  console) and a format-by-format check that the shader's decode matches the vertex fetch's; its GPU cost decides it in
+  St Petersburg, where the GPU is the limit. Sized next by a census of which shaders and formats draw the converted
+  ranges.

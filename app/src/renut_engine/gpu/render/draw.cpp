@@ -947,6 +947,13 @@ struct ConstantUpload {
   // still hold its values takes them back without pushing them again (draws that switch between shaders pushed them at
   // every switch).
   const ShaderCacheEntry *lit_owner[256] = {};
+  // pgr4-nx (2026-12-07, pgr4_constants_by_group, A/B 486): the groups' model. 'pending': the groups whose bytes in the
+  // pushed buffer may not be the device's (written since their push, or holding another shader's literals); every other
+  // group holds the device's bytes, but for the literal registers of 'literals' (in 'literal_groups'). 'model': which
+  // model the fields above were last kept by (0 the registers', 1 the groups'); a change starts both over.
+  uint64_t pending = ~uint64_t(0);
+  uint64_t literal_groups = 0;
+  u8 model = 0xFF;
 };
 
 constexpr u32 kEmptyStreamSize = 512;  // deadpool-nx: >= the largest HostVertexStream::host_stride (29 * 16 = 464)
@@ -2111,12 +2118,47 @@ inline bool RangeCensusOn() {
     }
   }
 }
+// pgr4-nx (2026-12-07, the census for phase 7, the shader form): the converted ranges by vertex shader and host layout:
+// how many of their elements the CPU decodes (ExpandFloat) and how many it only swaps (Copy32), and whether the layout
+// converts in one pass (the guest's own layout, swaps only: SwapWords). What a shader form would take off.
+struct RangeCensusShader {
+  uint64_t vs = 0;
+  u32 stride = 0, guest_stride = 0, copy = 0, expand = 0;
+  bool one_pass = false;
+  uint64_t draws = 0, bytes = 0;
+};
+RangeCensusShader g_range_census_shaders[64];
 // A range with no entry converted afresh (BindStreams, no queued conversion of its key taken): where its bytes were met.
-[[gnu::noinline, gnu::cold]] void RangeCensusConverted(const StreamKey &key) {
+[[gnu::noinline, gnu::cold]] void RangeCensusConverted(const StreamKey &key, uint64_t vs_hash, const HostVertexStream &hs) {
   static std::vector<RangeCensusContent> contents(65536);
   const size_t bytes = size_t(key.count) * key.stride;
   if (!bytes || !key.guest)
     return;
+  {
+    const uint64_t k = vs_hash ^ (uint64_t(hs.host_stride) << 48) ^ (uint64_t(key.stride) << 56);
+    for (u32 probe = 0; probe < 64; ++probe) {
+      RangeCensusShader &s = g_range_census_shaders[(k + probe) & 63];
+      if (s.draws && (s.vs != vs_hash || s.stride != hs.host_stride || s.guest_stride != key.stride))
+        continue;
+      if (!s.draws) {
+        s.vs = vs_hash;
+        s.stride = hs.host_stride;
+        s.guest_stride = key.stride;
+        bool copy_only = true, same = hs.host_stride == key.stride && key.stride % 4 == 0;
+        for (const HostVertexElement &el : hs.elements) {
+          const bool copy = el.conversion != ElementConversion::ExpandFloat && !el.swap_halves;
+          s.copy += copy;
+          s.expand += !copy;
+          copy_only &= el.conversion == ElementConversion::Copy32 && !el.swap_halves;
+          same &= el.host_offset == el.guest_offset;
+        }
+        s.one_pass = copy_only && same;
+      }
+      ++s.draws;
+      s.bytes += bytes;
+      break;
+    }
+  }
   RangeCensus &c = g_range_census;
   const uint64_t frame = g_stream_cache_frame;
   const uint64_t h = banjo::renut_gpu::ContentHash64(key.guest, bytes) ^ (uint64_t(bytes) * 0xD6E8FEB86659FD93ull) ^
@@ -2144,6 +2186,22 @@ std::string RangeCensusReport() {
   if (!c.draws)
     return {};
   const double mb = 1.0 / 1048576.0;
+  // The phase 7 census: the shaders and layouts converted most (by guest bytes).
+  std::string shaders;
+  {
+    std::vector<RangeCensusShader> list;
+    for (RangeCensusShader &s : g_range_census_shaders) {
+      if (s.draws)
+        list.push_back(s);
+      s = RangeCensusShader{};
+    }
+    std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) { return a.bytes > b.bytes; });
+    for (size_t i = 0; i < list.size() && i < 8; ++i)
+      shaders += fmt::format("{}VS {:016X} {}->{} bytes ({} swapped, {} decoded{}) {} draws {:.1f} MB",
+                             i ? "; " : " by shader and layout: ", list[i].vs, list[i].guest_stride, list[i].stride,
+                             list[i].copy, list[i].expand, list[i].one_pass ? ", one pass" : "", list[i].draws,
+                             double(list[i].bytes) * mb);
+  }
   return fmt::format(
       "\nrange census (pgr4_range_census): {} streams drawn without an entry, {:.1f} MB; why: an empty sightings slot "
       "{}, another range's {}, a changing mark {}, seen in this frame only {}; their buffer drawn in the frame before "
@@ -2154,7 +2212,7 @@ std::string RangeCensusReport() {
       c.draws, double(c.bytes) * mb, c.why[0], c.why[1], c.why[2], c.why[3], c.buffer_last, c.buffer_same_offset,
       c.conv[0], double(c.conv_bytes[0]) * mb, c.conv[1], double(c.conv_bytes[1]) * mb, c.conv[2],
       double(c.conv_bytes[2]) * mb, c.conv[3], double(c.conv_bytes[3]) * mb, c.conv[4], double(c.conv_bytes[4]) * mb,
-      c.conv[5], double(c.conv_bytes[5]) * mb);
+      c.conv[5], double(c.conv_bytes[5]) * mb) + shaders;
 }
 
 // The cache entry BindStreams reads a range through: null on its first sighting (no entry made). 'buffer': the
@@ -5248,8 +5306,172 @@ bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecor
 }
 #endif
 
+// pgr4-nx (2026-12-07, the user's part 2, idea 5 of docs/render-thread-emulation-plan.md in its CPU form;
+// pgr4_constants_by_group, A/B 486): the pushed buffer kept by groups. The model below keeps, register by register, what
+// the buffer holds (valid, gpu_valid), the bytes it holds (to compare a written group with), whose literal is where
+// (literal_regs, lit_owner) and how often a compare pays (the skip-compare rate): PushFloatConstants was 6.3 % of the
+// render thread in driven Tokyo, of which its copy of the pushed bytes about a tenth. The groups' model keeps two masks:
+// the groups whose pushed bytes may not be the device's ('pending': written since their push, every group after a draw
+// of another replay or none, and the groups another shader's literals were pushed into) and the groups the current
+// shader's literal registers are in. A draw pushes (pending & the groups its shader reads) from the device, then its
+// literal registers when they are not the buffer's or a group pushed just now went over one. No compare: a written
+// group is pushed (5.8 % of the compared groups were the same in St Petersburg; the skip-compare already pushed
+// most without one), and the bytes are not kept (one copy of a pushed group, not two). Exact: every register a shader
+// reads is its group's device bytes as of the push, which no write has followed (the replay's dirty groups since), or
+// the shader's own literal; banjo_deko3d_push_constants_verify checks it at every draw against a kept copy.
+REXCVAR_DEFINE_BOOL(pgr4_constants_by_group, true, "PGR4/Enhancements",
+                    "Renut's renderer, deko3d: the pushed float constant buffer modelled by groups of four registers "
+                    "(the groups written since their push, the current shader's literal groups) instead of register by "
+                    "register with its bytes kept for compares: a draw pushes the written groups its shader reads, and "
+                    "its literals when needed. Exact. false: the registers' model, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool ConstGroupsOn() {
+  static const bool on = REXCVAR_GET(pgr4_constants_by_group);
+  return on && banjo::renut_gpu::g_ab_off_plain != 486;  // A/B 486
+}
+// A group's 64 guest bytes to the stage's stream as they are (the stage swaps them), or swapped to the host's lanes.
+[[gnu::always_inline]] inline void CopyGroupRawOnly(const u8 *guest, u8 *raw) {
+#if defined(__aarch64__)
+  const uint8x16_t a = vld1q_u8(guest), b = vld1q_u8(guest + 16), c = vld1q_u8(guest + 32), d = vld1q_u8(guest + 48);
+  vst1q_u8(raw, a);
+  vst1q_u8(raw + 16, b);
+  vst1q_u8(raw + 32, c);
+  vst1q_u8(raw + 48, d);
+#else
+  std::memcpy(raw, guest, kConstantGroupBytes);
+#endif
+}
+// The two models' fields start over when the model changes (the in-run A/B): every group pushed again at its next use.
+[[gnu::cold, gnu::noinline]] void ResetConstantModel(ConstantUpload &last, u8 model) {
+  last.replay = 0;
+  std::fill(std::begin(last.valid), std::end(last.valid), 0u);
+  std::fill(std::begin(last.gpu_valid), std::end(last.gpu_valid), 0u);
+  std::fill(std::begin(last.literal_regs), std::end(last.literal_regs), 0u);
+  last.lit_owner_groups = 0;
+  std::fill(std::begin(last.lit_owner), std::end(last.lit_owner), nullptr);
+  last.literals = nullptr;
+  last.pending = ~uint64_t(0);
+  last.literal_groups = 0;
+  last.model = model;
+}
+uint64_t g_const_group_pushes = 0, g_const_group_literal_pushes = 0, g_const_group_draws = 0;  // the 10 s line's
+[[gnu::noinline]] void PushFloatConstantsGroups(plume::RenderCommandList *cmd, const FloatConstants &constants,
+                                                const u32 used[8], ConstantUpload &last, const ShaderCacheEntry *entry,
+                                                uint64_t ubo, const GroupSummary &summary) {
+  ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kPushConstants);
+  const ShaderCacheEntry *literals = summary.known ? (summary.has_literals ? entry : nullptr)
+                                                   : (entry && entry->literalCount ? entry : nullptr);
+  const uint64_t used_groups = summary.used == used ? summary.groups : UsedGroups(used);
+  const bool tracked = constants.replay && last.replay == constants.replay;
+  uint64_t pending = last.pending | (tracked ? *constants.dirty : ~uint64_t(0));
+  if (last.literals != literals)
+    pending |= last.literal_groups;  // another shader's literals (or none's): those groups are not the device's
+  const LiteralRuns *lr =
+      literals ? (summary.literal_runs ? static_cast<const LiteralRuns *>(summary.literal_runs) : LiteralRunsOf(literals))
+               : nullptr;
+  const uint64_t lit_groups = lr ? RegisterGroups(lr->mask) : 0;
+  const uint64_t push = pending & used_groups;
+  const bool verify = banjo::renut_gpu::PushConstantsVerifyOn();
+  uint64_t pushed_bytes = 0;
+  for (uint64_t remaining = push; remaining;) {
+    const u32 first = u32(std::countl_zero(remaining));  // the lowest group left (group g is bit 63 - g)
+    const u32 count = u32(std::countl_one(remaining << first));
+    const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
+#if defined(PLUME_DEKO3D)
+    u8 *const raw = cmd == banjo::renut_gpu::record::g_proxy && StageSwapOn()
+                        ? banjo::renut_gpu::record::detail::PushUniformRawBegin(
+                              ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, count * kConstantGroupBytes,
+                              nan_flush)
+                        : nullptr;
+#else
+    u8 *const raw = nullptr;
+#endif
+    alignas(16) u32 lanes[64 * kConstantGroupBytes / 4];
+    for (u32 k = 0; k < count; ++k) {
+      const u32 group = first + k;
+      const u8 *guest = constants.Register(group * 4);
+      if (verify) [[unlikely]]
+        std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);  // the check's copy
+      if (raw) {
+        CopyGroupRawOnly(guest, raw + k * kConstantGroupBytes);
+      } else {
+        alignas(16) u8 held[kConstantGroupBytes];
+        CopyAndSwapGroup(guest, held, reinterpret_cast<u8 *>(lanes + k * (kConstantGroupBytes / 4)), nan_flush);
+      }
+    }
+#if defined(PLUME_DEKO3D)
+    if (raw)
+      banjo::renut_gpu::record::detail::PushUniformRawEnd();
+    else
+#endif
+      banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
+                                            count * kConstantGroupBytes);
+    pushed_bytes += count * kConstantGroupBytes;
+    remaining &= count + first >= 64 ? 0 : (~uint64_t(0) >> (first + count));
+  }
+  pending &= ~push;
+  g_const_group_pushes += uint64_t(std::popcount(push));
+  // The shader's literal registers: when the buffer holds another's (or none), or a group just pushed went over one.
+  if (lr && (last.literals != literals || (push & lit_groups))) {
+    for (const LiteralRuns::Run &run : lr->runs()) {
+      banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes, run.first * 16,
+                                            lr->values() + run.value_word, run.count * 16);
+      pushed_bytes += run.count * 16;
+    }
+    ++g_const_group_literal_pushes;
+  }
+  last.literals = literals;
+  last.literal_groups = lit_groups;
+  last.pending = pending;
+  if (constants.replay) {
+    last.replay = constants.replay;
+    *constants.dirty = 0;
+  } else {
+    last.replay = 0;
+  }
+  ++g_const_group_draws;
+  banjo::renut_gpu::CountPushedConstants(pushed_bytes, 0);
+  if (DiagPushOn()) [[unlikely]] {
+    const bool vs_stage = ubo == g_pushed_buffers.address;
+    g_diag_push_float[vs_stage ? 0 : 1] += pushed_bytes;
+    if (vs_stage && g_diag_draw_no_ps) {
+      g_diag_push_float[2] += pushed_bytes;
+      g_diag_push_float[3] += uint64_t(std::popcount(summary.groups)) * kConstantGroupBytes;
+    }
+  }
+  if (verify) [[unlikely]] {
+    // Every register the shader reads: its group not pending and its bytes the device's as pushed, or its literal.
+    bool ok = true;
+    for (u32 r = 0; r < 256 && ok; ++r) {
+      if (!((used[r / 32] >> (r % 32)) & 1))
+        continue;
+      if (lr && ((lr->mask[r / 32] >> (r % 32)) & 1))
+        continue;  // the shader's literal, pushed above or held since
+      ok = !((pending >> (63 - r / 4)) & 1) &&
+           std::memcmp(last.bytes + r * 16, constants.Register(r), 16) == 0;
+    }
+    if (!ok) {
+      static uint32_t logged = 0;
+      if (logged++ < 16)
+        RGPU_WARN("[pushed] a register the shader reads is not what the groups' model says the GPU holds "
+                  "(pgr4_constants_by_group, banjo_deko3d_push_constants_verify)");
+      banjo::renut_gpu::CountPushedConstants(1, 3);
+    }
+  }
+}
+
 [[gnu::noclone]] void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &constants, const u32 used[8],
                         ConstantUpload &last, const ShaderCacheEntry *entry, uint64_t ubo, const GroupSummary &summary) {
+  // pgr4-nx (2026-12-07, A/B 486): the groups' model, or the registers' below; a change of model starts both over.
+  {
+    const u8 model = ConstGroupsOn() ? 1 : 0;
+    if (last.model != model) [[unlikely]]
+      ResetConstantModel(last, model);
+    if (model) {
+      PushFloatConstantsGroups(cmd, constants, used, last, entry, ubo, summary);
+      return;
+    }
+  }
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kPushConstants);  // blur-nx (2026-11-17)
   // banjo-nx (2026-10-27, constants): whether the shader has literals and the registers it reads from its summary (the
   // record's first lines, prefetched with the shader lookup), not from its cache entry (a miss at most shader changes).
@@ -9651,7 +9873,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     }
     const bool reused = queued_alloc != nullptr;
     if (!cached && fills && queued && !reused && RangeCensusOn()) [[unlikely]]
-      RangeCensusConverted(key);  // pgr4-nx (2026-12-07)
+      RangeCensusConverted(key, vs.hash, hs);  // pgr4-nx (2026-12-07)
     UploadAllocation alloc = reused ? *queued_alloc : Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
       return false;
@@ -16921,6 +17143,10 @@ std::string FastDrawReport() {
                        "compare {} (pgr4_push_constants_skip_compare),",
                        compared, 100.0 * double(same) / double(compared), std::exchange(g_const_skipped, 0));
   }
+  if (g_const_group_draws)  // pgr4-nx (2026-12-07, A/B 486)
+    out += fmt::format(" constants by group (pgr4_constants_by_group): {} pushes, {} groups pushed, {} literal pushes,",
+                       std::exchange(g_const_group_draws, 0), std::exchange(g_const_group_pushes, 0),
+                       std::exchange(g_const_group_literal_pushes, 0));
 #endif
   if (HostPacketsOn())  // banjo-nx (2026-10-28, host packets)
     out += fmt::format(" host packets (banjo_renut_host_packets): {} found, {} not, {} stale, {} made{},",
