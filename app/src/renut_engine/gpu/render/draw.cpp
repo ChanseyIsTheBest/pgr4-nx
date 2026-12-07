@@ -1949,6 +1949,10 @@ struct CachedStream {
   // sasrt-nx (2026-12-02, sasrt_whole_no_overlap): g_stream_cache_frame its whole copy was last refused for overlapping
   // a live one (not looked at again for kWholeOverlapFrames).
   uint64_t overlap_frame = UINT64_MAX;
+  // pgr4-nx (2026-12-07, pgr4_whole_written_backoff): a whole stream's refusals for written pages in a row (one a
+  // frame at most: the frame of the last), and the wait they bought (from 'written_from', 'written_wait' frames).
+  uint64_t written_last = UINT64_MAX, written_from = UINT64_MAX, written_wait = 0;
+  u32 written_streak = 0;
   // Port 541 (renut_stream_volatile_skip): the conversions TrackConvertedStream counted, and the run of hashed ones whose
   // bytes had changed (stream_cache_math.h VolatileStreamSkip, VolatileChangesAfter).
   u32 volatile_seen = 0;
@@ -1986,6 +1990,22 @@ public:
     return false;
   }
   void MarkChanging(size_t hash) { tags_[Index(hash)] = Tag(hash) | kChanging; }
+  // pgr4-nx (2026-12-07, pgr4_range_changing_first): whether the range's slot holds its changing mark (SeenBefore says
+  // no then, and changes nothing).
+  bool Changing(size_t hash) const {
+    const u32 slot = tags_[Index(hash)];
+    return (slot & 0xFFFF0000u) == Tag(hash) && slot != 0 && (slot & kChanging);
+  }
+  // pgr4-nx (2026-12-07, pgr4_range_census): why a range had no entry, read before SeenBefore: 0 an empty slot, 1
+  // another range's, 2 this range's changing mark, 3 this range's sighting in this frame.
+  u32 Why(size_t hash, uint64_t frame) const {
+    const u32 slot = tags_[Index(hash)];
+    if (slot == 0)
+      return 0;
+    if ((slot & 0xFFFF0000u) != Tag(hash))
+      return 1;
+    return (slot & kChanging) ? 2u : (slot == (Tag(hash) | u32(frame & kFrameBits)) ? 3u : 1u);
+  }
 
 private:
   static constexpr u32 kFrameBits = 0x7FFFu;  // the frame's low 15 bits
@@ -2020,15 +2040,149 @@ inline bool SecondSightingOn() {
   return on && banjo::renut_gpu::g_ab_off_plain != 71;
 }
 
-// The cache entry BindStreams reads a range through: null on its first sighting (no entry made).
-CachedStream *RangeEntry(const StreamKey &key) {
+// pgr4-nx (2026-12-07, the user's part 2; pgr4_range_census): a census of the ranges drawn without an entry. Driven
+// Tokyo and St Petersburg on the console draw 55-60 % of their draws from such ranges (466k and 432k a 10 s), converted
+// afresh at every draw, while the race standing still in Ryujinx draws almost none: their vertex data moves or changes
+// while the car drives (streaming?). Which one decides what can be skipped: bytes seen before at another address (a
+// per-frame ring of the same content) can take a converted copy by their content; bytes new each time cannot, and only
+// the bookkeeping around them can go. The census says, a 10 s at a time: why no entry (an empty sightings slot,
+// another range's, a changing mark, a sighting in this frame), whether the range's buffer (its fetch constant's
+// address) was drawn in the frame before and at the same offset, and whether its bytes (hashed whole) were drawn
+// before in an earlier frame, at the same address or another. Diagnostics only: nothing it finds changes a draw.
+REXCVAR_DEFINE_BOOL(pgr4_range_changing_first, true, "PGR4/Enhancements",
+                    "Renut's renderer: a vertex range marked changing (its bytes new at 3 kicks in a row) is drawn "
+                    "without looking for its cache entry, which the mark means it has none of. Exact. false: looked up "
+                    "in the memo and the map first, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_changing_first = 0;  // the 10 s line's: lookups not made
+inline bool ChangingFirstOn() {
+  static const bool on = REXCVAR_GET(pgr4_range_changing_first);
+  return on && banjo::renut_gpu::g_ab_off_plain != 481;  // A/B 481
+}
+REXCVAR_DEFINE_BOOL(pgr4_range_census, false, "PGR4/Diagnostics",
+                    "Renut's renderer: a 10 s census of the vertex ranges drawn without a cache entry (why none, "
+                    "whether their buffer and their bytes were drawn in an earlier frame, at the same address or "
+                    "another). Hashes each such range's guest bytes: a measurement, not for play")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct RangeCensus {
+  uint64_t draws = 0, bytes = 0;
+  uint64_t why[4] = {};                // RangeSightings::Why's
+  uint64_t buffer_last = 0;            // the buffer drawn in the frame before (a first sighting's)
+  uint64_t buffer_same_offset = 0;     // and at the same offset
+  // The conversions of such ranges (no queued conversion of the same key taken), by where their bytes were met before
+  // (the same content and layout): [0] in this kick at the same address, [1] in an earlier kick of the frame at the
+  // same address, [2] in this frame at another address, [3] in an earlier frame at the same address, [4] in an
+  // earlier frame at another address, [5] new. Counts and guest bytes.
+  uint64_t conv[6] = {}, conv_bytes[6] = {};
+};
+RangeCensus g_range_census;
+struct RangeCensusBuffer {
+  const u8 *data = nullptr;
+  uint64_t frame = UINT64_MAX;
+  uint64_t offset = 0;
+};
+struct RangeCensusContent {
+  uint64_t hash = 0;
+  const u8 *guest = nullptr;
+  uint64_t frame = UINT64_MAX, flush = UINT64_MAX;
+};
+inline bool RangeCensusOn() {
+  static const bool on = REXCVAR_GET(pgr4_range_census);
+  return on;
+}
+[[gnu::noinline, gnu::cold]] void RangeCensusFirst(const StreamKey &key, u32 why, const u8 *buffer) {
+  static std::vector<RangeCensusBuffer> buffers(4096);
+  RangeCensus &c = g_range_census;
+  const uint64_t frame = g_stream_cache_frame;
+  ++c.draws;
+  c.bytes += size_t(key.count) * key.stride;
+  ++c.why[why & 3];
+  if (buffer) {
+    RangeCensusBuffer &b = buffers[(uintptr_t(buffer) >> 4) * 0x9E3779B1u >> 20 & 4095];
+    const uint64_t offset = uint64_t(key.guest - buffer);
+    if (b.data == buffer && b.frame + 1 == frame) {
+      ++c.buffer_last;
+      c.buffer_same_offset += b.offset == offset;
+    }
+    if (b.data != buffer || b.frame != frame) {  // the frame's first sighting of the buffer stays its mark
+      b.data = buffer;
+      b.frame = frame;
+      b.offset = offset;
+    }
+  }
+}
+// A range with no entry converted afresh (BindStreams, no queued conversion of its key taken): where its bytes were met.
+[[gnu::noinline, gnu::cold]] void RangeCensusConverted(const StreamKey &key) {
+  static std::vector<RangeCensusContent> contents(65536);
+  const size_t bytes = size_t(key.count) * key.stride;
+  if (!bytes || !key.guest)
+    return;
+  RangeCensus &c = g_range_census;
+  const uint64_t frame = g_stream_cache_frame;
+  const uint64_t h = banjo::renut_gpu::ContentHash64(key.guest, bytes) ^ (uint64_t(bytes) * 0xD6E8FEB86659FD93ull) ^
+                     key.layout_hash;
+  RangeCensusContent &e = contents[(h * 0x9E3779B97F4A7C15ull) >> 48];
+  u32 k = 5;
+  if (e.hash == h && e.frame != UINT64_MAX) {
+    const bool same_address = e.guest == key.guest;
+    if (e.frame == frame)
+      k = same_address ? (e.flush == g_flush_serial ? 0u : 1u) : 2u;
+    else
+      k = same_address ? 3u : 4u;
+  }
+  ++c.conv[k];
+  c.conv_bytes[k] += bytes;
+  e.hash = h;
+  e.guest = key.guest;
+  e.frame = frame;
+  e.flush = g_flush_serial;
+}
+std::string RangeCensusReport() {
+  if (!RangeCensusOn())
+    return {};
+  RangeCensus c = std::exchange(g_range_census, RangeCensus{});
+  if (!c.draws)
+    return {};
+  const double mb = 1.0 / 1048576.0;
+  return fmt::format(
+      "\nrange census (pgr4_range_census): {} streams drawn without an entry, {:.1f} MB; why: an empty sightings slot "
+      "{}, another range's {}, a changing mark {}, seen in this frame only {}; their buffer drawn in the frame before "
+      "{} (at the same offset {}); converted afresh, their bytes met before: in this kick at the same address {} "
+      "({:.1f} MB), in an earlier kick of the frame at the same address {} ({:.1f} MB), in this frame at another "
+      "address {} ({:.1f} MB), in an earlier frame at the same address {} ({:.1f} MB), at another address {} ({:.1f} "
+      "MB); new {} ({:.1f} MB)",
+      c.draws, double(c.bytes) * mb, c.why[0], c.why[1], c.why[2], c.why[3], c.buffer_last, c.buffer_same_offset,
+      c.conv[0], double(c.conv_bytes[0]) * mb, c.conv[1], double(c.conv_bytes[1]) * mb, c.conv[2],
+      double(c.conv_bytes[2]) * mb, c.conv[3], double(c.conv_bytes[3]) * mb, c.conv[4], double(c.conv_bytes[4]) * mb,
+      c.conv[5], double(c.conv_bytes[5]) * mb);
+}
+
+// The cache entry BindStreams reads a range through: null on its first sighting (no entry made). 'buffer': the
+// stream's buffer (its fetch constant's address), for pgr4_range_census only.
+CachedStream *RangeEntry(const StreamKey &key, const u8 *buffer = nullptr) {
   if (!SecondSightingOn())
     return &g_stream_memo.Get(g_stream_cache, key, true)->second;
   const size_t hash = StreamKeyHash{}(key);
+  // pgr4-nx (2026-12-07, the user's part 2; pgr4_range_changing_first, A/B 481): a range marked changing (its bytes new
+  // at kRangeChanges kicks in a row: ForgetChangingRanges dropped its entry and marked it) has no entry while the mark
+  // holds, since SeenBefore makes none: it is not looked up in the memo and the map (an unordered_map find that misses,
+  // its bucket and nodes, at every draw of PGR4's rewritten buffer: 432k-466k such draws a 10 s in the driven races).
+  // Exact: no entry means the draw converts afresh, the general path; the one entry it could miss is a whole buffer's
+  // of the very same key (a range that runs to the buffer's end), whose draw then converts afresh as well.
+  if (ChangingFirstOn() && g_range_sightings.Changing(hash)) {
+    ++g_first_sightings;
+    ++g_changing_first;
+    if (RangeCensusOn()) [[unlikely]]
+      RangeCensusFirst(key, 2, buffer);
+    return nullptr;
+  }
   if (StreamCache::value_type *entry = g_stream_memo.Get(g_stream_cache, key, hash, false))
     return &entry->second;
+  const u32 census_why = RangeCensusOn() ? g_range_sightings.Why(hash, g_stream_cache_frame) : 0u;
   if (!g_range_sightings.SeenBefore(hash, g_stream_cache_frame)) {
     ++g_first_sightings;
+    if (RangeCensusOn()) [[unlikely]]
+      RangeCensusFirst(key, census_why, buffer);
     return nullptr;
   }
   g_range_ages.push_back({key, g_stream_cache_frame});  // bangaio-nx (2026-10-29, v6): AgeRanges looks at it
@@ -7767,9 +7921,30 @@ bool ProveIndexCopy(const IndexKey &key, CachedIndices &c) {
   return true;
 }
 
+// pgr4-nx (2026-12-07, the user's part 2, its dynamic data; pgr4_whole_recheck_once, A/B 479): a range whose 'seen'
+// is this interval (found written in it, or first looked at in it) is not due before kWholeStableFlushes more kicks
+// whatever its cards say now, so its pages are not read again in this interval: the answer (false) and 'seen' are
+// what the read would have left. The fetch cache's rule (FetchPoolEntry::looked) for the whole streams and indices.
+// Driven Tokyo on the console: 61 % of draws (472k a 10 s) found their stream's whole buffer written lately, each
+// reading all its pages' cards again (PagesClean's loop does not stop at the first written page). Exact: the only
+// difference is that a card written since is turned into its page's serial by the next reader instead (a later
+// serial: a page that reads as written later, never earlier; every hash's caller reads its range's cards first).
+REXCVAR_DEFINE_BOOL(pgr4_whole_recheck_once, true, "PGR4/Enhancements",
+                    "Renut's renderer: a whole vertex or index buffer (or fetch range) found written in this kick "
+                    "interval is not read again (its store cards) until the next one: it cannot be due a whole copy "
+                    "before kWholeStableFlushes more kicks anyway. Exact. false: read at every draw, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_whole_recheck_skipped = 0, g_whole_recheck_pages = 0;  // the 10 s line's: reads not made, their pages
+
 // Whether a whole range is due its copy: unwritten (the cards) since 'seen', kWholeStableFlushes kicks ago or more;
 // 'seen' restarts when it was written.
 bool WholeRangeHeld(const u8 *data, size_t bytes, uint64_t &seen) {
+  static const bool once = REXCVAR_GET(pgr4_whole_recheck_once);
+  if (seen == g_flush_serial && once && banjo::renut_gpu::g_ab_off_plain != 479) {  // A/B 479
+    ++g_whole_recheck_skipped;
+    g_whole_recheck_pages += (bytes + 4095) >> 12;
+    return false;
+  }
   if (seen == UINT64_MAX || !PagesClean(data, bytes, seen)) {
     seen = g_flush_serial;
     return false;
@@ -8097,6 +8272,107 @@ bool WholeOverlapsLive(const StreamKey &key, const u8 *lo, const u8 *hi) {
   return false;
 }
 
+// pgr4-nx (2026-12-07, the user's part 2, its dynamic data; pgr4_whole_written_backoff, A/B 480): PGR4 draws most of its
+// race scene from one big vertex buffer it writes again every frame (pgr4_fetch_copy_contained's census: ~2.5 MB), each
+// draw's fetch constant starting at the draw's own offset and running to the buffer's end. Each such draw's whole key
+// is that span, so WholeRangeHeld read the cards of up to ~600 pages at every draw, every frame, to refuse it again
+// (driven Tokyo on the console: 472k refusals a 10 s; St Petersburg 432k, PagesClean 4.1 % of its render thread). sasrt-nx
+// met the same in Sanctuary Falls' pools and refuses overlapping copies for 300 frames unread (RefusedRecently); this
+// does it for written ones: refused for written pages at kWrittenStreak checks in a row (on different frames), a whole
+// stream waits 8 frames before its pages are read again, twice as long at each further refusal, at most 128 frames
+// (~4 s). Its draws take the ranges meanwhile, as when it is refused. Exact: the ranges are the general path; only a
+// buffer that stops being written gets its whole copy up to the wait later. The written pages' cards are harvested by
+// the next reader instead (a later serial: conservative; every hash's caller reads its range's cards first).
+REXCVAR_DEFINE_BOOL(pgr4_whole_written_backoff, true, "PGR4/Enhancements",
+                    "Renut's renderer: a whole vertex buffer refused its copy for written pages at 4 checks in a row is "
+                    "not looked at again (its store cards) for 8 frames, doubling at each further refusal up to 128: "
+                    "its draws take the range copies meanwhile, as when refused. Exact. false: read at every draw")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kWrittenStreak = 4;
+constexpr uint64_t kWrittenFirstWait = 8, kWrittenMaxWait = 128;
+uint64_t g_written_backoff_skipped = 0, g_written_backoff_pages = 0, g_written_backoff_started = 0;  // the 10 s line's
+inline bool WrittenBackoffOn() {
+  static const bool on = REXCVAR_GET(pgr4_whole_written_backoff);
+  return on && banjo::renut_gpu::g_ab_off_plain != 480;  // A/B 480
+}
+// After a WholeRangeHeld that said no: a refusal for written pages (looked at in an earlier interval, 'seen' restarted
+// now) adds to the stream's run, once a frame; a range found clean (not due yet) ends the run.
+void NoteWholeWritten(CachedStream &c, uint64_t seen_before) {
+  if (seen_before == UINT64_MAX || seen_before == g_flush_serial)
+    return;  // its first look, or this interval's (pgr4_whole_recheck_once): no news
+  if (c.whole_seen != g_flush_serial) {
+    c.written_streak = 0;  // clean, waiting its kWholeStableFlushes
+    return;
+  }
+  if (c.written_last == g_stream_cache_frame)
+    return;
+  c.written_last = g_stream_cache_frame;
+  if (c.written_streak < UINT32_MAX)
+    ++c.written_streak;
+  const uint64_t wait = WrittenBackoffFrames(c.written_streak, kWrittenStreak, kWrittenFirstWait, kWrittenMaxWait);
+  if (wait) {
+    c.written_from = g_stream_cache_frame;
+    c.written_wait = wait;
+    ++g_written_backoff_started;
+  }
+}
+
+// pgr4-nx (2026-12-07, the user's part 2, its dynamic data; pgr4_whole_dynamic_buffers, A/B 482): PGR4's rewritten
+// buffer is bound by fetch constants that each start at the draw's offset and all end at the buffer's end. Once a
+// stream ending there is found in its written wait (480), the draws whose streams end at the same place take the
+// ranges for kDynamicEndFrames frames without trying the whole buffers at all: no mesh probe, no mesh object lookup,
+// no stream keys (each such draw read those to reach the wait). Then one frame the whole way again, whose waits note
+// the buffer again. Exact: the ranges are the general path; a draw of that buffer that a whole copy could have served
+// (a key past its written part) draws from the range copies instead. The test a draw pays: its streams' fetch words
+// (the ones the probe reads next) against kDynamicEnds ends, only while one was noted lately.
+REXCVAR_DEFINE_BOOL(pgr4_whole_dynamic_buffers, true, "PGR4/Enhancements",
+                    "Renut's renderer: draws whose vertex fetch constants end where a stream waiting for its whole "
+                    "copy (pgr4_whole_written_backoff) ends (PGR4's buffer rewritten every frame) take the range copies "
+                    "for 8 frames without trying the whole buffers. Exact. false: tried at every draw")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kDynamicEnds = 4;
+constexpr uint64_t kDynamicEndFrames = 8;
+struct DynamicEnd {
+  u32 end = 0;
+  uint64_t frame = UINT64_MAX;
+};
+DynamicEnd g_dynamic_ends[kDynamicEnds];
+uint64_t g_dynamic_noted_frame = UINT64_MAX;      // the last note's frame (the test's gate)
+bool g_whole_wait_skip = false;                   // WholeStreamCopy refused in a written wait (for the note)
+uint64_t g_dynamic_gated = 0, g_dynamic_noted = 0;  // the 10 s line's
+inline bool DynamicBuffersOn() {
+  static const bool on = REXCVAR_GET(pgr4_whole_dynamic_buffers);
+  return on && banjo::renut_gpu::g_ab_off_plain != 482;  // A/B 482
+}
+// A vertex fetch constant's end: its address (word 0, the type bits off) plus its size (word 1's, in bytes).
+[[gnu::always_inline]] inline u32 FetchEnd(u32 w0, u32 w1) { return (w0 & ~3u) + (w1 & 0x3FFFFFCu); }
+void NoteDynamicEnd(u32 end) {
+  if (!end)
+    return;
+  DynamicEnd *slot = &g_dynamic_ends[0];
+  for (DynamicEnd &e : g_dynamic_ends) {
+    if (e.end == end) {
+      slot = &e;
+      break;
+    }
+    if (e.frame == UINT64_MAX || (slot->frame != UINT64_MAX && e.frame < slot->frame))
+      slot = &e;  // an empty one, else the one noted longest ago
+  }
+  slot->end = end;
+  slot->frame = g_stream_cache_frame;
+  g_dynamic_noted_frame = g_stream_cache_frame;
+  ++g_dynamic_noted;
+}
+[[gnu::always_inline]] inline bool DynamicEndsLive() {
+  return RefusedRecently(g_dynamic_noted_frame, g_stream_cache_frame, kDynamicEndFrames);
+}
+inline bool DynamicEndGated(u32 end) {
+  for (const DynamicEnd &e : g_dynamic_ends)
+    if (e.end == end && RefusedRecently(e.frame, g_stream_cache_frame, kDynamicEndFrames))
+      return true;
+  return false;
+}
+
 CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) {
   WholeLastStream &last = g_whole_last_stream[key.stream % kMaxVertexStreams];
   if (!last.c || !(last.key == key))
@@ -8118,8 +8394,21 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) 
   constexpr uint64_t kWholeOverlapFrames = 300;
   if (RefusedRecently(c.overlap_frame, g_stream_cache_frame, kWholeOverlapFrames))
     return WholeMiss<CachedStream>(kWhyStreamOverlap);
-  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen))
+  // pgr4-nx (2026-12-07, A/B 480): written at every look lately: not read again until its wait is over.
+  const bool backoff = WrittenBackoffOn();
+  if (backoff && RefusedRecently(c.written_from, g_stream_cache_frame, c.written_wait)) {
+    ++g_written_backoff_skipped;
+    g_written_backoff_pages += (size_t(key.count) * key.stride + 4095) >> 12;
+    g_whole_wait_skip = true;  // A/B 482: the caller notes the stream's buffer
     return WholeMiss<CachedStream>(kWhyStreamWritten);
+  }
+  const uint64_t seen_before = c.whole_seen;
+  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen)) {
+    if (backoff)
+      NoteWholeWritten(c, seen_before);
+    return WholeMiss<CachedStream>(kWhyStreamWritten);
+  }
+  c.written_streak = 0;
   // sasrt-nx (2026-12-02, sasrt_whole_no_overlap): not a copy of what a live whole copy mostly holds already, for a
   // copy of sasrt_whole_overlap_min_kb or more (2026-12-03: Ocean View's pools are 0.4-0.6 MB, and refusing their
   // overlapping copies cost 5 % of its frame rate, the render thread 34.6 ms a frame against 29.7, for 64 MB of region;
@@ -8868,6 +9157,19 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   }
   const bool have_ib = recorded_ib || ib;
   const u32 active_mask = ActiveStreamsMask(layout, vs);  // deadpool-nx: layout.used_mask with the key off
+  // pgr4-nx (2026-12-07, A/B 482): a stream of a buffer whose streams wait for their whole copies: the ranges, now.
+  if (DynamicEndsLive() && DynamicBuffersOn()) {
+    for (u32 left = active_mask; left; left &= left - 1) {
+      const u32 stream = u32(std::countr_zero(left));
+      if (!layout.streams[stream].used)
+        continue;
+      const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
+      if (DynamicEndGated(FetchEnd(device.VertexFetchWord(fetch_index, 0), device.VertexFetchWord(fetch_index, 1)))) {
+        ++g_dynamic_gated;
+        return WholeMiss<void>(kWhyStreamWritten) != nullptr;
+      }
+    }
+  }
   // banjo-nx (2026-10-27, geometry objects): the buffers' objects' copies, when they all answer (GeometryObjectsHit).
   const int geo_ab = banjo::renut_gpu::g_ab_off_plain;
   const bool geo = res && GeometryObjectsOn(geo_ab);
@@ -8886,6 +9188,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     return true;
   StreamKey keys[kMaxVertexStreams];
   u32 key_streams[kMaxVertexStreams];
+  u32 key_ends[kMaxVertexStreams];  // pgr4-nx (A/B 482): each key's fetch constant's end
   u32 key_count = 0, memo_streams = 0;  // memo_streams: the keys (by their index) not their slot's last copy
   u32 zero_stride_mask = 0;  // deadpool-nx (deadpool_whole_sparse_streams): set with the key on only
   for (u32 left = active_mask; left; left &= left - 1) {  // deadpool-nx: layout.used_mask with the key off
@@ -8898,9 +9201,11 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     // strides): GetStreamSource reads the buffer object's header in guest memory (a cache miss a stream a draw) only to
     // read the same memory through its CPU address.
     StreamSource src;
+    u32 fetch_end = 0;  // pgr4-nx (A/B 482)
     {
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
       const u32 w0 = device.VertexFetchWord(fetch_index, 0), w1 = device.VertexFetchWord(fetch_index, 1);
+      fetch_end = FetchEnd(w0, w1);
       const u32 sva = device.U32(d3d::kDeviceOffsetStreamSources + stream * 4);
       const u32 sbyte = device.U8(d3d::kDeviceOffsetStreamStrides + stream);
       LastStreamSource &ls = g_last_stream_sources[stream % kMaxVertexStreams];
@@ -8959,6 +9264,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
       memo_streams |= 1u << key_count;
     }
     key_streams[key_count] = stream;
+    key_ends[key_count] = fetch_end;
     keys[key_count++] = key;
   }
   IndexKey index_key{};
@@ -8985,9 +9291,13 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     g_index_memo.PrefetchEntry(index_key);
   for (u32 i = 0; i < key_count; ++i) {
     const u32 stream = key_streams[i];
+    g_whole_wait_skip = false;
     CachedStream *c = WholeStreamCopy(keys[i], layout.streams[stream]);
-    if (!c)
+    if (!c) {
+      if (g_whole_wait_skip && DynamicBuffersOn())  // pgr4-nx (A/B 482): its buffer's other draws take the ranges
+        NoteDynamicEnd(key_ends[i]);
       return false;
+    }
     copies[stream] = c;
   }
   CachedIndices *ci = nullptr;
@@ -9282,7 +9592,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     const bool dumped = stream_dump && StreamDumpLog(vs, stream, src, hs, guest, first, count, call);
     // bangaio-nx (2026-10-29, banjo_renut_stream_second_sighting): none on a range's first sighting; it converts below as
     // a fresh entry's draw does, uncached.
-    CachedStream *const cached = queued && src.stride && !src.held ? RangeEntry(key) : nullptr;  // sasrt-nx: a kept export's is not cached
+    CachedStream *const cached = queued && src.stride && !src.held ? RangeEntry(key, src.data) : nullptr;  // sasrt-nx: a kept export's is not cached
     if (cached) {
       cached->last_used = g_stream_cache_frame;
       if (cached->copy && banjo::renut_gpu::ExactStreamsOn()) {
@@ -9335,6 +9645,8 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       }
     }
     const bool reused = queued_alloc != nullptr;
+    if (!cached && fills && queued && !reused && RangeCensusOn()) [[unlikely]]
+      RangeCensusConverted(key);  // pgr4-nx (2026-12-07)
     UploadAllocation alloc = reused ? *queued_alloc : Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
       return false;
@@ -14684,6 +14996,55 @@ void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &devic
 #endif
 }
 
+// pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): under banjo_renut_fast_draw_verify, a host packet's shaders and
+// targets against the lookups they stand for (the bools, alpha test and viewport are made again under the verify, and
+// the render-state words are checked by the pipeline key's compare at the end; the shaders and targets were trusted).
+uint64_t g_packet_verify_checked = 0, g_packet_verify_differ = 0;  // the 10 s line's (with the verify)
+[[gnu::noinline, gnu::cold]] void VerifyPacketShaders(const GuestDevice &device, const ShaderRecord *vs,
+                                                      const ShaderRecord *ps, const plume::RenderShader *host_vs,
+                                                      const plume::RenderShader *host_ps) {
+  ++g_packet_verify_checked;
+  const ShaderRecord *lvs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  const ShaderRecord *lps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  const bool same = lvs == vs && lps == ps && (!lvs || HostShaderOf(const_cast<ShaderRecord *>(lvs)) == host_vs) &&
+                    (!lps || HostShaderOf(const_cast<ShaderRecord *>(lps)) == host_ps);
+  if (!same) {
+    ++g_packet_verify_differ;
+    static uint32_t logged = 0;
+    if (logged++ < 8)
+      RGPU_WARN("banjo_renut_fast_draw_verify: a host packet's shaders differ from the device's (VS {:016X})",
+                vs ? vs->hash : 0);
+  }
+}
+[[gnu::noinline, gnu::cold]] void VerifyPacketTargets(const GuestDevice &device, const Targets &kept,
+                                                      const ShaderRecord *vs, const ShaderRecord *ps) {
+  ++g_packet_verify_checked;
+  Targets fresh;
+  bool same = GatherTargets(device, fresh);
+  if (same) {
+    if (fresh.depth && fresh.color_count && fresh.depth->scale != fresh.scale)
+      DropSmallerDepth(device, fresh, vs ? vs->hash : 0, ps ? ps->hash : 0);
+    if (DropUnusedDepthOn() && fresh.depth && fresh.color_count &&
+        (u32(device.dev().m_ControlPacket.DepthControl) & 3u) == 0u) {
+      fresh.depth = nullptr;
+      fresh.depth_dropped = true;
+    }
+    same = fresh.color_count == kept.color_count && fresh.depth == kept.depth &&
+           fresh.depth_dropped == kept.depth_dropped && fresh.width == kept.width && fresh.height == kept.height;
+    for (u32 i = 0; i < d3d::kMaxRenderTargets && same; ++i)
+      same = fresh.colors[i] == kept.colors[i];
+  }
+  if (!same) {
+    ++g_packet_verify_differ;
+    static uint32_t logged = 0;
+    if (logged++ < 8)
+      RGPU_WARN("banjo_renut_fast_draw_verify: a host packet's targets differ from the device's ({} colour targets "
+                "kept, {} now; depth {} / {})",
+                kept.color_count, fresh.color_count, static_cast<const void *>(kept.depth),
+                static_cast<const void *>(fresh.depth));
+  }
+}
+
 int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kFastDraw);  // blur-nx (2026-11-17)
   // It keeps what the persistent shared constants, the pushed constants and the chain's hints make possible.
@@ -14784,6 +15145,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     device_ps = pk->ps;
     host_vs = pk->host_vs;
     host_ps = pk->host_ps;
+    if (verify) [[unlikely]]
+      VerifyPacketShaders(device, vs, device_ps, host_vs, host_ps);  // pgr4-nx (2026-12-07)
     for (const ShaderRecord *r : {vs, device_ps}) {
       if (const char *p = reinterpret_cast<const char *>(r)) {
         __builtin_prefetch(p);
@@ -14941,6 +15304,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   Targets gathered;
   if (targets_changed && pk_targets) {
     gathered = pk->targets;  // banjo-nx (2026-10-28, host packets): the same state and surfaces, the same targets
+    if (verify) [[unlikely]]
+      VerifyPacketTargets(device, gathered, vs, device_ps);  // pgr4-nx (2026-12-07)
   } else if (targets_changed) {
     if (!GatherTargets(device, gathered))
       return FastMiss(kFastFields);
@@ -16423,9 +16788,15 @@ std::string FastDrawReport() {
   }
 #endif
   if (HostPacketsOn())  // banjo-nx (2026-10-28, host packets)
-    out += fmt::format(" host packets (banjo_renut_host_packets): {} found, {} not, {} stale, {} made,",
+    out += fmt::format(" host packets (banjo_renut_host_packets): {} found, {} not, {} stale, {} made{},",
                        std::exchange(g_packet_hits, 0), std::exchange(g_packet_misses, 0),
-                       std::exchange(g_packet_stale, 0), std::exchange(g_packet_made, 0));
+                       std::exchange(g_packet_stale, 0), std::exchange(g_packet_made, 0),
+                       // pgr4-nx (2026-12-07): the verify's checks of their shaders and targets
+                       g_packet_verify_checked
+                           ? fmt::format(" (verify: {} answers checked, {} differ)",
+                                         std::exchange(g_packet_verify_checked, 0),
+                                         std::exchange(g_packet_verify_differ, 0))
+                           : std::string());
   // banjo-nx (2026-11-21): the spec answers kept (A/B 172)
   out += fmt::format(" spec answers kept {} of {} ({} by their words){},", g_spec_kept + g_spec_by_words,
                      g_spec_kept + g_spec_by_words + g_spec_made, g_spec_by_words,
@@ -20757,7 +21128,16 @@ std::string WholeBuffersReport() {
                      whole, range, 100.0 * double(whole) / double(whole + range), base_draws, merged_draws, merged_ops, fetch_fill_mb, fetch_kept, literals_resident,
                      double(g_stream_cache_bytes) / 1048576.0, made_mb, dropped_mb, w[0], w[1], w[2], w[3], w[4], w[5],
                      w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13]) +
-         KindWhyReport();
+         // pgr4-nx (2026-12-07, A/B 479-481): the whole ranges' card reads and the range lookups left out.
+         fmt::format("; whole ranges not read again in their interval {} ({} pages; pgr4_whole_recheck_once, A/B 479), "
+                     "in a written stream's wait {} ({} pages; {} waits begun; pgr4_whole_written_backoff, A/B 480); "
+                     "ranges marked changing drawn without a lookup {} (pgr4_range_changing_first, A/B 481); draws of "
+                     "a buffer with waiting streams not tried whole {} ({} notes; pgr4_whole_dynamic_buffers, A/B 482)",
+                     std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
+                     std::exchange(g_written_backoff_skipped, 0), std::exchange(g_written_backoff_pages, 0),
+                     std::exchange(g_written_backoff_started, 0), std::exchange(g_changing_first, 0),
+                     std::exchange(g_dynamic_gated, 0), std::exchange(g_dynamic_noted, 0)) +
+         KindWhyReport() + RangeCensusReport();
 }
 
 std::string RepeatCensusReport() {

@@ -439,9 +439,84 @@ So every A/B below compares everyday builds (app/out/switch: no PGO, no LTO), no
   words and swapped into the key; the primitive, indexed and tessellation bits are mixed in at the draw. A whole
   snapshot rebuilds it. With `banjo_renut_snapshot_deltas_verify` the kept key is compared with one made from every chunk
   at each delta.
-- **Ryujinx, run pk1** (600 s: the menus and St Petersburg's race; fast-draw verify, snapshot-deltas verify and the key
-  check on): 22.6 M packet hits, 1.39 M misses (94.2 %), 1 stale; no difference from any of the three checks; the race's
-  captures as before.
+- **Ryujinx, run pk1** (600 s: the menus and St Petersburg's race): 22.6 M packet hits, 1.39 M misses (94.2 %), 1
+  stale; the race's captures as before. **Correction (14:35):** the checks were not on in that run. The test toml's
+  verify keys had been appended after its last table (`[input_p2]`), where the cvar loader does not read them, so the
+  commit's "all verifies on, no differences" is wrong; only `banjo_renut_host_packets` (replaced in place) took effect.
+  The checks are run again below (run vf1), with two more under the verify: a packet's shaders and targets against the
+  lookups they stand for, and a count of the kept keys checked.
+- **Ryujinx, runs vf1 and vf2** (600 s each, the menus and St Petersburg's race; with the toml's keys at its top level:
+  fast-draw verify, snapshot-deltas verify, store-cards verify, whole-buffers verify, 479-482 on): the kept packet keys
+  checked against a full recompute 8.2 M and 14.5 M times, 0 differ; packets' shaders and targets checked 4.4 M and
+  8.1 M times, 0 differ; 0 copies changed under clean cards in 109 windows; no whole-buffer difference. The only
+  warnings (4 a run) are the pipeline verify's "first byte 472 of 472": byte-identical keys whose pipeline object was
+  swapped meanwhile (a provisional pipeline and its compiled one), the pipeline cache's, not the packets'.
 - **Still off by default:** `banjo_renut_host_packets` stays false in pgr4_switch_defaults.toml until the console's A/B
   says it pays (478's off half: no keys, so no packets; 65's off half: keys made, packets not taken). Gate: us a draw in
   driven Tokyo and St Petersburg, two runs each.
+
+### Part 1, idea 2 (the MMU): phase 0(b) answered from the logs already there
+
+The SDK tries `svcSetProcessMemoryPermission` once, on the first guest page it watches (sdk/src/core/
+guest_memory_switch.cpp `ProtectWithPermissions`), and its perf line reports the outcome (sdk/src/ui/switch_perf.cpp:
+"watching: ..."). Every such line in pgr4-nx's console logs, 2,647 of them over every run kept in out/console_logs,
+says "watching: unmapping (every read faults)": Horizon refuses permission changes on the guest views (mapped with
+svcMapProcessMemory). Idea 2 as designed needs exactly that, and its fallback, unmapping, makes reads fault too (~9 us
+each). **Idea 2 is shelved**: the store cards stay. Only a different way of mapping the views (the shadow's
+svcMapProcessCodeMemory, which does allow permission changes) could reopen it, an SDK change with its own risks.
+
+### Part 2, the dynamic data: what the console's logs say
+
+The driven races' 10 s lines (Tokyo, b20, and the user's St Petersburg run of 2026-12-06) show the geometry's half of
+the emulation is mostly one thing:
+- **55-63 % of the draws take the ranges because their whole stream was "written lately"** (Tokyo 472k of 772k a
+  10 s; St Petersburg 432k of 813k), and the same number of ranges are **drawn without a cache entry** (466k; 432k),
+  converted afresh at every draw. The stream cache holds only 2-4k entries meanwhile, so the keys repeat: the draws keep
+  their offsets, and their bytes change.
+- That matches pgr4_fetch_copy_contained's census (2026-12-05): PGR4 draws most of its race scene from one big vertex
+  buffer (~2.5 MB) that it writes again every frame, each draw's fetch constant starting at the draw's own offset and
+  running to the buffer's end. A range of it is marked changing after three kicks of new bytes (ForgetChangingRanges)
+  and gets no entry again; the whole key (the draw's offset to the buffer's end) is refused at every look.
+- In Ryujinx the race stands still (the input script's car is on a barrier): almost none of these draws there. The
+  dynamic buffer is written while the car drives, so these numbers come from the console only.
+
+The conversion of bytes that really change is the floor (the GPU runs frames behind the game); what can go is the
+bookkeeping around it.
+
+### Part 2, phase 6's CPU steps (A/B 479-481, all exact, on by default)
+
+- **`pgr4_whole_recheck_once` (A/B 479):** a whole range found written in a kick interval is not read again in that
+  interval: it cannot be due a copy before kWholeStableFlushes more kicks whatever its cards say, so the answer and
+  'seen' are what the read would have left (the fetch cache's FetchPoolEntry::looked rule, for the whole streams and
+  indices). A card written since is harvested by the next reader instead: a later serial, never an earlier one, and
+  every hash's caller reads its range's cards first. Ryujinx's menus: 64,681 reads of 3.45 M pages skipped in one 10 s.
+- **`pgr4_whole_written_backoff` (A/B 480):** a whole stream refused for written pages at 4 looks in a row (on
+  different frames) is not looked at again for 8 frames, doubling at each further refusal up to 128 (~4 s); its draws
+  take the ranges meanwhile, as when refused. The rule is stream_cache_math.h's WrittenBackoffFrames (tested in
+  tools/tests/stream_cache_math_test.cpp), the wait RefusedRecently's window: sasrt-nx's 300-frame overlap memo for
+  written streams. Each skipped look is a PagesClean of up to ~600 pages (the draw's offset to the buffer's end).
+- **`pgr4_range_changing_first` (A/B 481):** a range marked changing has no entry while the mark holds (SeenBefore makes
+  none), so it is not looked up in the memo and the stream map (an unordered_map find that missed at every such draw).
+- **`pgr4_whole_dynamic_buffers` (A/B 482):** the rewritten buffer's draws are bound by fetch constants that all end at
+  the buffer's end. Once a stream ending there is met in its written wait (480), the draws whose streams end at the same
+  place take the ranges for 8 frames without trying the whole buffers at all (no mesh probe, no mesh object lookup, no
+  stream keys: what each of them still paid to reach its wait); then one frame the whole way, whose waits note the
+  buffer again. A static draw pays a compare of its streams' fetch words against at most four ends, and only while one
+  was noted in the last 8 frames.
+- **What they skip in Ryujinx** (run dyn1, 10 minutes, 14.9 M draws, mostly the menus' 3D scene; the race stands
+  still): 3.81 M range draws without an entry, 3.76 M of them (98.7 %) with a changing mark, each a map lookup 481 left
+  out; 3.79 M whole-range reads in a written stream's wait (480), 200 M pages of cards not read; 479 another 30k reads
+  (alone, in run rc1, it had skipped 3.7 M reads of 197 M pages: 480 now takes most of them first).
+- **`pgr4_range_census` (off; a measurement):** for the ranges drawn without an entry, why (an empty sightings slot,
+  another range's, a changing mark, a sighting in this frame), whether their buffer was drawn the frame before at the
+  same offset, and, for the ones converted afresh (no queued conversion of the same key taken), where their bytes were
+  met before (this kick or an earlier one at the same address, this frame at another address, an earlier frame at the
+  same address or another) or new: a per-frame ring of the same content could take converted copies by content; new
+  bytes cannot.
+- **The census in Ryujinx** (run vf2, the menus' 3D scene, 10 s windows): 103k-231k ranges drawn without an entry,
+  99 % of them with a changing mark, their buffer address almost never drawn the frame before (the draws move in the
+  buffer every frame). Only 19-28k of them are converted: the rest take the conversion another draw of the same range
+  queued in the same kick (FindQueuedStream; ~11 draws a range there). Of those converted, 95 % are new bytes (18-28k,
+  83-221 MB a 10 s); bytes met before, anywhere, are under 2k. **So no cache by content:** what is converted is new,
+  the floor of dynamic data. What could go is the bookkeeping around it, which 480-482 take. The console's driven race
+  is still to be counted (the game may write its buffer otherwise while driving).

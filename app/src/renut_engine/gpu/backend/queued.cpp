@@ -827,7 +827,7 @@ struct alignas(64) ImmediatePacketKey {
   uint64_t part[kDeltaChunks] = {};
 };
 ImmediatePacketKey g_immediate_key;
-uint64_t g_immediate_key_checked = 0, g_immediate_key_differ = 0;  // with banjo_renut_snapshot_deltas_verify
+std::atomic<uint64_t> g_immediate_key_checked{0}, g_immediate_key_differ{0};  // with banjo_renut_snapshot_deltas_verify (read by the 10 s line)
 
 bool ImmediatePacketKeysOn() {
   static std::atomic<int8_t> on{0};
@@ -1286,15 +1286,15 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     for (u32 w = 0; w < 2; ++w)
       for (uint64_t bits = kImmediatePacketWords.chunks[w]; bits; bits &= bits - 1)
         whole ^= ImmediatePacketPart(g_delta_device, w * 64 + u32(std::countr_zero(bits)));
-    ++g_immediate_key_checked;
+    g_immediate_key_checked.fetch_add(1, std::memory_order_relaxed);
     if (whole != g_immediate_key.state) {
-      ++g_immediate_key_differ;
+      g_immediate_key_differ.fetch_add(1, std::memory_order_relaxed);
       static uint32_t logged = 0;
       if (logged < 8) {
         ++logged;
         RGPU_WARN("[packets] the chain's packet key kept a delta at a time ({:016X}) differs from the device's "
                   "({:016X}) after {} checked (pgr4_immediate_packet_keys)",
-                  g_immediate_key.state, whole, g_immediate_key_checked);
+                  g_immediate_key.state, whole, g_immediate_key_checked.load(std::memory_order_relaxed));
       }
     }
   }
@@ -2819,6 +2819,10 @@ std::string SnapshotDeltaReport() {
     line += fmt::format("; Begin*Vertices deltas in the chain (banjo_renut_deferred_chain), {} draws of another device "
                         "made whole while one waited", cross);
   line += DrawerCensus();  // blur-nx (2026-11-13, M-31)
+  // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): the kept packet keys checked against a full recompute.
+  if (const uint64_t checked = g_immediate_key_checked.exchange(0, std::memory_order_relaxed))
+    line += fmt::format("; packet keys kept a delta at a time checked {}, differ {}", checked,
+                        g_immediate_key_differ.load(std::memory_order_relaxed));
   if (StagingOn())  // ssasr-nx (2026-11-27, the thread batch T1)
     line += fmt::format("; {} deltas staged and finished on the submit worker", staged_done);
   if (render_thread::SetterLogOn())  // ssasr-nx (2026-11-27, the thread batch F1)

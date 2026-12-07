@@ -1347,6 +1347,10 @@ const char *AbName(int target) {
   case 476: return "(removed: the draw trace's notes and helper on the system core, +1.9 % a draw)";
   case 477: return "(removed: the render-state words numbered on the game thread at capture, -0.1 %)";
   case 478: return "host packets for the chain's immediate draws (pgr4_immediate_packet_keys; with banjo_renut_host_packets)";
+  case 479: return "a whole range found written in its interval not read again in it (pgr4_whole_recheck_once)";
+  case 480: return "a whole stream written at every look not read again for its wait (pgr4_whole_written_backoff)";
+  case 481: return "a range marked changing drawn without looking for its entry (pgr4_range_changing_first)";
+  case 482: return "draws of a buffer whose streams wait not tried whole (pgr4_whole_dynamic_buffers)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
