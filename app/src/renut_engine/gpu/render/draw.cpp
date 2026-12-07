@@ -4748,6 +4748,9 @@ struct LiteralRuns {
   u32 mask[8] = {};
   u32 run_count = 0;
   u32 value_offset = 0;  // bytes from the block's start to the values (four words a register)
+  // pgr4-nx (2026-12-08, A/B 499): RegisterGroups(mask), made with the runs (PushFloatConstantsGroups made it at every
+  // draw of a shader with literals: ~0.35 % of the console's render thread).
+  uint64_t groups = 0;
   RunRange runs() const {
     const Run *r = reinterpret_cast<const Run *>(this + 1);
     return {r, r + run_count};
@@ -4758,6 +4761,7 @@ struct LiteralRuns {
 };
 
 uint64_t g_literals_resident = 0;  // banjo-nx (2026-10-27): literal pushes not made (A/B 34), the 10 s line's
+constexpr uint64_t RegisterGroups(const u32 regs[8]);  // (below)
 const LiteralRuns *LiteralRunsOf(const ShaderCacheEntry *entry) {
   // Made once per cache entry and kept for the session (as before: the map was never emptied).
   static std::unordered_map<const ShaderCacheEntry *, LiteralRuns *> &made =
@@ -4785,6 +4789,7 @@ const LiteralRuns *LiteralRunsOf(const ShaderCacheEntry *entry) {
     void *block = ::operator new(bytes, std::align_val_t(64));
     LiteralRuns *lr = new (block) LiteralRuns();
     std::memcpy(lr->mask, mask, sizeof(mask));
+    lr->groups = RegisterGroups(mask);  // pgr4-nx (A/B 499)
     lr->run_count = u32(runs.size());
     lr->value_offset = u32(value_offset);
     if (!runs.empty())
@@ -5408,6 +5413,14 @@ inline bool ConstGroupsOn() {
   last.model = model;
 }
 uint64_t g_const_group_pushes = 0, g_const_group_literal_pushes = 0, g_const_group_draws = 0;  // the 10 s line's
+REXCVAR_DEFINE_BOOL(pgr4_literal_groups_kept, true, "PGR4/Enhancements",
+                    "Renut's renderer, deko3d: a shader's literal registers' groups made once with its literal runs, "
+                    "not at every push of its float constants. Exact. false: made at every push, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool LiteralGroupsKeptOn() {
+  static const bool on = REXCVAR_GET(pgr4_literal_groups_kept);
+  return on && banjo::renut_gpu::g_ab_off_plain != 499;  // A/B 499
+}
 [[gnu::noinline]] void PushFloatConstantsGroups(plume::RenderCommandList *cmd, const FloatConstants &constants,
                                                 const u32 used[8], ConstantUpload &last, const ShaderCacheEntry *entry,
                                                 uint64_t ubo, const GroupSummary &summary) {
@@ -5422,7 +5435,8 @@ uint64_t g_const_group_pushes = 0, g_const_group_literal_pushes = 0, g_const_gro
   const LiteralRuns *lr =
       literals ? (summary.literal_runs ? static_cast<const LiteralRuns *>(summary.literal_runs) : LiteralRunsOf(literals))
                : nullptr;
-  const uint64_t lit_groups = lr ? RegisterGroups(lr->mask) : 0;
+  // pgr4-nx (2026-12-08, pgr4_literal_groups_kept, A/B 499): the groups made with the runs.
+  const uint64_t lit_groups = !lr ? 0 : LiteralGroupsKeptOn() ? lr->groups : RegisterGroups(lr->mask);
   const uint64_t push = pending & used_groups;
   const bool verify = banjo::renut_gpu::PushConstantsVerifyOn();
   uint64_t pushed_bytes = 0;
@@ -5925,6 +5939,7 @@ static_assert(SharedLinesOf(0, 1) == 1u && SharedLinesOf(60, 8) == 3u && SharedL
 // (PushSharedConstants leaves them out of g_spec_lines_seen; a mark of the line since takes it back).
 u32 g_sc_spec_exempt = 0;
 uint64_t g_spec_lines_exempted = 0;  // pgr4-nx (A/B 498): the fetch sections whose lines were left out (the 10 s line)
+uint64_t g_fetch_none_kept = 0;      // pgr4-nx (A/B 500): the fetch sections skipped (the 10 s line)
 inline void MarkShared(const SharedConstants &sc, const void *p, size_t size) {
   if (&sc == &g_draw_sc) {
     const u32 lines = SharedLinesOf(size_t(static_cast<const u8 *>(p) - reinterpret_cast<const u8 *>(&sc)), size);
@@ -10959,6 +10974,15 @@ REXCVAR_DEFINE_BOOL(pgr4_spec_lines_narrow, true, "PGR4/Enhancements",
                     "count (not the slots' byte order or screen_space) does not count as a write to them. Exact. false: "
                     "every word compared at any written line, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_fetch_none_kept, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path's fetch data section skipped for a vertex shader that fetches "
+                    "nothing by address after a draw that left no fetch words in the shared constants (nothing to "
+                    "describe, upload, put back or mark). Exact. false: gone through at every draw, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool FetchNoneKeptOn() {
+  static const bool on = REXCVAR_GET(pgr4_fetch_none_kept);
+  return on && banjo::renut_gpu::g_ab_off_plain != 500;  // A/B 500
+}
 inline bool SpecLinesNarrowOn() {
   static const bool on = REXCVAR_GET(pgr4_spec_lines_narrow);
   return on && banjo::renut_gpu::g_ab_off_plain != 498;  // A/B 498
@@ -16705,6 +16729,22 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (lines_narrow)
     std::memcpy(spec_slots_before, &sc.vertex_fetch_slots[64], sizeof(spec_slots_before));
   const u32 spec_dirty_before = g_sc_dirty, spec_screen_space_before = sc.screen_space;
+  // pgr4-nx (2026-12-08, pgr4_fetch_none_kept, A/B 500): a vertex shader that fetches nothing by address after a draw
+  // that left no fetch words in the block (no bound entry, no fetch slot, no fetch data): the section below would find
+  // nothing to describe, upload, put back or mark (the console's Tokyo race: ~450k such draws a 10 s, "fetch data none").
+  const bool fetch_none = FetchNoneKeptOn() && !(vs->entry && vs->entry->vertexFetchMemoryMask) &&
+                          !DrawSummaryOf(*vs).bound_fetches && g_draw_sc_track.bound_entries == 0 &&
+                          g_draw_sc_track.fetch_slots == 0 && sc.vertex_fetch_data == 0 && sc.vertex_fetch_bytes == 0;
+  if (fetch_none) {
+    f.fetch_kept = false;
+    g_fetch_record.count = 0;
+    g_fetch_record.unusable = call.up_vertices != nullptr;
+    ++g_fetch_none_kept;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  bool keep_fetch = false;
+  u32 fetch_mask = 0;
+  if (!fetch_none) {
   const u32 old_entries = g_draw_sc_track.bound_entries;
   u32 old_bound[kBoundEntries][sizeof(sc.bound_fetch[0]) / 4];
   for (u32 bits = old_entries; bits; bits &= bits - 1) {
@@ -16713,8 +16753,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     std::memset(sc.bound_fetch[i], 0, sizeof(sc.bound_fetch[0]));
   }
   u32 bound_entries = 0;
-  const u32 fetch_mask = (vs->entry ? vs->entry->vertexFetchMemoryMask : 0) |
-                         DescribeBoundFetches(device, call, *vs, *declaration, shader_strides, sc, &bound_entries);
+  fetch_mask = (vs->entry ? vs->entry->vertexFetchMemoryMask : 0) |
+               DescribeBoundFetches(device, call, *vs, *declaration, shader_strides, sc, &bound_entries);
   g_draw_sc_track.bound_entries = bound_entries;
   for (u32 bits = old_entries | bound_entries; bits; bits &= bits - 1) {
     const u32 i = u32(std::countr_zero(bits));
@@ -16726,8 +16766,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   for (u32 bits = g_draw_sc_track.fetch_slots & ~fetch_mask; bits; bits &= bits - 1)
     SetShared(sc, sc.vertex_fetch_slots[64 + std::countr_zero(bits)], 0u);
   g_draw_sc_track.fetch_slots = fetch_mask;
-  plume::RenderCommandList *cmd = s.command_list;
-  const bool keep_fetch = f.fetch_kept && fetch_mask && fetch_mask == f.fetch_kept_mask && !entries_changed &&
+  keep_fetch = f.fetch_kept && fetch_mask && fetch_mask == f.fetch_kept_mask && !entries_changed &&
                           !(fields & (kFieldFetch | kFieldVertexFetch | kFieldStreams | kFieldDecl)) &&
                           !call.up_vertices &&
                           (f.fetch_kept_pool || f.fetch_kept_chunk == Video::UploadsLocked().CurrentBuffer()) &&
@@ -16787,6 +16826,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
 #endif
   }
   CheckBoundFetchEndians(sc, bound_entries);  // pgr3-nx (2026-12-02)
+  }  // (pgr4-nx, A/B 500: the section)
   // pgr4-nx (2026-12-08, pgr4_spec_lines_narrow, A/B 498): the lines this section wrote that hold nothing the spec answers
   // read that changed: the slots 64-95 when no slot's byte order (bits 0-1) moved, the byte count's line when
   // screen_space did not (and neither was written before in this draw). Left out of the spec answers' lines at the
@@ -22422,7 +22462,8 @@ std::string WholeBuffersReport() {
                      "draws whose key's spec compares were left out {} (pgr4_key_spec_kept, A/B 489; verify: {} differ); "
                      "spec answers taken from the earlier states' {} (pgr4_spec_keeps, A/B 491); only the fetch answers "
                      "made again {} (pgr4_spec_bound_only, A/B 495); fetch uploads not counted as spec writes {} "
-                     "(pgr4_spec_lines_narrow, A/B 498); texture slots kept at a "
+                     "(pgr4_spec_lines_narrow, A/B 498); fetch sections skipped {} (pgr4_fetch_none_kept, A/B 500); "
+                     "texture slots kept at a "
                      "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ)",
                      std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
                      std::exchange(g_written_backoff_skipped, 0), std::exchange(g_written_backoff_pages, 0),
@@ -22430,7 +22471,7 @@ std::string WholeBuffersReport() {
                      std::exchange(g_dynamic_gated, 0), std::exchange(g_dynamic_noted, 0),
                      std::exchange(g_key_spec_kept, 0), g_key_spec_verify_differ,
                      std::exchange(g_spec_from_keeps, 0), std::exchange(g_spec_bound_only, 0),
-                     std::exchange(g_spec_lines_exempted, 0),
+                     std::exchange(g_spec_lines_exempted, 0), std::exchange(g_fetch_none_kept, 0),
                      std::exchange(g_tex_slots_kept, 0),
                      std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ) +
          SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();

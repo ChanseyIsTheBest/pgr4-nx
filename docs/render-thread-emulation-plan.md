@@ -792,6 +792,16 @@ emulation (no inlining or layout work: PGO and LTO do that).
   since the answers last held (texture and sampler words, the fetch slots 64-95, the scalars, the bound fetch
   entries; the texel step words with the texture words): a group whose lines were not written holds what the answers
   saw. And a fetch upload that moved only its copies' offsets (not a slot's byte order, bits 0-1) and the fetch byte
-  count (not screen_space, which shares its line) leaves those lines out of the answers' lines at the push. e9 14.65 us a draw (37.2 ms a
+  count (not screen_space, which shares its line) leaves those lines out of the answers' lines at the push.
+  Ryujinx sl1 clean (its scene uploads no bound fetch data: the second part never ran there); console e22 (61 cycles):
+  **-0.5 % a draw** (spread 0.87), the uploads left out 30-57k a 10 s.
+- **`pgr4_literal_groups_kept` (A/B 499):** a shader's literal registers' groups (RegisterGroups of its literal mask)
+  made once with its literal runs instead of at every push of its float constants (~7.6 % of
+  PushFloatConstantsGroups' samples in e17).
+- **`pgr4_fetch_none_kept` (A/B 500):** the fast path's fetch data section skipped for a vertex shader that fetches
+  nothing by address after a draw that left no fetch words in the block (no bound entry, fetch slot or fetch data):
+  nothing to describe, upload, put back or mark ("fetch data none", ~450k draws a 10 s in e18).
+- **Ryujinx fn1 (499 and 500 in-run, every verify on): clean. Console e23 (31 cycles each): 499 -2.6 % a draw
+  (spread 0.78), 500 -2.4 % (spread 1.39)**; the run 13.84 us a draw, 34.9 ms a frame, 27.1 fps (e22: 14.36, 37.1). e9 14.65 us a draw (37.2 ms a
   frame), e11 14.01 (36.1), e12b 13.88 (38.4), e17 14.26 (35.9); before the overlay e2 12.5 (32.6). The steps since
   489 are within the runs' spread; the overlay itself costs ~12 %.
