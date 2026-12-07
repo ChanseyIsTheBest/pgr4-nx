@@ -42,6 +42,7 @@
 #include "renut_engine/gpu/line_compare.h"
 
 REXCVAR_DECLARE(bool, blur_renut_flush_fast_local);  // blur-nx (2026-11-17): defined in guest/command_buffers.cpp
+REXCVAR_DECLARE(bool, banjo_renut_host_packets);     // pgr4-nx (2026-12-07): defined in render/draw.cpp
 
 // banjo-nx (2026-10-20, from sa2-nx): see SnapshotKind below.
 REXCVAR_DEFINE_BOOL(banjo_renut_snapshot_deltas, true, "Banjo/Enhancements",
@@ -112,6 +113,16 @@ REXCVAR_DEFINE_BOOL(banjo_renut_delta_prefetch, true, "Banjo/Enhancements",
                     "lines its delta compares (80 lines), so that their cache misses overlap each other and the draw's "
                     "other work instead of stalling the compare (CaptureDelta's samples were its loads in the v5 console "
                     "storm). A hint only: the same data. In-run A/B target 84 (74 in bangaio-nx)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr4-nx (2026-12-07, the emulation plan's part 1, docs/render-thread-emulation-plan.md): the host packets' key for the
+// delta chain's immediate draws. See ImmediatePacketKey below.
+REXCVAR_DEFINE_BOOL(pgr4_immediate_packet_keys, true, "Renut",
+                    "Renut's renderer (with banjo_renut_host_packets on): the immediate draws of the delta chain get a "
+                    "host-packet key too, made on the render thread as it applies each draw's delta (only the changed "
+                    "chunks that hold a packet word are hashed), so a draw whose shaders, declaration, targets, packets, "
+                    "bools and predication words were seen before takes their derived answers instead of deriving them "
+                    "again. The recorded command buffers' keys were the only ones before, so a game drawing immediately "
+                    "(PGR4: every draw) never used a packet. Exact: the same words as those keys. In-run A/B target 478")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // blur-nx (2026-11-13, #13 of Blur's docs/cpu-near-exact-50-1113.md, found exact): a Begin*Vertices draw's capture (a
 // whole device, queued later than made) copies of the float constants only the registers its two shaders read. The
@@ -754,6 +765,112 @@ constexpr u32 DeltaChunkSize(u32 i) {
                               : std::min(kDeltaUnitBytes, kDeltaTailBytes - (i - kDeltaHeadChunks) * kDeltaUnitBytes);
 }
 
+// pgr4-nx (2026-12-07, the emulation plan's part 1; pgr4_immediate_packet_keys): the host packets' key for the delta
+// chain's draws. A packet (render/draw.cpp HostPacket) keeps a draw's derived answers (the shaders' records, host shaders
+// and cache entries, the declaration and strides, the targets, the depth-only answer and texture mask, the bools and
+// alpha test, the viewport, the render-state words) by the device words they are derived from: the recorded command
+// buffers' kPacketFields (guest/command_buffers.cpp), word by word. Their recording threads key each op as they record
+// it; the chain's draws had no key, so a game that draws immediately never took a packet. Here the render thread keys
+// them as it applies each delta: the key is the XOR of each packet chunk's part (its packet words' hash with the chunk's
+// number, through a finaliser, as ChunkKeyPartAt), and a delta re-hashes only the chunks it changed that hold a packet
+// word (mostly none or one). The chunks are the chain's (draw.h ChainChunkOf); the packet words are all in its tail.
+constexpr u32 kImmediatePacketFields = kFieldShaders | kFieldDecl | kFieldTargets | kFieldViewPackets | kFieldBools |
+                                       kFieldDest | kField29C0 | kFieldPredication;
+struct ImmediatePacketWords {
+  uint16_t words[kDeltaChunks] = {};  // bit w: word w of the chunk is a packet word
+  uint64_t chunks[2] = {};            // the chunks with any
+  bool whole[kDeltaChunks] = {};      // every word of the chunk is one
+};
+constexpr ImmediatePacketWords MakeImmediatePacketWords() {
+  ImmediatePacketWords t{};
+  for (u32 c = 0; c < kDeltaChunks; ++c) {
+    const u32 at = DeltaChunkOffset(c), words = DeltaChunkSize(c) / 4;
+    for (u32 w = 0; w < words; ++w)
+      if (FieldOfOffset(at + 4 * w) & kImmediatePacketFields)
+        t.words[c] |= uint16_t(1u << w);
+    if (t.words[c]) {
+      t.chunks[c / 64] |= uint64_t(1) << (c % 64);
+      t.whole[c] = t.words[c] == uint16_t((1u << words) - 1u);
+    }
+  }
+  return t;
+}
+constexpr ImmediatePacketWords kImmediatePacketWords = MakeImmediatePacketWords();
+static_assert((kImmediatePacketWords.chunks[0] & ((uint64_t(1) << kDeltaHeadChunks) - 1)) == 0,
+              "the packet words are all after the float constants (the chain's tail)");
+
+// A chunk's part of the key: its packet words (the others as zeros), hashed with its number.
+inline uint64_t ImmediatePacketPart(const u8 *device, u32 c) {
+  const u32 size = DeltaChunkSize(c);
+  const u8 *src = device + DeltaChunkOffset(c);
+  alignas(16) u8 kept[kDeltaUnitBytes] = {};
+  if (!kImmediatePacketWords.whole[c]) {
+    for (u32 m = kImmediatePacketWords.words[c]; m; m &= m - 1) {
+      const u32 w = u32(std::countr_zero(m));
+      std::memcpy(kept + 4 * w, src + 4 * w, 4);
+    }
+    src = kept;
+  }
+  uint64_t h = banjo::renut_gpu::ContentHash64(src, size) ^ (uint64_t(c + 1) * 0x9E3779B97F4A7C15ull);
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDull;
+  h ^= h >> 33;
+  h *= 0xC4CEB9FE1A85EC53ull;
+  h ^= h >> 33;
+  return h;
+}
+
+// The chain's key and each packet chunk's part, on the render thread (DeviceForDraw keeps them with g_delta_device).
+struct alignas(64) ImmediatePacketKey {
+  uint64_t state = 0;  // the XOR of the parts; 0 while not made (before the first rebase)
+  bool valid = false;
+  uint64_t part[kDeltaChunks] = {};
+};
+ImmediatePacketKey g_immediate_key;
+uint64_t g_immediate_key_checked = 0, g_immediate_key_differ = 0;  // with banjo_renut_snapshot_deltas_verify
+
+bool ImmediatePacketKeysOn() {
+  static std::atomic<int8_t> on{0};
+  return LatchedSwitch(on, [] {
+    return bool(REXCVAR_GET(pgr4_immediate_packet_keys)) && bool(REXCVAR_GET(banjo_renut_host_packets));
+  });
+}
+
+// Every packet chunk's part again (a rebase: the chain's device copied whole).
+void RebuildImmediatePacketKey(const u8 *device) {
+  ImmediatePacketKey &k = g_immediate_key;
+  k.state = 0;
+  for (u32 w = 0; w < 2; ++w) {
+    for (uint64_t bits = kImmediatePacketWords.chunks[w]; bits; bits &= bits - 1) {
+      const u32 c = w * 64 + u32(std::countr_zero(bits));
+      k.part[c] = ImmediatePacketPart(device, c);
+      k.state ^= k.part[c];
+    }
+  }
+  k.valid = true;
+}
+
+// A delta's changed chunks (the chain's numbering) into the key.
+void UpdateImmediatePacketKey(const u8 *device, const uint64_t changed[2]) {
+  ImmediatePacketKey &k = g_immediate_key;
+  for (u32 w = 0; w < 2; ++w) {
+    for (uint64_t bits = changed[w] & kImmediatePacketWords.chunks[w]; bits; bits &= bits - 1) {
+      const u32 c = w * 64 + u32(std::countr_zero(bits));
+      const uint64_t part = ImmediatePacketPart(device, c);
+      k.state ^= k.part[c] ^ part;
+      k.part[c] = part;
+    }
+  }
+}
+
+// The key a draw's packet is found by: the state's with what of the call the answers read (the primitive, indexed or
+// not, tessellation), as command_buffers.cpp's PacketKeyOf. Never 0.
+inline uint64_t ImmediatePacketKeyOf(uint64_t state, const DrawCall &call) {
+  const uint64_t k = state ^ ((uint64_t(call.primitive) | uint64_t(call.indexed) << 8 |
+                               uint64_t(call.tessellation) << 9) * 0xD6E8FEB86659FD93ull);
+  return k ? k : 1;
+}
+
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_snapshot_deltas_narrow): the device bytes the render thread never reads from a draw's
 // device (DrawStateLocked and what it calls: the accessors of render/draw.cpp, textures.cpp, surfaces.cpp, the pipeline
 // key): before the fetch constants (the dirty masks, ring pointers and Set/Get*State call tables, which a recorded
@@ -1116,6 +1233,8 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.seq = g_chain_seq = NextChainSeq();
     g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);  // a whole copy: every chunk
     g_chain_hint.fields = kFieldsAll;
+    if (ImmediatePacketKeysOn())  // pgr4-nx (2026-12-07): every packet chunk again
+      RebuildImmediatePacketKey(g_delta_device);
   } else {
     const u8 *from = capture.state.data();
     DeltaHeader h;
@@ -1143,6 +1262,10 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         from += size;
       }
     }
+    // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): the chunks this delta changed (its own list: the device copy's,
+    // consecutive or not) into the packet key. Not in the A/B off half's test: the key stays the device's either way.
+    if (g_immediate_key.valid && ImmediatePacketKeysOn())
+      UpdateImmediatePacketKey(g_delta_device, h.chunks);
     for (const auto [dirty, base] : {std::pair{h.vs, kDeltaVertexF}, std::pair{h.ps, kDeltaPixelF}}) {
       ForEachGroupRun(dirty, [&](u32 first, u32 count) {
         if (DeltaCopiesOn()) {  // deadpool-nx: a fixed-size copy a group
@@ -1155,6 +1278,24 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         std::memcpy(g_delta_device + base + first * kDeltaUnitBytes, from, bytes);
         from += bytes;
       });
+    }
+  }
+  if (DeltasVerifyOn() && g_immediate_key.valid && ImmediatePacketKeysOn()) {
+    // pgr4-nx (2026-12-07): the key kept a delta at a time against every packet chunk hashed again.
+    uint64_t whole = 0;
+    for (u32 w = 0; w < 2; ++w)
+      for (uint64_t bits = kImmediatePacketWords.chunks[w]; bits; bits &= bits - 1)
+        whole ^= ImmediatePacketPart(g_delta_device, w * 64 + u32(std::countr_zero(bits)));
+    ++g_immediate_key_checked;
+    if (whole != g_immediate_key.state) {
+      ++g_immediate_key_differ;
+      static uint32_t logged = 0;
+      if (logged < 8) {
+        ++logged;
+        RGPU_WARN("[packets] the chain's packet key kept a delta at a time ({:016X}) differs from the device's "
+                  "({:016X}) after {} checked (pgr4_immediate_packet_keys)",
+                  g_immediate_key.state, whole, g_immediate_key_checked);
+      }
     }
   }
   if (DeltasVerifyOn() && !capture.verify.empty()) {  // M7: the switch first (a latched flag), then the record's line
@@ -1218,6 +1359,13 @@ void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
   if (!capture->indices.empty())
     call.up_indices = capture->indices.data();
   const u8 *device = DeviceForDraw(*capture);
+  // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys / A/B 478): a chain draw's packet key (its device is the chain's,
+  // whose key DeviceForDraw kept), and its packet's lines asked for while the draw's other lines come.
+  if (capture->snapshot != SnapshotKind::Whole && g_chain_hint.seq && g_immediate_key.valid &&
+      ImmediatePacketKeysOn() && banjo::renut_gpu::g_ab_off_plain != 478) {
+    g_chain_hint.packet_key = ImmediatePacketKeyOf(g_immediate_key.state, call);
+    PrefetchHostPacket(g_chain_hint.packet_key);
+  }
   if (capture->narrowed)  // blur-nx (2026-11-13, #13's fix)
     NarrowCheckLocked(*capture, device);
   banjo::renut_gpu::CountDrawSource(0);

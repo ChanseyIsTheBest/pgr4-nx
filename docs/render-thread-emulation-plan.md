@@ -416,3 +416,32 @@ The patterns, and what they change in this plan:
 The GPU (25-39 ms a frame in St Petersburg, a limit of its own there), the game threads' own code (PGO's smaller gain
 there: docs/render-thread-plan.md), the first-visit shader and pipeline building (the race's 100-400 ms spikes: a
 load-time prebuild from the pipeline list would be its own plan), and the game's synchronous save (1.4 s).
+
+## Implementation log
+
+The user, 2026-12-07: "Please work on part 1 and part 2 of the implementation ... focus on removing/skipping emulation
+and not avoiding it"; then "Work independently for 24 hours" and "all builds until i say so should have no pgo or lto".
+So every A/B below compares everyday builds (app/out/switch: no PGO, no LTO), not PGO-trained ones as rule 6 said.
+
+### Part 1, level a: host packets for PGR4's draws (`pgr4_immediate_packet_keys`, A/B 478)
+
+- **What was there:** level a's decision packets exist already, as the base's host packets (banjo-nx 2026-10-28,
+  `banjo_renut_host_packets`, render/draw.cpp `HostPacket`): one key gives a draw the shaders' records and host shaders,
+  the declaration and strides, the targets, the depth-only answer and texture mask, the bools and alpha test, the
+  viewport and the render-state words and their number. N&B measured them neutral on the console (A/B 65: -0.54 /
+  +0.45 ms; the 8,192-entry table's misses in L2).
+- **What PGR4 lacked:** the keys. Only the recording threads made them, for recorded command buffers
+  (guest/command_buffers.cpp `PacketKeyOf`), and every PGR4 draw is immediate: `ChainHint::packet_key` was always 0, so
+  no PGR4 draw ever took or made a packet.
+- **Now:** the render thread keeps the key of the chain's immediate draws a delta at a time (backend/queued.cpp
+  `UpdateImmediatePacketKey`): each changed chunk among the key's device words (the same fields as the recorded key's:
+  shaders, declaration, targets, view packets, bools, destination, 0x29C0, predication) is hashed again from its masked
+  words and swapped into the key; the primitive, indexed and tessellation bits are mixed in at the draw. A whole
+  snapshot rebuilds it. With `banjo_renut_snapshot_deltas_verify` the kept key is compared with one made from every chunk
+  at each delta.
+- **Ryujinx, run pk1** (600 s: the menus and St Petersburg's race; fast-draw verify, snapshot-deltas verify and the key
+  check on): 22.6 M packet hits, 1.39 M misses (94.2 %), 1 stale; no difference from any of the three checks; the race's
+  captures as before.
+- **Still off by default:** `banjo_renut_host_packets` stays false in pgr4_switch_defaults.toml until the console's A/B
+  says it pays (478's off half: no keys, so no packets; 65's off half: keys made, packets not taken). Gate: us a draw in
+  driven Tokyo and St Petersburg, two runs each.
