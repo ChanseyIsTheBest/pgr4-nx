@@ -249,6 +249,122 @@ The first draft, checked against the code and the profile:
 - **The target set by the game, not by the floor:** 30 fps needs the render thread under ~30 ms in the heaviest windows
   (about 5.9 us a draw at 5,100 draws), and the GPU under it too.
 
+## Part 2: the other half (the user, 2026-12-07: "What about the other 50% of emulation can you come up with a plan for that other half")
+
+Part 1 (ideas 1-3) takes an estimated 44-63 % of the emulation out (6.74 -> 2.5-3.8 us a draw). What it leaves:
+
+| Left after part 1 | us a draw | What it is |
+|---|---|---|
+| Geometry | 1.3-1.8 | the 32 % of draws from ranges (data the game writes every frame): the range cache's lookups, proofs and hashing, the conversion to host formats; packet misses; new meshes |
+| Constants | 0.5-0.6 | PushFloatConstants' bookkeeping (which registers the GPU's copy of the register file already holds) and the reads of what the capture just wrote; the pushes themselves are only the changed registers (~125 bytes a draw) |
+| Other, targets, hashing | 0.3-0.6 | render-target bookkeeping per draw (the EDRAM model: RrNoteDrawWrite, GetHostSurfaceLocked), misses |
+| Pipeline and state, textures | 0.4-0.8 | packet misses, the packet key |
+
+The ideas for it, in the order of their likely gain:
+
+### 4. A fast lane for dynamic data (geometry)
+
+**Today** a vertex or index stream the game rewrites every frame goes through the same copy cache as static data: a
+range lookup (RangeEntry, WholeGeometryTry), a proof that never passes for long (the data changed), hashing where there
+are no cards, then a conversion to host formats (ConvertVertices) into a new copy, the cache entry and its bookkeeping.
+
+**The idea:** a stream known to change every frame (the MMU's faults, or today's cards: written since the last frame,
+frame after frame) is taken off the cache: its used range (from the draw's indices) is copied raw into the frame's
+upload ring and bound, with no lookup, proof, hash or cache entry. The conversion goes to the vertex shader (byte swap
+and unpack, the 360's vfetch) where the GPU has time, or to a converter specialised for the stream's layout (built once
+per layout: one tight loop instead of the per-element switch) where it has not. The raw copy stays: the GPU runs frames
+behind the game, which rewrites these buffers, so they must be copied at the draw.
+
+- **Removes:** the cache machinery and (with the shader form) the conversion for a third of the draws: an estimated
+  0.5-0.8 us a draw on average.
+- **Exact:** the same bytes, copied at the same point; the shader's unpack checked format by format against
+  ConvertVertices, which stays as the fallback.
+- **Lessons applied:** it removes per-draw bookkeeping instead of adding it; the shader form is a GPU cost, kept behind
+  its key and measured against the GPU's time per scene (St Petersburg has little).
+
+### 5. Constants bound by group, not pushed
+
+**Today** the GPU keeps a copy of the 360's register file in one constant buffer (plume's slot 5), and
+PushFloatConstants pushes the registers the shader reads that it does not hold yet (95 % of the groups compared had
+changed in Tokyo: per-object matrices). The render thread reads the capture's freshly written constant lines (the
+coherence misses of lesson 2) and keeps the bookkeeping of what the buffer holds.
+
+**The idea:** the capture's copy of the changed constant groups goes into a GPU-visible ring instead of its pooled heap
+vectors (the same copy, another destination), with the ring kept for the frames in flight and cleaned by the ring
+cleaner like upload memory. A group of 16 registers is 256 bytes, deko3d's uniform-buffer alignment, and a stage has 16
+uniform-buffer slots (3 and 5 taken): the render thread binds each group the shader reads at its address in the ring,
+and never reads the constants. Shaders that index the register file (707 of 2,631 draws in one earlier window) or read
+more groups than there are free slots keep today's push.
+
+- **Removes:** most of the 0.5-0.6 us: an estimated 0.3-0.4 us a draw.
+- **Exact:** the same bytes; the byte order is put right by the capture's copy (a byte-reversing copy, if it costs the
+  game thread nothing measurable) or in the shader (a GPU cost).
+- **Lessons applied:** the capture does no new work (its copy moves); if the byte reversal shows in the game thread's
+  samples, the shader does it instead (lesson 3: nothing onto the game thread).
+- **Risks:** a capture change (its pool and lifetimes); a shader-translator change (constants read by group); the
+  uniform-buffer slots.
+
+### 6. Fewer misses
+
+What a packet table cannot answer is new: an object seen for the first time this run, a resource remade, a state not
+seen before. Three ways to make that rarer:
+- **Packets that survive a resource being remade** (a texture or mesh created again at the same address and format):
+  the packet's handle is patched, not the packet rebuilt.
+- **A packet list kept across sessions,** like the pipeline list (pipeline_list.bin): the keys and translations of the
+  last sessions warmed at the loading screen. It also takes the first-visit pipeline building (the race's 100-400 ms
+  spikes) off the race.
+- **Keys that leave out what does not matter for the translation** (a fetch constant's bits a shader does not sample,
+  render-state words a pipeline does not use), so that a change there is not a miss.
+
+- **Removes:** an estimated 0.2-0.4 us a draw (misses from ~10 % of draws to ~5 % in steady driving).
+- **Lessons applied:** the work is on the miss path, out of line; the hit path does not grow.
+
+### 7. Render targets by pass, not by draw
+
+**Today** each draw notes its writes to its targets and looks its surfaces up (RrNoteDrawWrite, GetHostSurfaceLocked,
+the target words) for the EDRAM model's resolves and hand-overs.
+
+**The idea:** the targets change only between passes; their state is taken when they change and the draws in between
+inherit it (a pass's draw count instead of a note per draw).
+
+- **Removes:** an estimated 0.1-0.2 us a draw.
+
+### What stays (the emulation's floor)
+
+- **The raw copies of dynamic data** (the GPU runs frames behind the game, and the game rewrites its buffers): the
+  memcpy, about 0.8 us a draw in this race.
+- **The packet key and the hand-over:** the price of the capture design.
+- **Misses:** content the game has not drawn before.
+- **The conversions where the GPU has no time,** and constants for shaders that index the register file.
+
+### The two parts together (estimates)
+
+| | Today | After part 1 | After part 2 |
+|---|---|---|---|
+| Emulation, us a draw | 6.74 | 2.5-3.8 | 0.7-2.7 (about 1.7) |
+| Emulation taken out | | 44-63 % | 60-90 % (about 75 %) |
+| The render thread, us a draw | 9.65 | 4.5-6.5 | 2.7-5.4 |
+| St Petersburg, ms a frame (~4,000 draws) | 38.5 | 18-26 | 11-22 |
+
+Part 2 takes out an estimated 1.1-1.8 us a draw more; the ranges are wide because both parts rest on the packet hit
+rate and on how much GPU time the shader forms may take.
+
+Part 2's phases come after part 1's (they build on the packets and the generations) and follow the same rules: each its
+key and in-run A/B, the PGO profile retrained before judging, FastDrawLocked's size watched:
+
+| Phase | What | Gate | Estimated gain (of today's 9.65 us) |
+|---|---|---|---|
+| 6. Dynamic fast lane, CPU form | dynamic streams off the cache, raw copies, layout-specialised converters | us a draw down; identical pixels | 4-6 % |
+| 7. Dynamic fast lane, shader form | the vertex shader unpacks; per scene where the GPU has time | GPU time within its budget | 1-3 % more |
+| 8. Targets by pass | target state at target changes | | 1-2 % |
+| 9. Fewer misses | patched packets, the session packet list, narrower keys | miss rate down | 2-4 % |
+| 10. Constants by group | the capture's ring, group binds, the shader change | game-thread samples unchanged; GPU time within budget | 3-4 % |
+
+**Confidence:** lower than part 1's. The fast lane (phase 6) is well understood (medium); the shader forms and the
+constants by group change the shader translator and the capture (low-medium), and both trade render-thread time for GPU
+time in a game whose GPU is a limit; the miss reductions depend on what the misses turn out to be (phase 0's census
+records why each miss missed).
+
 ## Lessons from earlier attempts (the user, 2026-12-07: "Review our previous failings removing emulation")
 
 What was tried before, from render-thread-plan.md's A/B table and the base's records (ultimate-fixes.md):
