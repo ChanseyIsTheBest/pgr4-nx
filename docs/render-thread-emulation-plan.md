@@ -496,11 +496,13 @@ bookkeeping around it.
   tools/tests/stream_cache_math_test.cpp), the wait RefusedRecently's window: sasrt-nx's 300-frame overlap memo for
   written streams. Each skipped look is a PagesClean of up to ~600 pages (the draw's offset to the buffer's end).
 - **`pgr4_range_changing_first` (A/B 481):** a range marked changing has no entry while the mark holds (SeenBefore makes
-  none), so it is not looked up in the memo and the stream map (an unordered_map find that missed at every such draw).
+  none), so it is not looked up in the stream map (an unordered_map find that missed at every such draw). The memo's
+  own slot is still asked first, so a range with an entry reads no sightings line it did not read before.
 - **`pgr4_whole_dynamic_buffers` (A/B 482):** the rewritten buffer's draws are bound by fetch constants that all end at
   the buffer's end. Once a stream ending there is met in its written wait (480), the draws whose streams end at the same
-  place take the ranges for 8 frames without trying the whole buffers at all (no mesh probe, no mesh object lookup, no
-  stream keys: what each of them still paid to reach its wait); then one frame the whole way, whose waits note the
+  place take the ranges for 8 frames without trying the whole buffers at all (no index buffer header read, no mesh
+  probe, no mesh object lookup, no stream keys: what each of them still paid to reach its wait); then one frame the
+  whole way, whose waits note the
   buffer again. A static draw pays a compare of its streams' fetch words against at most four ends, and only while one
   was noted in the last 8 frames.
 - **What they skip in Ryujinx** (run dyn1, 10 minutes, 14.9 M draws, mostly the menus' 3D scene; the race stands
@@ -538,6 +540,10 @@ skip that is exact and needs no shader or plume change:
 - **Constants (PushFloatConstants 6.3 %):** incremental bookkeeping of the GPU's copy of the register file; only idea 5
   removes it, a shader-translator change (constants read by group) with more uniform-buffer binds a draw.
 - **Copies of dynamic data (memcpy 4.4-8.8 %, ConvertVertices 1-3.5 %):** the floor (new bytes; see the census).
+- **Level b (recorded commands):** the commands that are the same draw to draw (pipeline, viewport, targets, layout)
+  are already not emitted when unchanged (g_bound's compares); what a draw emits is mostly what changes per draw
+  (vertex buffer addresses of dynamic data, pushed constants, the draw's counts), which replayed words cannot hold.
+  The St Petersburg window counted 5.7 commands a draw. Level b would save little and is not started.
 
 So the exact, contained skips are the ones taken (478-482); what remains is either the floor or a larger change
 (idea 5, level b) whose worth the console's A/B of 478-482 should decide first.

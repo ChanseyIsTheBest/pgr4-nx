@@ -2169,6 +2169,10 @@ CachedStream *RangeEntry(const StreamKey &key, const u8 *buffer = nullptr) {
   // its bucket and nodes, at every draw of PGR4's rewritten buffer: 432k-466k such draws a 10 s in the driven races).
   // Exact: no entry means the draw converts afresh, the general path; the one entry it could miss is a whole buffer's
   // of the very same key (a range that runs to the buffer's end), whose draw then converts afresh as well.
+  // (After the memo's own slot, which answers the ranges that have entries without the sightings' line: only the map's
+  // find is what the mark stands in for.)
+  if (StreamCache::value_type *entry = g_stream_memo.Find(key, hash))
+    return &entry->second;
   if (ChangingFirstOn() && g_range_sightings.Changing(hash)) {
     ++g_first_sightings;
     ++g_changing_first;
@@ -9125,6 +9129,21 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kWholeRepeats);
     return true;
   }
+  const u32 active_mask = ActiveStreamsMask(layout, vs);  // deadpool-nx: layout.used_mask with the key off
+  // pgr4-nx (2026-12-07, A/B 482): a stream of a buffer whose streams wait for their whole copies: the ranges, now,
+  // before the index buffer's header is read (a guest line) or anything else is looked up.
+  if (DynamicEndsLive() && DynamicBuffersOn()) {
+    for (u32 left = active_mask; left; left &= left - 1) {
+      const u32 stream = u32(std::countr_zero(left));
+      if (!layout.streams[stream].used)
+        continue;
+      const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
+      if (DynamicEndGated(FetchEnd(device.VertexFetchWord(fetch_index, 0), device.VertexFetchWord(fetch_index, 1)))) {
+        ++g_dynamic_gated;
+        return WholeMiss<void>(kWhyStreamWritten) != nullptr;
+      }
+    }
+  }
   // banjo-nx (2026-10-26, the record-time draw path's round 4, ARM): in three passes, so that the cache misses of the
   // streams and the index buffer overlap instead of following one another (the console profile: the memo slots, the
   // maps' nodes and the copies' fields were most of WholeGeometryLocked's 10 % of the render thread): the keys and the
@@ -9156,20 +9175,6 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     }
   }
   const bool have_ib = recorded_ib || ib;
-  const u32 active_mask = ActiveStreamsMask(layout, vs);  // deadpool-nx: layout.used_mask with the key off
-  // pgr4-nx (2026-12-07, A/B 482): a stream of a buffer whose streams wait for their whole copies: the ranges, now.
-  if (DynamicEndsLive() && DynamicBuffersOn()) {
-    for (u32 left = active_mask; left; left &= left - 1) {
-      const u32 stream = u32(std::countr_zero(left));
-      if (!layout.streams[stream].used)
-        continue;
-      const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
-      if (DynamicEndGated(FetchEnd(device.VertexFetchWord(fetch_index, 0), device.VertexFetchWord(fetch_index, 1)))) {
-        ++g_dynamic_gated;
-        return WholeMiss<void>(kWhyStreamWritten) != nullptr;
-      }
-    }
-  }
   // banjo-nx (2026-10-27, geometry objects): the buffers' objects' copies, when they all answer (GeometryObjectsHit).
   const int geo_ab = banjo::renut_gpu::g_ab_off_plain;
   const bool geo = res && GeometryObjectsOn(geo_ab);
