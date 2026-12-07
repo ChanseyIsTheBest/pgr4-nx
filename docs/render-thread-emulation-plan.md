@@ -190,10 +190,10 @@ changes the draw path (docs/building.md), before judging it.
 
 | Phase | What | Gate to go on | Estimated gain |
 |---|---|---|---|
-| 0. Measure (no behaviour change) | (a) a packet census: for each draw, the key as idea 1 builds it, and whether the same key was seen last frame: hit rate by scene, and the key's cost; (b) `svcSetProcessMemoryPermission` on a guest view on the console (one call, the SDK's own try); (c) the card marks' cost on the game threads (a build without them, a static scene, game-thread samples); (d) the GPU's time and headroom per scene | hit rate 80 % or more at a key cost well under 1 us | none |
-| 1. Decision packets (level a) | the key, the packet table, the translation's results reused; resource generations from today's cards | us a draw down, pixels identical | 20-30 % |
+| 0. Measure (no behaviour change) | (a) a packet census: for each draw, the key as idea 1 builds it and the table looked up without using the answer: the hit rate by scene, and the key's and lookup's real cost (us a draw, census on against off, in-run A/B); (b) `svcSetProcessMemoryPermission` on a guest view on the console (one call, the SDK's own try); (c) the card marks' cost on the game threads (a build without them, a static scene, game-thread samples); (d) the GPU's time and headroom per scene | hit rate 80 % or more at a key cost well under 1 us | none |
+| 1. Decision packets (level a) | the key, the packet table, the translation's results reused; resource generations from today's cards; the hit path small, the miss path out of line | us a draw down after a PGO retrain, pixels identical, FastDrawLocked's size checked | 20-30 % |
 | 2. Recorded commands (level b) | captured deko3d words replayed for hits; plume's bound-state record updated | stage and render thread both down | 5-10 % more |
-| 3. The MMU's generations | read-only pages, the fault handler, dynamic marking; cards kept and compared in a check build | phase 0(b) works; faults a second small; proofs gone | 6-10 % more |
+| 3. The MMU's generations | read-only pages, the fault handler, dynamic marking; cards kept and compared in a check build | phase 0(b) works; faults a second small; proofs gone; an hour's stress run on the console (races, menus, loads, saves) clean | 6-10 % more |
 | 4. A leaner hand-over | rebuilds only for misses; batched items | | 2-4 % more |
 | 5. Cards off in the generated code (console builds) | once nothing reads cards: a code generation without them | game-thread samples down | game threads: phase 0(c) says |
 | Later, only with GPU headroom | dynamic vertex data in the shader; constants in place | the GPU's time within its budget in the scenes that matter | 3-6 % each, GPU cost to set against it |
@@ -248,6 +248,52 @@ The first draft, checked against the code and the profile:
   more shader variants, in a game whose GPU is a limit.
 - **The target set by the game, not by the floor:** 30 fps needs the render thread under ~30 ms in the heaviest windows
   (about 5.9 us a draw at 5,100 draws), and the GPU under it too.
+
+## Lessons from earlier attempts (the user, 2026-12-07: "Review our previous failings removing emulation")
+
+What was tried before, from render-thread-plan.md's A/B table and the base's records (ultimate-fixes.md):
+
+| Attempt | Result | Why it failed |
+|---|---|---|
+| The 24 h task's three design changes (dirty tracking, zero-copy vertex reads, allocation pools) | none built | dirty tracking already existed (the capture's change masks); zero-copy cannot be exact (the GPU runs frames behind the game and does not see the CPU's caches); allocation was 0.7 % of the render thread |
+| Prefetching: texture memo sets (301), the draw path's switches (307), the draw trace (468), FillTextures' headers (474) | +1.9 %, +1.2 %, +3.6 %, +0.3 %: all slower, all removed | the misses are lines another core just wrote (the capture), which arrive late whatever is asked; the prefetches' own work and their wrong lines evicted useful ones from the A57's 32 KB two-way L1 (FillTextures 3.2 -> 8.2 % with the trace on) |
+| Bookkeeping to skip work: the last four render-state numbers (475), the draw trace's notes and helper (476), the call-level prototype (477) | +0.2 %, +1.9 % net, -0.1 % (and game-thread work): removed | the notes and checks cost as much as what they let the render thread skip; the call-level split could move only the 20 render-state words |
+| A helper on the idle core (476's helper) | -1.9 % alone, lost to the notes it needed | the core is not idle in a race (~96 % busy with the OS and audio), and feeding it costs the render thread |
+| Batches measured with colliding A/B numbers (300-308 against ssasr-nx's 300-341) | batches 4-7 mixed two changes in some off halves | the numbers were not checked against the base's |
+| 472 (the stage submits the kick lists) | a GPU fault, then nvservices down (the console off the network) | two threads on one deko3d queue at the present; fixed (WaitStagedKicksLocked) |
+| The base's full render-thread batch (2026-11-20d) | withdrawn: slower in N&B | replaced by a lean batch of fewer, measured items |
+| The base's accumulated build against renut-nx 1.0.2 (N&B) | 9.22 against 7.29 us a draw | features, switches and checks added to the hot path; LTO+PGO cloned FillTextures, PushFloatConstants and Replay into FastDrawLocked, which grew from 22 to 42 KB against the A57's 48 KB instruction cache (port 238: noclone) |
+| A stale PGO profile | 13 % slower (N&B, 17.7 against 20.8 fps) | functions changed since the training keep no profile |
+| This plan's first draft | 55-70 % estimated, 35-55 % after checking | it counted memcpy as removable, proposed in-frame reuse that existed, and moved work to a GPU that is a limit |
+
+What carried the gains instead: PGO+LTO (-39 % a draw in a driven Tokyo race) and a few exact structural items with no
+per-draw cost (469 the lock held across draws, 470 two-way mesh objects, 472 the stage's submits, 473 SMAA's
+framebuffers). The 24 h of render-thread code changes together came to about -6.5 % a draw.
+
+The patterns, and what they change in this plan:
+
+1. **Per-draw bookkeeping must cost less than it saves, on a tiny cache.** The A57 has a 32 KB two-way data L1 and a
+   48 KB instruction cache; FastDrawLocked alone is tens of KB. Draw packets add a key (interning changed chunks), a
+   table lookup (likely an L2 or memory miss a draw) and replayed words. So phase 0 measures the key's real cost on the
+   console (a census build that computes the key and looks it up without using it, its us a draw against off), not
+   only the hit rate; the hit path is kept small and the miss path (today's translation) out of line, and the packet
+   table sized for the L2 (2 MB, shared).
+2. **The misses are coherence misses, not distance.** Work that reads what the game thread just wrote pays the same
+   latency whatever reads it first. Packets help because a hit reads less of it (the changed chunks only), not because
+   it reads it sooner; no prefetching in this plan.
+3. **Do not move work to another thread to save it.** The game threads are off limits and full, core 3 is full; every
+   idea here removes work on the render thread itself.
+4. **The hot path grows by accretion.** Every key read in the draw path is latched once a frame (as b1 did); the
+   census code of phase 0 is compiled out of the shipped build; FastDrawLocked's size is checked after each phase
+   (the 22 -> 42 KB lesson), with noclone where LTO+PGO duplicate a function.
+5. **Concurrency changes break the console.** Idea 2's fault handler runs on any thread, possibly with locks held: before
+   any key is on by default it gets a stress run (a race of an hour, the menus, the loads and saves) on the console,
+   besides the A/B.
+6. **Measure clean.** A/B numbers from 478 checked against every user of `g_ab_off_plain`; us a draw, not fps, where the
+   game's 30 fps cap hides gains; the PGO profile trained again before judging a phase; the same drive tool and
+   scene for both halves; two runs before calling a change of under 2 % (the halves of one run differ by ~1.5 %).
+7. **Estimates are checked against the code before they are written down** (the first draft's lesson), and each phase
+   has its gate: a phase that does not pay is taken out, as 468 and 476 were.
 
 ## What this does not touch
 
