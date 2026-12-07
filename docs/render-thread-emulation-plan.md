@@ -204,8 +204,31 @@ trained again after each step that changes the draw path (docs/building.md), bef
 
 Phases 1-2 are the core and come first: they need nothing from the others and carry half the gain. Phase 3 is the
 riskiest (the kernel's permissions) and is decided by phase 0(b). Phases 4-5 change the shader translator, so they share
-one shader-cache restart. Each phase is its own commit series with its A/B, and each is universal: it lives in the
-renderer and the SDK, not in PGR4's code, so any XDK D3D game on this base gets it.
+one shader-cache restart. Each phase is its own commit series with its A/B. All of it lives in the renderer, the shader
+translator and the SDK, not in PGR4's code; how far that makes it universal is the next section.
+
+## How universal
+
+The code is universal: nothing in it names PGR4. What a game gets from it is not the same everywhere.
+
+| Idea | Runs for | What the gain depends on | Where it does less, or nothing |
+|---|---|---|---|
+| 1. Draw packets | every game on Renut | how much the game's draw stream repeats: in-frame (runs of draws changing only constants) and across frames (the same scene drawn again) | UI-heavy scenes: Katamari's draws change nearly every field group (87-88 %, katamari-notes.md), so in-frame packets rarely hit there, though across frames they can; games whose draws come from recorded command buffers (N&B) need the packets in that replay path too; the PC build has no `dkCmdBufCallList` (Vulkan's secondary command buffers would be its equivalent) |
+| 2. The MMU's generations | console builds of every game | how the game lays out what it writes: vertex data sharing 4 KB pages with game state faults for nothing and turns dynamic | Ryujinx does not deliver data aborts to homebrew (sdk/src/core/guest_memory_switch.cpp), so the cards (or hashing) stay as the fallback there, and the "cards off" code generation (phase 6) is for console-only builds; builds already without store cards (`BANJO_GEN_STORE_CARDS` off, which hash instead: usf4-nx's 11.3 GB hashed every 10 s before port 476) gain more |
+| 3. Constants in place | every game on Renut | how many constants a draw reads, and the GPU's headroom | GPU-bound games: the indirection costs GPU time they do not have (keep it behind its key) |
+| 4. Dynamic vertex data in the shader | every game on Renut, format by format | how much of the game's geometry is rewritten each frame | formats not yet done in the shader keep the CPU path; GPU-bound games, as in 3 |
+| 5. A leaner hand-over | every game on Renut | the draw count | none |
+
+- **Which games gain most:** render-thread-bound games with thousands of draws and steady scenes: racing games,
+  open cities (PGR3, PGR4, Blur). A game limited by its game threads or its GPU gets a cheaper render thread but little
+  more fps, except through idea 2's game-thread side.
+- **Which ports it does not reach:** ports drawing through a renderer of their own instead of Renut's D3D emulation
+  (Mass Effect's native renderer, app/src/me/masseffect), and the PC build's backend for ideas 1-2 until it has its own
+  versions.
+- **Where it belongs:** in the base (renut-ultimate), so every port on it takes it with a sync; built and measured here
+  first, then handed to the base, as the base's process asks.
+- **Phase 0 per game:** the coherence census and the card-mark cost are the per-game numbers; they decide, game by game,
+  which keys to turn on.
 
 ## Rules kept
 
@@ -213,7 +236,8 @@ renderer and the SDK, not in PGR4's code, so any XDK D3D game on this base gets 
   CPU path it replaces. Pixel-identical unless the user decides otherwise.
 - **No new game-thread work:** the capture writes what it writes today (idea 3 changes where, not how much); idea 2
   can take work off the game threads.
-- **Universal:** nothing PGR4-specific; the A/B keys default on only after the measurements say so.
+- **Universal code, measured per game:** nothing PGR4-specific; each idea behind its own key, on by default only where
+  the measurements say so (section "How universal").
 
 ## What this does not touch
 
