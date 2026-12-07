@@ -973,6 +973,10 @@ struct Bound {
   bool blend_constant_set = false;
   // pgr4-nx (2026-12-08, A/B 502): the sample mask SetSampleMaskLocked last recorded on this list (UINT32_MAX: none).
   uint32_t sample_mask = UINT32_MAX;
+  // pgr4-nx (2026-12-08, A/B 504): the memexport buffer the fast path last bound on this list (storage slot 14, which
+  // nothing else binds) and its address then (null: not known; the full path's binds clear it).
+  const plume::RenderBuffer *memexport = nullptr;
+  uint64_t memexport_address = 0;
   // rr6-nx (2026-11-03, rr6_depth_bias): the device words SetDrawDepthBias last set.
   bool depth_bias_set = false;
   u32 depth_bias_scale = 0, depth_bias_offset = 0, depth_bias_float24 = 0;
@@ -16928,7 +16932,14 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     memexport_address = memexport->getDeviceAddress();
   }
   SetShared(sc, sc.memexport_address, memexport_address);
-  banjo::renut_gpu::record::BindMemExport(cmd, memexport);
+  // pgr4-nx (2026-12-08, A/B 504): recorded only when it is another buffer (or address) on the list: the stage's plume
+  // left the same binding out (Deko3DBindMemExport compares slot 14's extents), but the render thread recorded it, and
+  // the stage decoded and prefetched it, at every draw.
+  if (memexport != g_bound.memexport || memexport_address != g_bound.memexport_address || ab == 504) {
+    banjo::renut_gpu::record::BindMemExport(cmd, memexport);
+    g_bound.memexport = memexport;
+    g_bound.memexport_address = memexport_address;
+  }
   PushSharedConstants(cmd, sc);
   if (steady_on) [[unlikely]]
     steady_sub[8] += SteadyTicks() - steady_sub_t8;
@@ -21276,8 +21287,10 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
                      call.tessellation, false);
 #if defined(PLUME_DEKO3D)
   // banjo-nx (deko3d renderer): the deko3d shaders write memexport through a binding of the buffer itself.
-  if (memexport && IsDeko3D())
+  if (memexport && IsDeko3D()) {
     banjo::renut_gpu::record::BindMemExport(s.command_list, memexport);
+    g_bound.memexport = nullptr;  // pgr4-nx (A/B 504): the fast path binds again at its next draw
+  }
 #endif
   UploadAllocation sc_alloc;
   if (pushed) {

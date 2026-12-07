@@ -814,6 +814,11 @@ emulation (no inlining or layout work: PGO and LTO do that).
 - **A/B 503:** TexelStepKnown at scale code 0 (most textures) is the slot's size test alone; kept per slot as a byte
   beside its sizes (set where they are) instead of a call into the video state for them at every texture word the
   spec answers make or compare (SsasrTexelStepWords 0.6-0.8 % of the thread). Ryujinx ts1 clean; console e26
-  **-0.5 % a draw** (73 cycles, spread 0.98); the run 12.88 us a draw, 32.4 ms a frame, 27.7 fps. e9 14.65 us a draw (37.2 ms a
+  **-0.5 % a draw** (73 cycles, spread 0.98); the run 12.88 us a draw, 32.4 ms a frame, 27.7 fps.
+- **A/B 504:** the memexport buffer's binding (storage slot 14, which nothing else binds) recorded only when it changes
+  on the list, as 502 for the sample mask: the stage's plume compared slot 14's extents and left it out, after the
+  render thread recorded it and the stage decoded and prefetched it at every draw (~6.5 proxy commands a draw, 4.3-4.8M
+  a 10 s). Ryujinx me1 clean; console e27 **-0.9 % a draw** (73 cycles, spread 1.31). With it, DeviceForDraw reads its
+  diagnostics' switches once a call (one was read per chunk). e9 14.65 us a draw (37.2 ms a
   frame), e11 14.01 (36.1), e12b 13.88 (38.4), e17 14.26 (35.9); before the overlay e2 12.5 (32.6). The steps since
   489 are within the runs' spread; the overlay itself costs ~12 %.

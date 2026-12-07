@@ -1661,6 +1661,12 @@ void ClearPending(d3d::Device *device, u32 device_va) {
 
 // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas), on the render thread: the device a queued draw reads.
 const u8 *DeviceForDraw(const DrawCapture &capture) {
+  // pgr4-nx (2026-12-08): the diagnostics' switches (fixed at start) read once a call, not one call each (in the chunks'
+  // loop, the word census's) at every draw.
+  struct Switches {
+    bool word_census, material_key, material_classes;
+  };
+  static const Switches sw{WordCensusOn(), MaterialKeyOn(), MaterialClassesOn()};
   if (capture.snapshot == SnapshotKind::Whole) {
     // banjo-nx (2026-10-28, per-draw night, A/B 62): a number of its own, every chunk and field changed (as a replay's
     // first draw): the fast path may take it after the draw before it. The chain's own number stays (its next delta
@@ -1683,11 +1689,11 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.fields = kFieldsAll;
     if (ImmediatePacketKeysOn())  // pgr4-nx (2026-12-07): every packet chunk again
       RebuildImmediatePacketKey(g_delta_device);
-    if (MaterialKeyOn()) {  // pgr4-nx (2026-12-07, pgr4_material_census): every material chunk again
+    if (sw.material_key) {  // pgr4-nx (2026-12-07, pgr4_material_census): every material chunk again
       RebuildMaterialKey(g_delta_device);
       MaterialCensusNote(g_material_key.state);
     }
-    if (MaterialClassesOn()) [[unlikely]]  // pgr4-nx (2026-12-07, pgr4_material_classes): a frame's first draw
+    if (sw.material_classes) [[unlikely]]  // pgr4-nx (2026-12-07, pgr4_material_classes): a frame's first draw
       MaterialClassesNote(g_delta_device, nullptr);
   } else {
     const u8 *from = capture.state.data();
@@ -1705,6 +1711,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the fields of the words that changed, before each chunk is
     // copied over the device copy (which is the chain's previous draw's device when consecutive).
     const bool word_fields = consecutive && ChainWordFieldsOn();
+    const bool word_census = consecutive && sw.word_census;
     u32 changed_fields = 0;
     for (u32 word = 0; word < 2; ++word) {
       for (uint64_t bits = h.chunks[word]; bits; bits &= bits - 1) {
@@ -1712,7 +1719,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         const u32 size = DeltaChunkSize(i);
         if (word_fields)
           changed_fields |= ChunkChangedFields(i, g_delta_device + DeltaChunkOffset(i), from);
-        if (consecutive && WordCensusOn()) [[unlikely]]
+        if (word_census) [[unlikely]]
           WordCensusChunk(i, g_delta_device + DeltaChunkOffset(i), from);  // pgr4-nx (diagnostics)
         // Whole chunks as a fixed-size copy, which stays inline.
         if (size == kDeltaUnitBytes)
@@ -1724,7 +1731,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         from += size;
       }
     }
-    if (consecutive && WordCensusOn()) [[unlikely]] {
+    if (consecutive && sw.word_census) [[unlikely]] {
       std::lock_guard lock(g_word_census_mutex);
       ++g_word_census_deltas;
     }
@@ -1740,14 +1747,14 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     // consecutive or not) into the packet key. Not in the A/B off half's test: the key stays the device's either way.
     if (g_immediate_key.valid && ImmediatePacketKeysOn())
       UpdateImmediatePacketKey(g_delta_device, h.chunks);
-    if (MaterialKeyOn()) {  // pgr4-nx (2026-12-07, pgr4_material_census)
+    if (sw.material_key) {  // pgr4-nx (2026-12-07, pgr4_material_census)
       if (g_material_key.valid)
         UpdateMaterialKey(g_delta_device, h.chunks);
       else
         RebuildMaterialKey(g_delta_device);
       MaterialCensusNote(g_material_key.state);
     }
-    if (MaterialClassesOn()) [[unlikely]]  // pgr4-nx (2026-12-07, pgr4_material_classes)
+    if (sw.material_classes) [[unlikely]]  // pgr4-nx (2026-12-07, pgr4_material_classes)
       MaterialClassesNote(g_delta_device, h.chunks);
     for (const auto [dirty, base] : {std::pair{h.vs, kDeltaVertexF}, std::pair{h.ps, kDeltaPixelF}}) {
       ForEachGroupRun(dirty, [&](u32 first, u32 count) {

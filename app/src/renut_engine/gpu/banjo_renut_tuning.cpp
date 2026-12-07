@@ -1371,6 +1371,7 @@ const char *AbName(int target) {
   case 501: return "the texture memo sets prefetched only for slots their last answer does not hold";
   case 502: return "the sample mask recorded only when it changes on the list";
   case 503: return "the texel step words' size test at scale code 0 kept with the slots' sizes";
+  case 504: return "the memexport buffer's binding recorded only when it changes on the list";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
