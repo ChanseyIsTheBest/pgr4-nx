@@ -334,6 +334,9 @@ struct ChainHint {
   // banjo-nx (2026-10-28, host packets): the replayed op's packet key (its whole device state and the call's primitive
   // kind; guest/command_buffers.cpp PacketKeyOf), 0 when it has none (an immediate draw, keys off).
   uint64_t packet_key = 0;
+  // pgr4-nx (2026-12-07, diagnostics: pgr4_material_classes with pgr4_steady_census): the material key without the clip
+  // planes and targets changed at this draw, and was met in the last four frames (a per-material pool's hit).
+  bool census_material_changed = false, census_material_met = false;
 };
 // banjo-nx (2026-10-28, host packets): a packet's first lines asked for (the replay, an op ahead); and every packet
 // dropped (a shader or declaration record or a host shader went: render/draw.cpp g_packet_epoch).

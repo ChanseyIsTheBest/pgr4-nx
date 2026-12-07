@@ -731,3 +731,29 @@ emulation (no inlining or layout work: PGO and LTO do that).
   v2 (run e15) splits the bools field and counts up to 3 frames back; the bind census (pgr4_bind_census) asks whether
   the binds' textures come back by header, fetch words or data; the spec census (pgr4_spec_census) why the spec
   answers are made again (shaders, targets, the slot dims epoch, words).
+- **Run e15 is void:** the censuses slowed the menus (~21 fps) and nav_tokyo.sh's fixed waits picked another car and
+  never started the race; every line was the Time Attack menu. Census builds now use nav_tokyo_slow.sh (waits x1.8),
+  and a run counts once its texture slots jump to race levels (~15k to 100k+ a 10 s "slot's last").
+- **The censuses in the race (run e16, ~22 fps with them on):**
+  - Materials: ~629 changes a frame (~22 % of the draws). Met again within four frames: every field 34 %; without the
+    clip planes 67 %; **without the clip planes and the targets 98.4 %** (74.7 % from the frame before). PGR4 writes
+    clip plane words it never enables (no user clip plane draw logged), and its target words differ from one frame to
+    the next. A per-material pool keyed without those two would find nearly every material again.
+  - Spec answers: made again ~90k a 10 s: other shaders ~28k, **other words read ~60k, 95 % of them the bound fetch
+    words alone** (one shader pair, meshes of other strides, offsets or slots); the slot dims epoch under 350.
+  - Binds: ~14k a 10 s with the 8k memo (e11, 4k: ~34k): 494 halved them, which its in-run A/B could not show (each
+    switch of the set mapping emptied the memo for both halves). ~11k still found no entry, 86-93 % of them a
+    texture and fetch bound this frame or the one before: crowded sets.
+- **`pgr4_spec_bound_only` (A/B 495):** when only the bound fetch words differ from the kept answers' (every other
+  word they read the same, the texel step words included), only FetchSpecWords is made again; SasrtSpecWordsOf, the
+  plain fetches and the clip bit read none of those words and are kept. g_spec_gen moves, so the key compares again.
+- **`pgr4_texture_memo_4way` (A/B 496):** the memo's 8,192 entries as 2,048 sets of four by a 64-bit mix, the oldest
+  frame's way the victim; the fast path prefetches the set's four compared lines instead of looking the entry up.
+- **Ryujinx sb1 (495 and 496 in-run, every verify on):** 0 differences in ~220-270k draws checked a 10 s; the spec
+  answers' verify never differed (495 made the fetch answers alone 15-22k times a 10 s).
+- **Console e17_ab495 (64 cycles, 496 on throughout):** 495 +0.1 % a draw (spread 1.57): the remake it saves is cheaper
+  than the census's timers made it look. Left on (exact, verified). Binds with 496: 6-8k a 10 s (e16's two ways
+  ~14k, e11's 4,096 entries ~34k), "another entry" 2-3k.
+- **Run to run (the overlay on, driven Tokyo, run_stats.py from the drive's start):** e9 14.65 us a draw (37.2 ms a
+  frame), e11 14.01 (36.1), e12b 13.88 (38.4), e17 14.26 (35.9); before the overlay e2 12.5 (32.6). The steps since
+  489 are within the runs' spread; the overlay itself costs ~12 %.

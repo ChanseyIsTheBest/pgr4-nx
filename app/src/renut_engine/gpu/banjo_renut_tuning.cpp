@@ -1362,6 +1362,8 @@ const char *AbName(int target) {
   case 492: return "a texture fill's slots with the last fill's inputs kept, the others filled (pgr4_texture_slots_kept)";
   case 493: return "the page serials read by 16-page groups' newest where older than the proof (pgr4_page_serial_groups)";
   case 494: return "the texture slot memo with 8,192 entries, 4,096 sets of two (pgr4_texture_memo_8k)";
+  case 495: return "only the fetch spec answers made again when only the bound fetch words moved (pgr4_spec_bound_only)";
+  case 496: return "the texture slot memo as 2,048 sets of four (pgr4_texture_memo_4way)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

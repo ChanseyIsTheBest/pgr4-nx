@@ -1237,9 +1237,15 @@ void MaterialClassesNote(const u8 *device, const uint64_t *changed) {
     for (u32 f = 0; f < kClassFields; ++f)
       if (kClassVariants[v] & (1u << f))
         key ^= m.field_key[f];
+    constexpr u32 kPoolVariant = 14;  // "-clip-targets": a per-material pool's key
+    static_assert(kClassVariants[kPoolVariant] == (kClassBase & ~kFieldTargets));
+    if (v == kPoolVariant)
+      g_chain_hint.census_material_changed = g_chain_hint.census_material_met = false;
     if (key == m.last[v])
       continue;
     m.last[v] = key;
+    if (v == kPoolVariant)
+      g_chain_hint.census_material_changed = true;
     m.changes[v].store(m.changes[v].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     MaterialClasses::Entry *t = m.table[v];
     const u32 home = u32((key * 0x9E3779B97F4A7C15ull) >> 52) & (kClassTable - 1);
@@ -1255,6 +1261,8 @@ void MaterialClassesNote(const u8 *device, const uint64_t *changed) {
         free_slot = &e;
     }
     if (hit) {
+      if (v == kPoolVariant)
+        g_chain_hint.census_material_met = true;
       auto &count = m.met[v][std::min<u32>(m.frame - hit->frame, kClassAges - 1)];
       count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
       hit->frame = m.frame;
