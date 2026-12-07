@@ -523,6 +523,32 @@ bookkeeping around it.
   the floor of dynamic data. What could go is the bookkeeping around it, which 480-482 take. The console's driven race
   is still to be counted (the game may write its buffer otherwise while driving).
 
+### Fields marked changed by a neighbour in their chunk (A/B 483, 484; exact, on by default)
+
+The chain marks a field changed when any 64-byte chunk of it changed, and two chunks mix a field that rarely changes
+with words that change at nearly every draw, so the fast path made answers again that had not changed:
+- **`pgr4_texture_slot_chunks` (A/B 483):** texture slots 24-25's chunk (device 0x6C0-0x6FF) also holds the first
+  vertex fetch constants (0x6F0-); PGR4's rewritten buffer moves its fetch constant at every draw, so each such draw
+  filled its textures again (FillTextures, 5.5-5.9 % of the render thread); and slots 0-1's texture words share their
+  chunk (0x30C0-0x30FF) with the stream sources and strides, new at every change of vertex buffer. Now the texture
+  fields count only when a chunk of a slot the draw samples changed (a table of each slot's fetch-constant and
+  texture-word chunks, made at compile time), and then only when the sampled slots' bytes (24 fetch bytes and the
+  texture word each) differ from those the last fill read (kept with it); otherwise the kept path proves each sampled
+  slot's guest header, as for a draw whose texture fields did not change at all. Ryujinx's menus (vf4, chunks alone):
+  ~5 % of the draws; the driven race should show many more.
+- **`pgr4_fast_target_words` (A/B 484):** the target words' chunk (0x3080-0x30BF) also holds the index buffer word
+  and the first stream words, new at nearly every draw, so the fast path gathered its targets again and made the
+  answers that hang on them again (render-state number, bools, viewport, BindTargets' test) at nearly every draw. The
+  full path's targets reuse already compared the five words themselves (banjo-nx 2026-10-26: "the first emulator
+  check reused 6-10 % of the targets"); the fast path now does too, against the words its kept targets were taken
+  with. Under the fast-draw verify, targets kept this way are compared with a fresh gather.
+- **`pgr4_chain_word_fields` (A/B 485), the general form:** at the replay (queued.cpp DeviceForDraw) each changed
+  chunk's new bytes are compared with the device copy's before they are copied over it, and only the fields of the
+  words that differ are marked (a compile-time table of each chunk's words by field). That narrows every mixed chunk
+  at once, for every consumer of the chain's fields (the fast path and DrawStateLocked's reuses), at a 16-word compare
+  a changed chunk (1.5 a draw). 483 still narrows within a field (by sampled slot) and 484 is then mostly redundant;
+  the console's A/B says whether to keep them.
+
 ### What is left, read against the code (2026-12-07 afternoon)
 
 Before the console's numbers, each remaining area of the Tokyo profile (b20, everyday build) was read line by line for a

@@ -1351,6 +1351,9 @@ const char *AbName(int target) {
   case 480: return "a whole stream written at every look not read again for its wait (pgr4_whole_written_backoff)";
   case 481: return "a range marked changing drawn without looking for its entry (pgr4_range_changing_first)";
   case 482: return "draws of a buffer whose streams wait not tried whole (pgr4_whole_dynamic_buffers)";
+  case 483: return "textures filled again only for a change in a sampled slot's chunks (pgr4_texture_slot_chunks)";
+  case 484: return "the fast draw's targets taken again only when the target words changed (pgr4_fast_target_words)";
+  case 485: return "the chain's changed fields from the changed words, not chunks (pgr4_chain_word_fields)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

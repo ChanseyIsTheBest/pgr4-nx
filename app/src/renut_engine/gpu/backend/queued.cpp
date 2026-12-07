@@ -765,6 +765,78 @@ constexpr u32 DeltaChunkSize(u32 i) {
                               : std::min(kDeltaUnitBytes, kDeltaTailBytes - (i - kDeltaHeadChunks) * kDeltaUnitBytes);
 }
 
+// pgr4-nx (2026-12-07, the emulation plan's part 2; pgr4_chain_word_fields, A/B 485): the chain's changed fields from
+// the words that changed, not from their chunks. ChainFields gives a chunk's every field when any of its 16 words
+// changed, and several chunks mix a field that rarely changes with words that change at nearly every draw: the index
+// buffer word with the target words (0x3080-0x30BF), the stream words with texture slots 0-1's words (0x30C0-0x30FF),
+// the first vertex fetch constants with texture slots 24-25 (0x6C0-0x6FF). The fast draw then made again what those
+// fields feed (the targets and what hangs on them, the textures). Here each changed chunk's new bytes are compared with
+// the device copy's before they are copied over it (both at hand), and only the fields of the words that differ are
+// marked. Exact: a field is its device bytes (draw.h FieldOfOffset), and the fields are what changed since the chain's
+// previous draw, which the device copy is. The changed chunks (ChainHint::changed) stay as they were.
+REXCVAR_DEFINE_BOOL(pgr4_chain_word_fields, true, "PGR4/Enhancements",
+                    "Renut's renderer (banjo_renut_snapshot_deltas): a delta's changed device fields found from the "
+                    "words that changed, not from every field of a changed 64-byte chunk. Exact. false: by chunk")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kChunkFieldParts = 6;
+struct ChunkFieldParts {
+  u32 n = 0;
+  uint16_t mask[kChunkFieldParts] = {};  // the chunk's words of each field
+  u32 field[kChunkFieldParts] = {};
+};
+struct ChunkFieldTable {
+  ChunkFieldParts c[kDeltaChunks];
+  bool fits = true;
+};
+constexpr ChunkFieldTable MakeChunkFieldTable() {
+  ChunkFieldTable t{};
+  for (u32 c = 0; c < kDeltaChunks; ++c) {
+    const u32 at = DeltaChunkOffset(c), words = DeltaChunkSize(c) / 4;
+    ChunkFieldParts &p = t.c[c];
+    for (u32 w = 0; w < words; ++w) {
+      const u32 f = FieldOfOffset(at + 4 * w);
+      if (!f)
+        continue;
+      u32 k = 0;
+      while (k < p.n && p.field[k] != f)
+        ++k;
+      if (k == p.n) {
+        if (p.n == kChunkFieldParts) {
+          t.fits = false;
+          continue;
+        }
+        p.field[p.n++] = f;
+      }
+      p.mask[k] |= uint16_t(1u << w);
+    }
+  }
+  return t;
+}
+constexpr ChunkFieldTable kChunkFieldTable = MakeChunkFieldTable();
+static_assert(kChunkFieldTable.fits, "a chain chunk holds more fields than kChunkFieldParts");
+// The fields of chunk 'c' whose words differ between 'old' and 'now' (its DeltaChunkSize bytes).
+[[gnu::always_inline]] inline u32 ChunkChangedFields(u32 c, const u8 *old, const u8 *now) {
+  const u32 words = DeltaChunkSize(c) / 4;
+  u32 diff = 0;
+  for (u32 w = 0; w < words; ++w) {
+    u32 a, b;
+    std::memcpy(&a, old + 4 * w, 4);
+    std::memcpy(&b, now + 4 * w, 4);
+    diff |= u32(a != b) << w;
+  }
+  const ChunkFieldParts &p = kChunkFieldTable.c[c];
+  u32 fields = 0;
+  for (u32 k = 0; k < p.n; ++k)
+    if (diff & p.mask[k])
+      fields |= p.field[k];
+  return fields;
+}
+std::atomic<uint64_t> g_word_fields_deltas{0}, g_word_fields_narrowed{0};  // the 10 s line's
+bool ChainWordFieldsOn() {
+  static const bool on = REXCVAR_GET(pgr4_chain_word_fields);
+  return on && banjo::renut_gpu::g_ab_off_plain != 485;  // A/B 485
+}
+
 // pgr4-nx (2026-12-07, the emulation plan's part 1; pgr4_immediate_packet_keys): the host packets' key for the delta
 // chain's draws. A packet (render/draw.cpp HostPacket) keeps a draw's derived answers (the shaders' records, host shaders
 // and cache entries, the declaration and strides, the targets, the depth-only answer and texture mask, the bools and
@@ -1248,10 +1320,16 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.fields = consecutive ? ChainFields(h.chunks) : kFieldsAll;  // banjo-nx (2026-10-26)
     g_chain_vs_dirty |= h.vs;
     g_chain_ps_dirty |= h.ps;
+    // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the fields of the words that changed, before each chunk is
+    // copied over the device copy (which is the chain's previous draw's device when consecutive).
+    const bool word_fields = consecutive && ChainWordFieldsOn();
+    u32 changed_fields = 0;
     for (u32 word = 0; word < 2; ++word) {
       for (uint64_t bits = h.chunks[word]; bits; bits &= bits - 1) {
         const u32 i = word * 64 + u32(std::countr_zero(bits));
         const u32 size = DeltaChunkSize(i);
+        if (word_fields)
+          changed_fields |= ChunkChangedFields(i, g_delta_device + DeltaChunkOffset(i), from);
         // Whole chunks as a fixed-size copy, which stays inline.
         if (size == kDeltaUnitBytes)
           std::memcpy(g_delta_device + DeltaChunkOffset(i), from, kDeltaUnitBytes);
@@ -1261,6 +1339,14 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
           std::memcpy(g_delta_device + DeltaChunkOffset(i), from, size);
         from += size;
       }
+    }
+    if (word_fields) {
+      // (One writer: plain loads and stores, no read-modify-write a draw; the 10 s line may lose a count to a reset.)
+      g_word_fields_deltas.store(g_word_fields_deltas.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      if (changed_fields != g_chain_hint.fields)
+        g_word_fields_narrowed.store(g_word_fields_narrowed.load(std::memory_order_relaxed) + 1,
+                                     std::memory_order_relaxed);
+      g_chain_hint.fields = changed_fields;
     }
     // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): the chunks this delta changed (its own list: the device copy's,
     // consecutive or not) into the packet key. Not in the A/B off half's test: the key stays the device's either way.
@@ -2819,6 +2905,10 @@ std::string SnapshotDeltaReport() {
     line += fmt::format("; Begin*Vertices deltas in the chain (banjo_renut_deferred_chain), {} draws of another device "
                         "made whole while one waited", cross);
   line += DrawerCensus();  // blur-nx (2026-11-13, M-31)
+  // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the deltas whose fields the words narrowed.
+  if (const uint64_t wd = g_word_fields_deltas.exchange(0, std::memory_order_relaxed))
+    line += fmt::format("; fields by changed words (pgr4_chain_word_fields) {} deltas, {} with fewer fields than their "
+                        "chunks", wd, g_word_fields_narrowed.exchange(0, std::memory_order_relaxed));
   // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): the kept packet keys checked against a full recompute.
   if (const uint64_t checked = g_immediate_key_checked.exchange(0, std::memory_order_relaxed))
     line += fmt::format("; packet keys kept a delta at a time checked {}, differ {}", checked,

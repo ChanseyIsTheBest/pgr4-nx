@@ -14286,6 +14286,17 @@ struct FastState {
   bool declaration_from_va = false;  // the device's declaration (not the shader's own), kept while kFieldDecl is not set
   Targets targets;
   uint64_t surface_epoch = 0;
+  // pgr4-nx (2026-12-07, pgr4_fast_target_words, A/B 484): the device's target words (the four render targets and the
+  // depth target, device bytes kDeviceOffsetRenderTargets.., as stored) the kept targets were taken with; not valid
+  // after a draw of DrawStateLocked's own.
+  u32 target_words[d3d::kMaxRenderTargets + 1] = {};
+  bool target_words_valid = false;
+  // pgr4-nx (2026-12-07, pgr4_texture_slot_chunks, A/B 483): the device bytes of the slots the last fill sampled (their
+  // fetch constants and texture words, as stored), and those slots.
+  u8 tex_fetch_bytes[d3d::kTextureFetchSlots][24] = {};
+  u32 tex_word_bytes[d3d::kTextureFetchSlots] = {};
+  u32 tex_bytes_mask = 0;
+  bool tex_bytes_valid = false;
   uint64_t sasrt_write_seq = 0;  // sasrt-nx (2026-10-29): g_surface_write_seq after the last draw (the EDRAM depth restore)
   ViewportState viewport;
   size_t viewport_tiles = 0;
@@ -15001,6 +15012,79 @@ void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &devic
 #endif
 }
 
+// pgr4-nx (2026-12-07, the user's part 2; pgr4_texture_slot_chunks, A/B 483): the texture fields (the fetch constants
+// and the texture words) for the slots the draw samples only. The chain marks a field changed when any 64-byte chunk of
+// it changed, and texture slots 24-25's chunk (device 0x6C0-0x6FF) also holds the first vertex fetch constants
+// (0x6F0-): PGR4's rewritten buffer moves its fetch constant at every draw, so every such draw (55-63 % of a driven
+// race) filled its textures again (FillTextures, 5.5-5.9 % of the render thread) though no slot it samples changed. With
+// none of the sampled slots' chunks changed, the draw takes the kept path, which proves each sampled slot's guest
+// header as it does for a draw whose texture fields did not change at all. Exact: FillTextures reads, of the device,
+// only the sampled slots' fetch constants and texture words (SlotTextureVa), and the rest of its inputs keep their own
+// tests (the texture mask, the targets, the epochs and the frame, the headers).
+REXCVAR_DEFINE_BOOL(pgr4_texture_slot_chunks, true, "PGR4/Enhancements",
+                    "Renut's renderer: a draw's textures are filled again only when a chunk of a slot it samples "
+                    "changed, not any texture fetch constant or texture word (PGR4's vertex fetch constant shares a "
+                    "chunk with texture slots 24-25 and changed at most draws). Exact. false: any change, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct TexSlotChunkTable {
+  ChainMask m[d3d::kTextureFetchSlots];
+};
+constexpr u32 kTextureFetchDeviceOffset = 1152;  // 0x480: m_Constants.TextureFetch, 24 bytes a slot
+static_assert(FieldsOfRange(kTextureFetchDeviceOffset, 24 * d3d::kTextureFetchSlots) == kFieldFetch);
+constexpr TexSlotChunkTable MakeTexSlotChunkTable() {
+  TexSlotChunkTable t{};
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    const ChainMask a = ChainMaskOf(kTextureFetchDeviceOffset + 24 * r, kTextureFetchDeviceOffset + 24 * r + 23);
+    const ChainMask b = ChainMaskOf(d3d::kDeviceOffsetTextures + 4 * r, d3d::kDeviceOffsetTextures + 4 * r + 3);
+    t.m[r].m[0] = a.m[0] | b.m[0];
+    t.m[r].m[1] = a.m[1] | b.m[1];
+  }
+  return t;
+}
+inline constexpr TexSlotChunkTable kTexSlotChunks = MakeTexSlotChunkTable();
+uint64_t g_tex_fields_narrowed = 0;  // the 10 s line's: draws whose texture fields changed in no slot they sample
+inline bool TexSlotChunksOn() {
+  static const bool on = REXCVAR_GET(pgr4_texture_slot_chunks);
+  return on && banjo::renut_gpu::g_ab_off_plain != 483;  // A/B 483
+}
+uint64_t g_tex_fields_by_bytes = 0;  // the 10 s line's: of those, found by the slots' bytes (their chunks changed)
+// After a fill of the fast path: the sampled slots' device bytes, for the next draws' compare (A/B 483). Slots 24-25's
+// fetch chunk holds the vertex fetch constants and slots 0-1's texture words share theirs with the stream words, so a
+// changed chunk is then asked byte by byte.
+inline void KeepTextureBytes(FastState &f, const u8 *device_state, u32 texture_mask) {
+  const u32 mask = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    std::memcpy(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r, 24);
+    std::memcpy(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4);
+  }
+  f.tex_bytes_mask = mask;
+  f.tex_bytes_valid = true;
+}
+// Whether the slots of 'mask' hold the bytes kept at the last fill.
+inline bool TextureBytesSame(const FastState &f, const u8 *device_state, u32 mask) {
+  if (!f.tex_bytes_valid || (mask & ~f.tex_bytes_mask) != 0)
+    return false;
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    if (std::memcmp(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r, 24) != 0 ||
+        std::memcmp(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4) != 0)
+      return false;
+  }
+  return true;
+}
+// pgr4-nx (2026-12-07, the user's part 2; pgr4_fast_target_words, A/B 484): see FastDrawLocked's targets_changed.
+REXCVAR_DEFINE_BOOL(pgr4_fast_target_words, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast draw takes its render targets again only when the five target words "
+                    "changed, not their 64-byte chunk (which also holds the index buffer and stream words, new at "
+                    "nearly every draw), as the full path's targets reuse already did. Exact. false: the chunk")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_target_words_same = 0;  // the 10 s line's: draws whose target chunk changed and words did not
+inline bool FastTargetWordsOn() {
+  static const bool on = REXCVAR_GET(pgr4_fast_target_words);
+  return on && banjo::renut_gpu::g_ab_off_plain != 484;  // A/B 484
+}
+
 // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): under banjo_renut_fast_draw_verify, a host packet's shaders and
 // targets against the lookups they stand for (the bools, alpha test and viewport are made again under the verify, and
 // the render-state words are checked by the pipeline key's compare at the end; the shaders and targets were trusted).
@@ -15022,7 +15106,8 @@ uint64_t g_packet_verify_checked = 0, g_packet_verify_differ = 0;  // the 10 s l
   }
 }
 [[gnu::noinline, gnu::cold]] void VerifyPacketTargets(const GuestDevice &device, const Targets &kept,
-                                                      const ShaderRecord *vs, const ShaderRecord *ps) {
+                                                      const ShaderRecord *vs, const ShaderRecord *ps,
+                                                      const char *whose = "a host packet's") {
   ++g_packet_verify_checked;
   Targets fresh;
   bool same = GatherTargets(device, fresh);
@@ -15043,9 +15128,9 @@ uint64_t g_packet_verify_checked = 0, g_packet_verify_differ = 0;  // the 10 s l
     ++g_packet_verify_differ;
     static uint32_t logged = 0;
     if (logged++ < 8)
-      RGPU_WARN("banjo_renut_fast_draw_verify: a host packet's targets differ from the device's ({} colour targets "
+      RGPU_WARN("banjo_renut_fast_draw_verify: {} targets differ from the device's ({} colour targets "
                 "kept, {} now; depth {} / {})",
-                kept.color_count, fresh.color_count, static_cast<const void *>(kept.depth),
+                whose, kept.color_count, fresh.color_count, static_cast<const void *>(kept.depth),
                 static_cast<const void *>(fresh.depth));
   }
 }
@@ -15083,7 +15168,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool point = call.primitive == kPointList;
   if (call.tessellation || (point && !PointFastDrawOn()))
     return FastMiss(kFastCall);
-  const u32 fields = chain.fields | FastForceFields();  // culdcept-nx: banjo_renut_diag_fast_force
+  const u32 forced_fields = FastForceFields();  // (pgr4-nx: kept apart, so 483 and 484 narrow no forced field)
+  const u32 fields = chain.fields | forced_fields;  // culdcept-nx: banjo_renut_diag_fast_force
   // banjo-nx (2026-10-28, per-draw night): the predication is one of the viewport's inputs below (the viewport is all
   // that reads it); A/B 61's off half sends the draw the full way as before.
   if ((fields & kFieldPredication) && ab == 61)
@@ -15096,7 +15182,21 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // and the target word stays; the surface epoch moves only once something looks the new header up: Angry Birds
   // Trilogy's re-pointed heap header, Blur's stack headers, port 174's "wrong view"), and after a smaller depth target
   // was kept when the depth control may have changed (as after a drop).
-  const bool targets_changed = (fields & kFieldTargets) || f.surface_epoch != SurfaceEpochLocked() ||
+  // pgr4-nx (2026-12-07, pgr4_fast_target_words, A/B 484): kFieldTargets only when the five target words differ from
+  // the ones the kept targets were taken with, as DrawStateLocked's targets reuse compares them (banjo-nx 2026-10-26):
+  // their chunk also holds the index buffer word and the first stream words, which change at nearly every draw, so the
+  // fast path gathered its targets again (and made its render-state, bools and viewport answers again, and asked
+  // BindTargets' test) at nearly every draw. The same words: the same as a draw whose chunk did not change at all; the
+  // targets' other inputs keep their own tests below (the surface epoch, the destination headers, the depth drop).
+  bool target_field = (fields & kFieldTargets) != 0;
+  bool targets_kept_by_words = false;
+  if (target_field && !(forced_fields & kFieldTargets) && f.target_words_valid && FastTargetWordsOn() &&
+      std::memcmp(device_state + d3d::kDeviceOffsetRenderTargets, f.target_words, sizeof(f.target_words)) == 0) {
+    target_field = false;
+    targets_kept_by_words = true;
+    ++g_target_words_same;
+  }
+  const bool targets_changed = target_field || f.surface_epoch != SurfaceEpochLocked() ||
                                ((fields & kFieldDest) && TargetHeadersMovedLocked(device_state, f.targets)) ||
                                ((f.targets.depth_dropped || f.targets.depth_kept_smaller) &&
                                 (fields & kFieldViewPackets)) ||
@@ -15113,6 +15213,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const GuestDevice device(device_state);
   if (!device.valid())
     return FastMiss(kFastNoState);
+  // pgr4-nx (2026-12-07, A/B 484): under the verify, targets kept by their words against a gather.
+  if (verify && targets_kept_by_words && !targets_changed) [[unlikely]]
+    VerifyPacketTargets(device, f.targets, f.vs, f.ps, "the targets kept by their words (pgr4_fast_target_words):");
   // pgr4-nx (2026-12-05, pgr4_ib_header_prefetch / A/B 465): the index buffer's header in guest memory, which
   // WholeGeometryTry reads (its byte swaps 8 % of that function's console samples) after the shaders, the targets and the
   // texture words: fetched now, while those run.
@@ -15377,7 +15480,28 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   FastFetches fetch_storage;
   TextureFetch *const fetches = fetch_storage.f;
   // (A texture slot from 26 on is read through the vertex fetch constants' words.)
-  const bool textures_inputs = (fields & (kFieldFetch | kFieldTexWords)) ||
+  // pgr4-nx (2026-12-07, A/B 483): the texture fields only when a chunk of a sampled slot changed (the chain's own
+  // marks: a forced field is left as it is).
+  const u32 tex_field_bits = fields & (kFieldFetch | kFieldTexWords);
+  bool tex_fields = tex_field_bits != 0;
+  if (tex_fields && (tex_field_bits & forced_fields) == 0 && TexSlotChunksOn()) {
+    const u32 sampled = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+    uint64_t m0 = 0, m1 = 0;
+    for (u32 bits = sampled; bits; bits &= bits - 1) {
+      const ChainMask &m = kTexSlotChunks.m[std::countr_zero(bits)];
+      m0 |= m.m[0];
+      m1 |= m.m[1];
+    }
+    if (((chain.changed[0] & m0) | (chain.changed[1] & m1)) == 0) {
+      tex_fields = false;  // no chunk of a sampled slot changed since the draw before
+      ++g_tex_fields_narrowed;
+    } else if (TextureBytesSame(f, device_state, sampled)) {
+      tex_fields = false;  // their chunks changed, their bytes are the last fill's
+      ++g_tex_fields_narrowed;
+      ++g_tex_fields_by_bytes;
+    }
+  }
+  const bool textures_inputs = tex_fields ||
                                ((fields & kFieldVertexFetch) && (texture_mask >> d3d::kTextureFetchSlots)) ||
                                entries_changed || depth_only != f.depth_only ||
                                targets_changed ||
@@ -15528,6 +15652,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (skip_textures) {
     f.textures_valid = true;
     f.texture_mask = 0;
+    KeepTextureBytes(f, device_state, 0);  // pgr4-nx (A/B 483)
     f.texture_frame = TextureFrameLocked();
     f.texture_epoch = g_texture_epoch;
     f.depth_epoch = g_depth_epoch;
@@ -15553,6 +15678,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         f.textures_valid = false;
     }
     f.texture_mask = texture_mask;
+    KeepTextureBytes(f, device_state, texture_mask);  // pgr4-nx (A/B 483): the bytes this fill read
     f.texture_frame = TextureFrameLocked();
     f.texture_epoch = g_texture_epoch;
     f.depth_epoch = g_depth_epoch;
@@ -16316,6 +16442,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (targets_changed) {
     f.targets = targets;
     f.surface_epoch = SurfaceEpochLocked();
+    std::memcpy(f.target_words, device_state + d3d::kDeviceOffsetRenderTargets, sizeof(f.target_words));  // A/B 484
+    f.target_words_valid = true;
   }
   f.vs = vs;
   f.ps = device_ps;
@@ -16421,6 +16549,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
     f.draw_texture_mask = texture_mask;  // the draw's own (after its depth-only answer)
   }
   f.targets = targets;
+  f.target_words_valid = false;  // pgr4-nx (A/B 484): taken again at the next fast draw's gather
   f.surface_epoch = SurfaceEpochLocked();
   f.sasrt_write_seq = g_surface_write_seq;  // sasrt-nx (2026-10-29): the EDRAM depth restore (FastDrawLocked)
   f.viewport = viewport;
@@ -16429,6 +16558,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   f.depth_only = depth_only;
   f.alpha_test_func = alpha_test_func;
   f.textures_valid = false;  // the next draw fills its slots (the words and transitions are DrawStateLocked's)
+  f.tex_bytes_valid = false;  // pgr4-nx (A/B 483): kept again at that fill
   f.texture_mask = texture_mask;
   (void)fetches;
   f.key = key;
@@ -16802,6 +16932,12 @@ std::string FastDrawReport() {
                                          std::exchange(g_packet_verify_checked, 0),
                                          std::exchange(g_packet_verify_differ, 0))
                            : std::string());
+  // pgr4-nx (2026-12-07, A/B 483)
+  out += fmt::format(" textures kept with their texture fields changed in no slot sampled {} ({} by the slots' bytes; "
+                     "pgr4_texture_slot_chunks), targets kept with their chunk changed and their words not {} "
+                     "(pgr4_fast_target_words),",
+                     std::exchange(g_tex_fields_narrowed, 0), std::exchange(g_tex_fields_by_bytes, 0),
+                     std::exchange(g_target_words_same, 0));
   // banjo-nx (2026-11-21): the spec answers kept (A/B 172)
   out += fmt::format(" spec answers kept {} of {} ({} by their words){},", g_spec_kept + g_spec_by_words,
                      g_spec_kept + g_spec_by_words + g_spec_made, g_spec_by_words,
