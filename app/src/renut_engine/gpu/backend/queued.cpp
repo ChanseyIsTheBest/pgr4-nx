@@ -10,6 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#if defined(__aarch64__)
+#include <arm_neon.h>  // pgr4-nx (2026-12-08, A/B 517)
+#endif
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -814,9 +817,8 @@ constexpr ChunkFieldTable MakeChunkFieldTable() {
 }
 constexpr ChunkFieldTable kChunkFieldTable = MakeChunkFieldTable();
 static_assert(kChunkFieldTable.fits, "a chain chunk holds more fields than kChunkFieldParts");
-// The fields of chunk 'c' whose words differ between 'old' and 'now' (its DeltaChunkSize bytes).
-[[gnu::always_inline]] inline u32 ChunkChangedFields(u32 c, const u8 *old, const u8 *now) {
-  const u32 words = DeltaChunkSize(c) / 4;
+// The words of a chunk's 'words' that differ between 'old' and 'now', a bit each (word w: bit w).
+[[gnu::always_inline]] inline u32 ChunkWordsDiffer(u32 words, const u8 *old, const u8 *now) {
   u32 diff = 0;
   for (u32 w = 0; w < words; ++w) {
     u32 a, b;
@@ -824,6 +826,49 @@ static_assert(kChunkFieldTable.fits, "a chain chunk holds more fields than kChun
     std::memcpy(&b, now + 4 * w, 4);
     diff |= u32(a != b) << w;
   }
+  return diff;
+}
+// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_chunk_words_neon, A/B 517): a whole chunk's 16 words compared as four
+// vectors, their equal lanes narrowed to bytes and weighted into the mask (ChunkChangedFields' scalar loop was ~1.8 %
+// of the render thread in e37: 16 loads, compares and shifts a changed chunk). The same mask.
+REXCVAR_DEFINE_BOOL(pgr4_chunk_words_neon, true, "PGR4/Enhancements",
+                    "Renut's renderer (pgr4_chain_word_fields): a whole changed chunk's 16 words compared in vectors. "
+                    "The same mask. In-run A/B 517")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool ChunkWordsNeonOn() {
+  static const bool on = REXCVAR_GET(pgr4_chunk_words_neon);
+  return on && banjo::renut_gpu::g_ab_off_plain != 517;
+}
+#if defined(__aarch64__)
+[[gnu::always_inline]] inline u32 ChunkWordsDiffer16(const u8 *old, const u8 *now) {
+  const auto *o = reinterpret_cast<const uint32_t *>(old);
+  const auto *n = reinterpret_cast<const uint32_t *>(now);
+  const uint32x4_t e0 = vceqq_u32(vld1q_u32(o), vld1q_u32(n));
+  const uint32x4_t e1 = vceqq_u32(vld1q_u32(o + 4), vld1q_u32(n + 4));
+  const uint32x4_t e2 = vceqq_u32(vld1q_u32(o + 8), vld1q_u32(n + 8));
+  const uint32x4_t e3 = vceqq_u32(vld1q_u32(o + 12), vld1q_u32(n + 12));
+  // Each word's lane, 0xFF when equal, in word order: bytes 0-7 words 0-7, bytes 8-15 words 8-15.
+  const uint8x16_t eq = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(e0), vmovn_u32(e1))),
+                                    vmovn_u16(vcombine_u16(vmovn_u32(e2), vmovn_u32(e3))));
+  static const uint8_t kWeights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t ne = vandq_u8(vmvnq_u8(eq), vld1q_u8(kWeights));
+  return u32(vaddv_u8(vget_low_u8(ne))) | u32(vaddv_u8(vget_high_u8(ne))) << 8;
+}
+#endif
+// The fields of chunk 'c' whose words differ between 'old' and 'now' (its DeltaChunkSize bytes).
+[[gnu::always_inline]] inline u32 ChunkChangedFields(u32 c, const u8 *old, const u8 *now) {
+  const u32 words = DeltaChunkSize(c) / 4;
+#if defined(__aarch64__)
+  const u32 diff = words == 16 && ChunkWordsNeonOn() ? ChunkWordsDiffer16(old, now) : ChunkWordsDiffer(words, old, now);
+  if (words == 16 && DeltasVerifyOn()) [[unlikely]] {  // (the scalar compare's mask, under the deltas' verify)
+    static uint32_t logged = 0;
+    const u32 scalar = ChunkWordsDiffer(words, old, now);
+    if (diff != scalar && logged++ < 8)
+      RGPU_WARN("[renut] pgr4_chunk_words_neon: chunk {} mask {:04X}, the scalar compare's {:04X}", c, diff, scalar);
+  }
+#else
+  const u32 diff = ChunkWordsDiffer(words, old, now);
+#endif
   const ChunkFieldParts &p = kChunkFieldTable.c[c];
   u32 fields = 0;
   for (u32 k = 0; k < p.n; ++k)

@@ -410,6 +410,9 @@ constexpr size_t kRingRun = 256;
 // to this many microseconds (a YIELD between looks) before it sleeps: a push in that time is taken without the kernel's
 // sleep and wake (svcWaitForAddress / svcSignalToAddress, tens of microseconds each way). 0: sleep at once, as before.
 // It spends the render thread's core while it looks; measure it (tools/ab_halves.py) before keeping it.
+// pgr4-nx (2026-12-08): the ring's backlog as the render thread starts a run of items: summed, counted, the most
+// (written on the render thread, read by the 10 s line: a count may be lost to a reset).
+uint64_t g_backlog_sum = 0, g_backlog_runs = 0, g_backlog_max = 0;
 void RunRing() {
   static const bool batch_clock = REXCVAR_GET(banjo_renut_batch_clock);
   static const bool prefetch = REXCVAR_GET(banjo_renut_prefetch_next);
@@ -466,6 +469,13 @@ void RunRing() {
     const Clock::time_point start = Clock::now();
     if (batch_clock)
       g_item_start = start;
+    // pgr4-nx (2026-12-08): the items queued ahead of the render thread as a run starts (LateInputReport's line).
+    {
+      const uint64_t ahead = g_enqueue.load(std::memory_order_relaxed) - pos;
+      g_backlog_sum += ahead;
+      ++g_backlog_runs;
+      g_backlog_max = std::max(g_backlog_max, ahead);
+    }
     size_t n = 0;
     Clock::time_point item_start = start;
     // pgr4-nx (2026-12-05, the user's 24 h render-thread task; pgr4_render_hold_state_lock, A/B 469): State().mutex
@@ -1491,10 +1501,16 @@ void InstallLateInput() {
 std::string LateInputReport() {
   const uint64_t frames = g_delay_frames.exchange(0, std::memory_order_relaxed);
   const uint64_t total = g_delay_total_us.exchange(0, std::memory_order_relaxed);
-  return frames ? fmt::format("late input: the first controller read of a frame delayed {:.1f} ms on average ({} "
-                              "frames)",
-                              double(total) / 1000.0 / double(frames), frames)
-                : std::string("late input: no delay");
+  // pgr4-nx (2026-12-08): the ring's backlog (items queued ahead of the render thread as it starts a run).
+  const uint64_t runs = std::exchange(g_backlog_runs, 0), sum = std::exchange(g_backlog_sum, 0),
+                 most = std::exchange(g_backlog_max, 0);
+  const std::string backlog = fmt::format("; ring backlog at a run's start: {:.0f} items on average, {} at most ({} runs)",
+                                          runs ? double(sum) / double(runs) : 0.0, most, runs);
+  return (frames ? fmt::format("late input: the first controller read of a frame delayed {:.1f} ms on average ({} "
+                               "frames)",
+                               double(total) / 1000.0 / double(frames), frames)
+                 : std::string("late input: no delay")) +
+         backlog;
 }
 
 uint64_t QueueFrame(std::function<void()> work) {

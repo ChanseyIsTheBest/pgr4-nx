@@ -1384,6 +1384,7 @@ const char *AbName(int target) {
   case 514: return "the user clip plane kept while its words are (pgr4_clip_plane_kept)";
   case 515: return "a fetch copy inside a queued one read there before the copies' table (pgr4_fetch_contained_first)";
   case 516: return "FillTextures' prefetch pass left out after the fast path's own (pgr4_fill_first_pass_skip)";
+  case 517: return "a changed chunk's 16 words compared in vectors (pgr4_chunk_words_neon)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

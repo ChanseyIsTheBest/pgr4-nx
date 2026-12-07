@@ -896,7 +896,25 @@ emulation (no inlining or layout work: PGO and LTO do that).
 - **514 and 515 on the console (run e40, both on in both halves):** 452k clip planes kept a 10 s; 58-78k fetch copies
   a 10 s read inside a queued copy before the copies' table (515 never fires in Ryujinx, whose race car stands still).
   Ryujinx e39v (514) and e40v (514-516): 259-297k draws verified a window, 0 differ, the kept planes the device's, no
-  card verify find.
+  card verify find. Console e42, 515 alone (73 cycles): **-0.8 % a draw** (-0.10 us, spread 1.11: under one standard
+  error), kept. (The contained offsets now answer 44-85k copies a 10 s, ~7k before: the table's cheap "queued since
+  the last flush" answer came first for most, so the ~2.4 MB card proofs were rarer than thought.)
+- **The census with the card proofs timed (run e41_steady, a 10 s of the race):** 858k card proofs (PagesClean) of
+  21 pages on average at 0.37 us, 319 ms in all; 340k mesh reproofs (a mesh object's parts proven again for a new
+  kick interval, 62 % of the mesh draws) at 1.11 us, 377 ms; 174k texture content checks proven by the cards at
+  2.83 us a slot, of which the card proof is ~0.7 us: the rest is the check's own path on the cold texture record
+  (its fields over four lines) and the slot's.
+- **`pgr4_chunk_words_neon` (A/B 517):** a changed 64-byte chunk's 16 words compared as four vectors, the equal lanes
+  narrowed and weighted into the mask (485's ChunkChangedFields loop, ~1.8 % of the render thread in e37: sixteen
+  loads, compares and shifts a chunk). The same mask; under the deltas verify both are made and compared (Ryujinx
+  e42v: 271-274k draws verified a window, 0 differ, no mask differs). Console e43 (71 cycles): **-1.3 % a draw**
+  (-0.16 us, spread 0.93: ~1.5 standard errors), 12.14 against 12.30 us.
+- **The texture record's check line:** the fields a tiled texture's content check reads and writes moved together on
+  one 64-byte line, the lock serial and the layout (which every memo answer's transitions read) on the next: they were
+  spread over four. A layout change, no switch. Ryujinx e43v: 289-291k draws verified a window, 0 differ.
+- **The ring's backlog (a statistic, the 10 s [latency] line):** the items queued ahead of the render thread as it
+  starts a run, to tell how long a draw's capture waits between the game thread writing it and the render thread
+  reading it (the ring holds 16,384 items: a capture written thousands of draws ahead is out of the L2 by then).
 - **The stage's commands by kind (pgr4_proxy_op_census, run e28, the race, ~760k draws a 10 s):** float constant pushes
   1.24-1.35M (1.7 a draw), DrawIndexed 757-819k, SetVertexBuffers 740-791k (each mesh's copies are another binding),
   shared constant pushes 623-661k and their line notes 280-306k, SetPipeline 157-167k, SetIndexBuffer 84-97k (the

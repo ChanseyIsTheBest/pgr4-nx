@@ -73,7 +73,6 @@ struct HostTexture {
   plume::RenderFormat host_format = plume::RenderFormat::UNKNOWN;
   uint32_t alloc_width = 0;   // host texture size (block-aligned for BC, scaled)
   uint32_t alloc_height = 0;
-  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
   uint32_t slot = UINT32_MAX;  // bindless texture slot
   bool render_target = false;  // created as a color target (resolve destination)
   // What 'view' was made with: the view and the fetch constant swizzle it
@@ -90,23 +89,34 @@ struct HostTexture {
   };
   std::vector<SwizzleView> swizzle_views;
 
-  bool gpu_written = false;     // content comes from a Resolve, not guest memory
-  // banjo-nx (2026-10-19, render-thread proposal 1, banjo_renut_store_cards): the last content check's hash and the
-  // card interval it was taken in (a check while no page of the texture was written since reuses it), and the
-  // interval its last deferred upload read the guest bytes in (a dynamic texture is not uploaded again while none
-  // was written since).
-  uint64_t last_hash = 0;
+  // pgr4-nx (2026-12-08, the 16.5 ms goal): what a tiled texture's content check reads and writes at the texture's
+  // first use in a frame (RefreshBindingLocked, CheckedHash, ExtentClean, LockedSinceCheck: ~174k a 10 s in PGR4's
+  // race), on one line, and on the next the lock serial and the layout (which every memo answer's transitions read):
+  // they were spread over four lines, a miss each. The same fields, moved.
+  // gpu_written: content comes from a Resolve, not guest memory. sample_known / sample_pages / sample_sizes: what
+  // SampleHash / ContentHash read (the base level's and the mip chain's first page and extent in bytes, fixed by desc,
+  // worked out at the first check). used_frame: the last frame it was bound or resolved into
+  // (EvictIdleTexturesLocked). banjo-nx (2026-10-19, render-thread proposal 1, banjo_renut_store_cards): last_hash and
+  // hash_interval, the last content check's hash and the card interval it was taken in (a check while no page of the
+  // texture was written since reuses it).
+  alignas(64) bool gpu_written = false;
+  bool uploaded = false;
+  bool sample_known = false;
+  uint32_t sample_pages[2] = {};
+  uint32_t sample_sizes[2] = {};
+  uint64_t checked_frame = 0;
+  uint64_t used_frame = 0;
   uint64_t hash_interval = UINT64_MAX;
-  uint64_t read_interval = UINT64_MAX;
+  uint64_t last_hash = 0;
+  uint64_t content_hash = 0;
   uint64_t lock_seen = 0;  // port 407: the CPU lock serial its last check saw (LockedSinceCheck)
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
+  // The interval its last deferred upload read the guest bytes in (a dynamic texture is not uploaded again while none
+  // was written since).
+  uint64_t read_interval = UINT64_MAX;
   uint64_t lock_whole_hash = 0;   // port 447: the whole hash at its last check after a lock (renut_lock_check_kept)
   bool lock_whole_known = false;  // port 447: lock_whole_hash taken
   uint64_t trace_frame = UINT64_MAX;  // banjo-nx: banjo_renut_diag_resolve_trace's frame
-  bool uploaded = false;
-  uint64_t content_hash = 0;
-  uint64_t checked_frame = 0;
-  // The last frame it was bound or resolved into (EvictIdleTexturesLocked).
-  uint64_t used_frame = 0;
   // Linear (CPU-written) textures, see BindTextureLocked:
   bool unlocked = false;       // D3D::UnlockResource since the last check
   uint64_t unlock_frame = 0;   // frame of the last unlock
@@ -119,11 +129,6 @@ struct HostTexture {
   uint32_t steady_checks = 0;
   bool linear_steady = false;
   uint64_t steady_sample_hash = 0;
-  // What SampleHash / ContentHash read: the base level's and the mip chain's
-  // first page and extent in bytes, fixed by desc, worked out at the first check.
-  bool sample_known = false;
-  uint32_t sample_pages[2] = {};
-  uint32_t sample_sizes[2] = {};
   // pgr4-nx (2026-12-08, A/B 513): its place in the content checks' order of frame 'check_order_frame'
   // (render/textures.cpp CheckAheadStep).
   uint32_t check_order = 0;
