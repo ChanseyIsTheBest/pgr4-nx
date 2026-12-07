@@ -819,6 +819,29 @@ emulation (no inlining or layout work: PGO and LTO do that).
   on the list, as 502 for the sample mask: the stage's plume compared slot 14's extents and left it out, after the
   render thread recorded it and the stage decoded and prefetched it at every draw (~6.5 proxy commands a draw, 4.3-4.8M
   a 10 s). Ryujinx me1 clean; console e27 **-0.9 % a draw** (73 cycles, spread 1.31). With it, DeviceForDraw reads its
-  diagnostics' switches once a call (one was read per chunk). e9 14.65 us a draw (37.2 ms a
-  frame), e11 14.01 (36.1), e12b 13.88 (38.4), e17 14.26 (35.9); before the overlay e2 12.5 (32.6). The steps since
-  489 are within the runs' spread; the overlay itself costs ~12 %.
+  diagnostics' switches once a call (one was read per chunk).
+- **The steady census again (run e28_steady, all of the above on):** steady draws 6.6 us, the others 20.3 us. The
+  largest cases a 10 s: fills answered by the frame's content check 93k at 4.8 us, fetch data uploaded 70k at 4.4,
+  fills with a bind 6.3k at 47 (now rare, nearly all new textures and their uploads), memo fills 82k at 3.3, spec
+  made 51k at 3.1, kept by their words 133k at 0.8 (1.4 before 498).
+- **`pgr4_fetch_pool_skip_contained` (A/B 505):** a draw with a fetch copy inside one queued this kick does not try the
+  fetch cache: the rewritten buffer's draws each started at another offset, so each was a new cache entry that emptied
+  the one before and read the cards of its ~2.4 MB to find it written. Ryujinx fc1 clean; console e29 **-0.6 % a draw**
+  (73 cycles, spread 1.24), ~26-77k draws a 10 s.
+- **A/B 506:** FillTextures' first pass looked each slot's memo entry up (four cold entries with 496) only to prefetch
+  its transition target (~22 % of FillTextures' samples in e28); with four ways it now asks for the set's lines and
+  the second pass looks the entry up. Ryujinx ft1 clean (304,228 draws verified, 0 differ); console e30 **-1.7 % a
+  draw** (71 cycles, spread 1.32), 12.75 against 12.97 us.
+- **The stage's commands by kind (pgr4_proxy_op_census, run e28, the race, ~760k draws a 10 s):** float constant pushes
+  1.24-1.35M (1.7 a draw), DrawIndexed 757-819k, SetVertexBuffers 740-791k (each mesh's copies are another binding),
+  shared constant pushes 623-661k and their line notes 280-306k, SetPipeline 157-167k, SetIndexBuffer 84-97k (the
+  pool chunk's binding kept, A/B 38), fetch data binds 73-88k: ~5.7 commands a draw, nearly all of them the draw's
+  own data now.
+- **Run to run (the overlay on, driven Tokyo, run_stats.py from the drive's start):** e9 14.65 us a draw (37.2 ms a
+  frame), e11 14.01 (36.1), e12b 13.88 (38.4), e17 14.26 (35.9), e22 14.36 (37.1), e23 13.84 (34.9), e25 13.13 (34.6),
+  e26 12.88 (32.4), e27 13.23 (33.8), e28 13.29 (35.2); before the overlay e2 12.5 (32.6). The overlay itself costs ~12 %.
+- **Where it stands (2026-12-08 ~03:30):** the in-run A/B steps kept since the evening add up to ~10 % (498 -0.5,
+  499 -2.6, 500 -2.4, 501 -1.6, 502 -0.7, 503 -0.5, 504 -0.9; 494/496 the binds from ~34k to ~6-8k a 10 s), the runs
+  from ~14.3 to ~13.0 us a draw with the overlay on. 16.5 ms a frame is ~6.3 us a draw at ~2,600 draws: still about
+  twice away. What is left is mostly memory latency (the lookups' and proofs' cache misses, the hand-over's cross-core
+  lines), not work that is done twice; the exact skips left are 0.5-2.5 % each.

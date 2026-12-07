@@ -1332,6 +1332,16 @@ uint64_t g_contained_draws = 0, g_contained_bytes = 0;  // the 10 s line's
   static const bool on = REXCVAR_GET(pgr4_fetch_copy_contained);
   return on && banjo::renut_gpu::g_ab_off_plain != 464;  // A/B 464
 }
+REXCVAR_DEFINE_BOOL(pgr4_fetch_pool_skip_contained, true, "PGR4/Enhancements",
+                    "Renut's renderer, deko3d: a draw whose vertex fetch data lies inside a copy queued since the last "
+                    "kick does not try the fetch cache (a new entry a draw, whose whole range's cards were read to find "
+                    "it written). Exact. false: tried, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool FetchPoolSkipContainedOn() {
+  static const bool on = REXCVAR_GET(pgr4_fetch_pool_skip_contained);
+  return on && FetchContainedOn() && banjo::renut_gpu::g_ab_off_plain != 505;  // A/B 505
+}
+uint64_t g_fetch_pool_skipped = 0;  // the 10 s line's
 
 ContainedCopy &ContainedFor(const u8 *src, u32 size) {
   const uintptr_t end = reinterpret_cast<uintptr_t>(src) + size;
@@ -6935,6 +6945,13 @@ u32 FetchByBaseHeader(const TextureFetch &fetch) {
     const SlotLast &last = g_slot_last[r];
     if (persistent && last.valid && last.va == va && SameBytes<24>(last.device, fetches[r].dword))
       continue;  // banjo-nx (2026-10-26): answered by the slot's last (most likely)
+    // pgr4-nx (2026-12-08, A/B 506): with four ways, the set's compared lines asked for, not the entry looked up: the
+    // lookup read up to four cold entries at once, for the sake of a prefetch of its transition target (~22 % of
+    // FillTextures' samples in e28); the loop below looks the entry up when the lines are there.
+    if (TextureMemo4WayOn() && banjo::renut_gpu::g_ab_off_plain != 506) {
+      PrefetchTextureMemoSet4(va, fetches[r]);
+      continue;
+    }
     const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
     if (m.va == va && m.fx.transition[0])
       __builtin_prefetch(&m.fx.transition[0]->layout);
@@ -10444,7 +10461,23 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // the chunk is the draw's fetch data and the slots count from its start. Not for a draw with Draw*UP data in a fetch
   // or a fetch of no bytes (the ring's slot for it points at the draw's other copies; the pool's would not).
   g_fetch_from_pool = false;
-  if (shared && copy_count && FetchCacheOn(banjo::renut_gpu::g_ab_off_plain)) {
+  // pgr4-nx (2026-12-08, pgr4_fetch_pool_skip_contained, A/B 505): a draw with a copy inside one queued this kick (its
+  // bytes read at the kick, written this frame: PGR4's rewritten buffer, a fetch constant a draw from its own offset to
+  // the buffer's end) does not try the fetch cache. Each such draw's range was a new cache entry (another start), so it
+  // emptied the entry another range had and read the cards of its ~2.4 MB to find it written (WholeRangeHeld): the
+  // e28 census's "fetch data uploaded" ~70k a 10 s at ~4.4 us. The copies come from the queued one below, as without
+  // the cache. Exact: both read the guest bytes the GPU is meant to.
+  bool in_queued_copy = false;
+  if (shared && copy_count && FetchPoolSkipContainedOn()) {
+    const plume::RenderBuffer *chunk_now = Video::UploadsLocked().CurrentBuffer();
+    for (u32 i = 0; i < copy_count && !in_queued_copy; ++i) {
+      const Copy &c = copies[i];
+      in_queued_copy = c.size && !(c.index == up_fetch_index && call.up_vertices) &&
+                       FetchContainedOffset(c.src, c.size, chunk_now) != UINT32_MAX;
+    }
+    g_fetch_pool_skipped += in_queued_copy;
+  }
+  if (shared && copy_count && !in_queued_copy && FetchCacheOn(banjo::renut_gpu::g_ab_off_plain)) {
     u32 offsets[32];
     uint64_t base = 0, chunk_bytes = 0;
     u8 *chunk_cpu = nullptr;
@@ -22503,6 +22536,7 @@ std::string WholeBuffersReport() {
                      "spec answers taken from the earlier states' {} (pgr4_spec_keeps, A/B 491); only the fetch answers "
                      "made again {} (pgr4_spec_bound_only, A/B 495); fetch uploads not counted as spec writes {} "
                      "(pgr4_spec_lines_narrow, A/B 498); fetch sections skipped {} (pgr4_fetch_none_kept, A/B 500); "
+                     "fetch cache not tried for a queued copy's range {} (A/B 505); "
                      "texture slots kept at a "
                      "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ)",
                      std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
@@ -22512,6 +22546,7 @@ std::string WholeBuffersReport() {
                      std::exchange(g_key_spec_kept, 0), g_key_spec_verify_differ,
                      std::exchange(g_spec_from_keeps, 0), std::exchange(g_spec_bound_only, 0),
                      std::exchange(g_spec_lines_exempted, 0), std::exchange(g_fetch_none_kept, 0),
+                     std::exchange(g_fetch_pool_skipped, 0),
                      std::exchange(g_tex_slots_kept, 0),
                      std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ) +
          SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();

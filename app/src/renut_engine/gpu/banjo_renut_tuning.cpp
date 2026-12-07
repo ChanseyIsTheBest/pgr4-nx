@@ -1372,6 +1372,8 @@ const char *AbName(int target) {
   case 502: return "the sample mask recorded only when it changes on the list";
   case 503: return "the texel step words' size test at scale code 0 kept with the slots' sizes";
   case 504: return "the memexport buffer's binding recorded only when it changes on the list";
+  case 505: return "the fetch cache not tried for a range inside a copy queued this kick (pgr4_fetch_pool_skip_contained)";
+  case 506: return "FillTextures' first pass prefetches the memo sets instead of looking the entries up";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
