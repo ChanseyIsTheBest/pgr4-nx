@@ -548,6 +548,12 @@ with words that change at nearly every draw, so the fast path made answers again
   at once, for every consumer of the chain's fields (the fast path and DrawStateLocked's reuses), at a 16-word compare
   a changed chunk (1.5 a draw). 483 still narrows within a field (by sampled slot) and 484 is then mostly redundant;
   the console's A/B says whether to keep them.
+- **Tried and not taken: `banjo_renut_deferred_chain` for PGR4.** The Begin*Vertices draws (St Petersburg: 45k a 10 s,
+  5.5 % of the draws) are whole device copies outside the chain, so they and the chain's next draw get every field
+  marked. PGR4 draws on one device from one thread, the case the option's hang (N&B: two devices, two threads) did not
+  cover, so it was tried (Ryujinx run dc1, the snapshot-deltas verify on): the rebuilt device differed from the device
+  at +12191 (0x2F9F, the private tail: 02 rebuilt, 01 at the capture) on delta draws. Not exact: it stays off. 483 and
+  484 still narrow those draws' textures and targets by their bytes.
 
 ### What is left, read against the code (2026-12-07 afternoon)
 

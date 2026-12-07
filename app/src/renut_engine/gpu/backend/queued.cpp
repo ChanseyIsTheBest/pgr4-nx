@@ -832,6 +832,50 @@ static_assert(kChunkFieldTable.fits, "a chain chunk holds more fields than kChun
   return fields;
 }
 std::atomic<uint64_t> g_word_fields_deltas{0}, g_word_fields_narrowed{0};  // the 10 s line's
+// pgr4-nx (2026-12-07, pgr4_word_census, off): how often each device word outside the float constants changed from a
+// chain draw to the next (a changed chunk's words compared as pgr4_chain_word_fields does), the 10 s line's most changed
+// ones with their offset and field bits: what still marks fields at most draws. Diagnostics only.
+REXCVAR_DEFINE_BOOL(pgr4_word_census, false, "PGR4/Diagnostics",
+                    "Renut's renderer (banjo_renut_snapshot_deltas): a 10 s census of the device words that changed from "
+                    "one chain draw to the next (outside the float constants), the most changed with their offset and "
+                    "field. Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool WordCensusOn() {
+  static const bool on = REXCVAR_GET(pgr4_word_census);
+  return on;
+}
+std::mutex g_word_census_mutex;  // the render thread counts, the 10 s line reads
+uint32_t g_word_census[kDeltaChunks][16] = {};
+uint64_t g_word_census_deltas = 0;
+[[gnu::noinline, gnu::cold]] void WordCensusChunk(u32 c, const u8 *old, const u8 *now) {
+  std::lock_guard lock(g_word_census_mutex);
+  const u32 words = DeltaChunkSize(c) / 4;
+  for (u32 w = 0; w < words; ++w)
+    if (std::memcmp(old + 4 * w, now + 4 * w, 4) != 0)
+      ++g_word_census[c][w];
+}
+std::string WordCensusReport() {
+  if (!WordCensusOn())
+    return {};
+  std::lock_guard lock(g_word_census_mutex);
+  if (!g_word_census_deltas)
+    return {};
+  std::vector<std::pair<uint32_t, u32>> top;  // count, chunk * 16 + word
+  for (u32 c = 0; c < kDeltaChunks; ++c)
+    for (u32 w = 0; w < 16; ++w)
+      if (g_word_census[c][w])
+        top.emplace_back(g_word_census[c][w], c * 16 + w);
+  std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+  std::string out = fmt::format("; word census (pgr4_word_census), {} deltas, most changed words:", g_word_census_deltas);
+  for (size_t i = 0; i < top.size() && i < 24; ++i) {
+    const u32 c = top[i].second / 16, w = top[i].second % 16, at = DeltaChunkOffset(c) + 4 * w;
+    out += fmt::format(" +{:04X} (fields {:X}) {:.1f} %{}", at, FieldOfOffset(at),
+                       100.0 * double(top[i].first) / double(g_word_census_deltas), i + 1 < top.size() && i < 23 ? "," : "");
+  }
+  std::memset(g_word_census, 0, sizeof(g_word_census));
+  g_word_census_deltas = 0;
+  return out;
+}
 bool ChainWordFieldsOn() {
   static const bool on = REXCVAR_GET(pgr4_chain_word_fields);
   return on && banjo::renut_gpu::g_ab_off_plain != 485;  // A/B 485
@@ -1330,6 +1374,8 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         const u32 size = DeltaChunkSize(i);
         if (word_fields)
           changed_fields |= ChunkChangedFields(i, g_delta_device + DeltaChunkOffset(i), from);
+        if (consecutive && WordCensusOn()) [[unlikely]]
+          WordCensusChunk(i, g_delta_device + DeltaChunkOffset(i), from);  // pgr4-nx (diagnostics)
         // Whole chunks as a fixed-size copy, which stays inline.
         if (size == kDeltaUnitBytes)
           std::memcpy(g_delta_device + DeltaChunkOffset(i), from, kDeltaUnitBytes);
@@ -1339,6 +1385,10 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
           std::memcpy(g_delta_device + DeltaChunkOffset(i), from, size);
         from += size;
       }
+    }
+    if (consecutive && WordCensusOn()) [[unlikely]] {
+      std::lock_guard lock(g_word_census_mutex);
+      ++g_word_census_deltas;
     }
     if (word_fields) {
       // (One writer: plain loads and stores, no read-modify-write a draw; the 10 s line may lose a count to a reset.)
@@ -2905,6 +2955,7 @@ std::string SnapshotDeltaReport() {
     line += fmt::format("; Begin*Vertices deltas in the chain (banjo_renut_deferred_chain), {} draws of another device "
                         "made whole while one waited", cross);
   line += DrawerCensus();  // blur-nx (2026-11-13, M-31)
+  line += WordCensusReport();  // pgr4-nx (2026-12-07, pgr4_word_census: off)
   // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the deltas whose fields the words narrowed.
   if (const uint64_t wd = g_word_fields_deltas.exchange(0, std::memory_order_relaxed))
     line += fmt::format("; fields by changed words (pgr4_chain_word_fields) {} deltas, {} with fewer fields than their "
