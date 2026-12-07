@@ -161,6 +161,9 @@ struct Item {
   // ssasr-nx (2026-11-27, the thread batch T1): in the submit ring, the item is a draw (the render ring's wake batch);
   // in the padding after 'locked' (an item stays 48 bytes).
   bool submit_draw = false;
+  // pgr4-nx (2026-12-08, A/B 519): the lines from prefetch[1] the item reads (a capture's delta), 0: not known; in the
+  // padding too (an item stays 48 bytes).
+  uint16_t prefetch1_lines = 0;
   const void *prefetch[2] = {};  // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_prefetch_next): fetched while the item before runs
   // ssasr-nx (2026-11-26, batch 4 #1): a plain item instead (QueuePrefetchedPlain: the game's draws): a function and
   // its argument, no std::function to build, move into the ring, call through its invoker and destroy.
@@ -168,6 +171,17 @@ struct Item {
   void *arg = nullptr;
 };
 
+// pgr4-nx (2026-12-08): see PrefetchItem.
+// Off by default: console e46 +0.2 % a draw (74 cycles), no gain (deltas average ~295 bytes: the six lines covered most).
+REXCVAR_DEFINE_BOOL(pgr4_ring_prefetch_whole_delta, false, "PGR4/Enhancements",
+                    "Renut's renderer: the render thread prefetches the next draw's whole capture delta (its length "
+                    "given with the item, 24 lines at most), not its first six lines. Prefetches only. In-run A/B 519 "
+                    "(off by default: no gain on the console)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool WholeDeltaPrefetchOn() {
+  static const bool on = REXCVAR_GET(pgr4_ring_prefetch_whole_delta);
+  return on && banjo::renut_gpu::g_ab_off_plain != 519;
+}
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_prefetch_next): the next item's data into the cache (its first lines).
 inline void PrefetchItem(const Item &item) {
   if (const auto *a = static_cast<const char *>(item.prefetch[0])) {
@@ -189,6 +203,15 @@ inline void PrefetchItem(const Item &item) {
     if (sasrt::gpu_round::On(sasrt::gpu_round::kRt2RingPrefetch)) {
       __builtin_prefetch(b + 256);
       __builtin_prefetch(b + 320);
+    }
+    // pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_ring_prefetch_whole_delta, A/B 519): the rest of a delta the pusher
+    // gave the length of (24 lines at most). A/B 518 found the captures' reads cold: with the game thread ~0.6 frame
+    // ahead a capture is out of the L2 when read, and capping its lead (-3.2 % a draw) cost the game thread its waits;
+    // the first six lines were asked for, a delta's chunks and constant groups run past them.
+    if (item.prefetch1_lines > 6 && WholeDeltaPrefetchOn()) {
+      const uint32_t lines = item.prefetch1_lines < 24 ? item.prefetch1_lines : 24u;
+      for (uint32_t line = 6; line < lines; ++line)
+        __builtin_prefetch(b + 64 * line);
     }
   }
 }
@@ -413,6 +436,7 @@ constexpr size_t kRingRun = 256;
 // pgr4-nx (2026-12-08): the ring's backlog as the render thread starts a run of items: summed, counted, the most
 // (written on the render thread, read by the 10 s line: a count may be lost to a reset).
 uint64_t g_backlog_sum = 0, g_backlog_runs = 0, g_backlog_max = 0;
+std::atomic<uint64_t> g_backlog_waits{0}, g_backlog_wait_us{0};  // A/B 518: the game threads' waits (NoteBacklogWait)
 void RunRing() {
   static const bool batch_clock = REXCVAR_GET(banjo_renut_batch_clock);
   static const bool prefetch = REXCVAR_GET(banjo_renut_prefetch_next);
@@ -507,6 +531,7 @@ void RunRing() {
       } else {
         Execute(slot.item);
       }
+      slot.item.prefetch1_lines = 0;  // pgr4-nx (A/B 519): not left for the slot's next item
       if (slot.item.plain)  // ssasr-nx (2026-11-26, batch 4 #1): nothing to destroy
         slot.item.plain = nullptr;
       else
@@ -1066,7 +1091,7 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
   if (!g_started.load(std::memory_order_acquire)) [[unlikely]]
     Start();  // bangaio-nx (2026-10-29, v6): only until it has run (g_started; acquire since port 105's ring)
   if (LockfreeOn()) {  // dishonored-nx (port 105, dishonored_renut_lockfree_queue)
-    Item item{MakeWork(std::move(work)), locked, false, {prefetch0, prefetch1}};
+    Item item{MakeWork(std::move(work)), locked, false, 0, {prefetch0, prefetch1}};  // (0: A/B 519's lines)
     if (g_accepting.load(std::memory_order_acquire) && PushRing(std::move(item), draw))
       return;
     // Stopping, or the render thread's own item in a full ring: run here, as a push while stopping did.
@@ -1077,7 +1102,7 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
     std::unique_lock lock(g_mutex);
     // (Work queued by the render thread's own work runs after it.)
     if (g_running && !g_stopping) {
-      g_queue.push_back({MakeWork(std::move(work)), locked, false, {prefetch0, prefetch1}});
+      g_queue.push_back({MakeWork(std::move(work)), locked, false, 0, {prefetch0, prefetch1}});
       ++g_items_queued;
       // banjo-nx (from sa2-nx) (banjo_renut_wake_batch): a draw wakes a sleeping render thread once enough are queued.
       const bool wake = (g_render_waiting && (!draw || g_queue.size() >= WakeBatch())) ||
@@ -1089,7 +1114,7 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
     }
   }
   // Shutting down: nothing takes work any more, so run it here.
-  Item item{MakeWork(std::move(work)), locked, false, {}};
+  Item item{MakeWork(std::move(work)), locked, false, 0, {}};
   Execute(item);
 }
 
@@ -1339,7 +1364,10 @@ void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function
 }
 
 // ssasr-nx (2026-11-26, batch 4 #1, ssasr_renut_host50): a draw as a plain item (a function and its argument).
-[[gnu::hot]] void QueuePrefetchedPlain(const void *prefetch0, const void *prefetch1, void (*fn)(void *), void *arg) {
+[[gnu::hot]] void QueuePrefetchedPlain(const void *prefetch0, const void *prefetch1, void (*fn)(void *), void *arg,
+                                      uint32_t prefetch1_bytes) {
+  // pgr4-nx (A/B 519): the delta's lines (a slot's field: the render thread zeroes it as it empties the slot).
+  const uint16_t prefetch1_lines = uint16_t(prefetch1_bytes ? (prefetch1_bytes < 65535u * 64u ? (prefetch1_bytes + 63u) / 64u : 65535u) : 0u);
   namespace h50 = ::ssasr::host50;
   if (h50::CensusOn()) {
     h50::Add(h50::kPushes);
@@ -1360,6 +1388,7 @@ void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function
       slot_item.locked = true;
       slot_item.prefetch[0] = prefetch0;
       slot_item.prefetch[1] = prefetch1;
+      slot_item.prefetch1_lines = prefetch1_lines;
       slot_item.plain = fn;
       slot_item.arg = arg;
     };
@@ -1370,6 +1399,7 @@ void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function
   item.locked = true;
   item.prefetch[0] = prefetch0;
   item.prefetch[1] = prefetch1;
+  item.prefetch1_lines = prefetch1_lines;
   item.plain = fn;
   item.arg = arg;
   PushItem(std::move(item), true);
@@ -1498,14 +1528,26 @@ void InstallLateInput() {
   rex::latency::SetFrameReadDelayFunction(&LateInputDelay);
 }
 
+uint64_t Backlog() {
+  return g_enqueue.load(std::memory_order_relaxed) - g_dequeue.load(std::memory_order_relaxed);
+}
+void NoteBacklogWait(uint64_t us) {
+  g_backlog_waits.fetch_add(1, std::memory_order_relaxed);
+  g_backlog_wait_us.fetch_add(us, std::memory_order_relaxed);
+}
+
 std::string LateInputReport() {
   const uint64_t frames = g_delay_frames.exchange(0, std::memory_order_relaxed);
   const uint64_t total = g_delay_total_us.exchange(0, std::memory_order_relaxed);
   // pgr4-nx (2026-12-08): the ring's backlog (items queued ahead of the render thread as it starts a run).
   const uint64_t runs = std::exchange(g_backlog_runs, 0), sum = std::exchange(g_backlog_sum, 0),
                  most = std::exchange(g_backlog_max, 0);
-  const std::string backlog = fmt::format("; ring backlog at a run's start: {:.0f} items on average, {} at most ({} runs)",
-                                          runs ? double(sum) / double(runs) : 0.0, most, runs);
+  const uint64_t waits = g_backlog_waits.exchange(0, std::memory_order_relaxed),
+                 wait_us = g_backlog_wait_us.exchange(0, std::memory_order_relaxed);
+  const std::string backlog = fmt::format("; ring backlog at a run's start: {:.0f} items on average, {} at most ({} runs); "
+                                          "the game threads waited for it {} times, {:.1f} ms in all (A/B 518)",
+                                          runs ? double(sum) / double(runs) : 0.0, most, runs, waits,
+                                          double(wait_us) / 1000.0);
   return (frames ? fmt::format("late input: the first controller read of a frame delayed {:.1f} ms on average ({} "
                                "frames)",
                                double(total) / 1000.0 / double(frames), frames)

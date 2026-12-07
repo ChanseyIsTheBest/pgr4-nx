@@ -1385,6 +1385,9 @@ const char *AbName(int target) {
   case 515: return "a fetch copy inside a queued one read there before the copies' table (pgr4_fetch_contained_first)";
   case 516: return "FillTextures' prefetch pass left out after the fast path's own (pgr4_fill_first_pass_skip)";
   case 517: return "a changed chunk's 16 words compared in vectors (pgr4_chunk_words_neon)";
+  case 518: return "the game thread kept within 512 items of the render thread (pgr4_ring_backlog_cap)";
+  case 519: return "the next draw's whole capture delta prefetched (pgr4_ring_prefetch_whole_delta)";
+  case 520: return "the render thread's capture give-back writes nothing into it (pgr4_capture_give_readonly)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

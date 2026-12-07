@@ -915,6 +915,30 @@ emulation (no inlining or layout work: PGO and LTO do that).
 - **The ring's backlog (a statistic, the 10 s [latency] line):** the items queued ahead of the render thread as it
   starts a run, to tell how long a draw's capture waits between the game thread writing it and the render thread
   reading it (the ring holds 16,384 items: a capture written thousands of draws ahead is out of the L2 by then).
+  Console e44: 330-2,470 items on average a 10 s, 3,400-5,800 at most: the game thread is ~0.6 frame ahead.
+- **514 alone (console e44, 74 cycles): -0.9 % a draw** (-0.11 us, spread 1.16: under one standard error), kept.
+- **`pgr4_ring_backlog_cap` (A/B 518):** from the backlog: the game thread waits at a draw's entry, before any lock of
+  queued.cpp's, while more than 512 items are queued (every 32nd draw looks; yields, running the ready callbacks,
+  until the backlog is under half, 2 ms at most), so a draw's capture and ring slot are still in the shared L2 when
+  the render thread reads them. The same items in the same order; no lock is held across the wait and it never
+  blocks the render thread. Ryujinx e45v: no stall, 289-299k draws verified a window, 0 differ (backlog 364 on
+  against 2,127 off). Console e45 (74 cycles): **-3.2 % a draw** on the render thread (-0.40 us, spread 1.36: ~2.5
+  standard errors), render ms a frame 28.6 against 29.5, but **-0.9 fps** (27.7 against 28.6, ~3 standard errors):
+  the game threads waited ~1 s a 10 s, and the game thread is on the frame's critical path too (frames ~35 ms with the
+  render thread ~30 ms busy and the GPU ~24). Off by default; what it shows is that the captures' reads are cold.
+- **`pgr4_ring_prefetch_whole_delta` (A/B 519):** the render thread asked for the next draw's capture object (three
+  lines) and its delta's first six lines; a delta's chunks and constant groups run past them. The pusher now gives
+  the delta's length with the item (two spare bytes of the ring slot, cleared as the slot is emptied), and the rest of
+  the delta (to 24 lines) is asked for too, a draw ahead. Prefetches only. (Deltas average ~295 bytes, 2.2 chunks and
+  1.9 constant groups: the six lines asked for before covered most.) Ryujinx e46v: 238-250k draws verified a window,
+  0 differ. Console e46 (74 cycles): **+0.2 % a draw**, no gain: off by default. So 518's gain was not the captures'
+  own lines: more likely the game thread's cache traffic left out while it waited (the cores share the L2).
+- **`pgr4_capture_give_readonly` (A/B 520):** the render thread's give-back of a capture wrote two of its fields (the
+  binding reset, the measured flag) after the game thread had written the capture on its core: each store took the
+  line back across cores, for fields read again only after the capture is taken again. The game thread now clears
+  them as it takes the capture (Fresh, every Take path), and the give-back only reads it. The same values. A first run
+  (e47) left RunCaptureItem's own clear of the binding after it is applied, a store into the same line at nearly
+  every draw: +0.2 %, no change; e48 leaves that one to Fresh too. Ryujinx e47v and e48v: 0 differ.
 - **The stage's commands by kind (pgr4_proxy_op_census, run e28, the race, ~760k draws a 10 s):** float constant pushes
   1.24-1.35M (1.7 a draw), DrawIndexed 757-819k, SetVertexBuffers 740-791k (each mesh's copies are another binding),
   shared constant pushes 623-661k and their line notes 280-306k, SetPipeline 157-167k, SetIndexBuffer 84-97k (the

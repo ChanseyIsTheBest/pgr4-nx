@@ -47,7 +47,10 @@ void QueueUnlocked(std::function<void()> work);
 // are prefetched while the item before it runs.
 void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function<void()> work);
 // ssasr-nx (2026-11-26, batch 4 #1): the same with a plain function and its argument (no std::function).
-void QueuePrefetchedPlain(const void *prefetch0, const void *prefetch1, void (*fn)(void *), void *arg);
+// pgr4-nx (2026-12-08, A/B 519): 'prefetch1_bytes', the bytes from prefetch1 the item reads (a capture's delta): the
+// render thread fetches that many (up to 24 lines) while the item before runs; 0: its first lines only, as before.
+void QueuePrefetchedPlain(const void *prefetch0, const void *prefetch1, void (*fn)(void *), void *arg,
+                          uint32_t prefetch1_bytes = 0);
 
 // Writes 'fence' to the guest word at 'completion_va' (the device's fence
 // completion, which IsFencePending and BlockOnFence read) once the work queued
@@ -90,6 +93,10 @@ uint64_t QueueFrame(std::function<void()> work);
 void InstallLateInput();
 std::string LateInputReport();
 uint64_t FramesDone();
+// pgr4-nx (2026-12-08, A/B 518): the items queued and not yet taken by the render thread (relaxed reads: a hint).
+uint64_t Backlog();
+// The game thread's waits for the backlog to fall (backend/queued.cpp QueueDraw): counted for the 10 s line.
+void NoteBacklogWait(uint64_t us);
 
 // Waits until everything queued so far has run.
 void Drain();

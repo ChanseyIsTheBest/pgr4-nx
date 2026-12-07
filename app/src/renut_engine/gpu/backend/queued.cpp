@@ -231,6 +231,7 @@ struct DrawCapture {
   bool big = false;
   bool measured = false;
   u32 held = 0;  // bangaio-nx (2026-10-29): the bytes it holds, set when it goes back to the pool (CapturePool::Give)
+  u32 delta_bytes = 0;  // pgr4-nx (2026-12-08, A/B 519): a delta's length as made (the ring item's prefetch), else 0
   std::vector<u8> vertices, indices;
   // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers): the headers of the stack surfaces bound
   // as targets when this draw, clear or resolve was captured (render/surfaces.h); count 0 nearly always.
@@ -279,6 +280,21 @@ bool DeltasVerifyOn();
 
 // ssasr-nx (2026-11-27, the malloc census): captures made new (none in the pool) and deleted at a give (the pool full).
 std::atomic<uint64_t> g_pool_new{0}, g_pool_deleted{0};
+// deadpool-nx (deadpool_capture_binding_reset): a capture's binding cleared before its next use.
+inline bool BindingResetOn() {
+  static std::atomic<int8_t> latch{0};  // port 459: latched without a guard
+  return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(deadpool_capture_binding_reset)); });
+}
+// pgr4-nx (2026-12-08): see CapturePool::Give.
+REXCVAR_DEFINE_BOOL(pgr4_capture_give_readonly, true, "PGR4/Enhancements",
+                    "Renut's renderer: the render thread writes nothing into a capture it gives back to the pool (the "
+                    "game thread clears its binding and measured flag when it takes it again). The same values. "
+                    "In-run A/B 520")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool GiveReadonlyOn() {
+  static const bool on = REXCVAR_GET(pgr4_capture_give_readonly);
+  return on && banjo::renut_gpu::g_ab_off_plain != 520;
+}
 class CapturePool {
 public:
   // pgr4-nx (2026-12-05): see DrawCapture::measured.
@@ -416,15 +432,19 @@ public:
         capture->indices.clear();
         capture->narrowed = false;  // blur-nx (2026-11-13, #13)
       }
-      static std::atomic<int8_t> binding_reset_latch{0};  // port 459: latched without a guard
-      const bool binding_reset = ::rex::LatchedFlag(binding_reset_latch, [&] { return bool(REXCVAR_GET(deadpool_capture_binding_reset)); });
-      if (binding_reset)
+      // pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_capture_give_readonly, A/B 520): the render thread's give-back
+      // writes nothing into the capture (its binding reset and measured flag are Fresh's, on the game thread, which
+      // writes the capture's lines next anyway): each such store took the line back from the game thread's core for a
+      // field read again only after the capture is taken again. The same values when it is taken.
+      const bool give_readonly = render_thread && GiveReadonlyOn();
+      if (!give_readonly && BindingResetOn())
         capture->binding = 0;  // deadpool-nx: an undrawn capture's LastBindingOf answer
       if (!capture->measured) {  // pgr4-nx (2026-12-05): measured when queued, else here as before
         capture->held = HeldBytes(*capture);  // its lines are this thread's now: not read again under the lock
         capture->big = IsBig(*capture);
       }
-      capture->measured = false;  // measured again when it is next queued
+      if (!give_readonly)
+        capture->measured = false;  // measured again when it is next queued
       if (CaptureBatchesOn() && render_thread) {
         // pgr4-nx (2026-12-05): its size and kind kept beside it, read here on the line the draw read: KeepLocked, 32
         // draws later, read them from each capture again (a line long gone from the cache by then).
@@ -509,6 +529,12 @@ private:
       c.indices.clear();
     if (c.narrowed)
       c.narrowed = false;
+    // pgr4-nx (2026-12-08, A/B 520): what the render thread's give-back no longer writes (both halves: a capture given
+    // back in either is taken in either).
+    if (c.measured)
+      c.measured = false;
+    if (c.binding && BindingResetOn())
+      c.binding = 0;
   }
   // N23: a capture that holds a whole device's state, a narrowed device or a Begin*Vertices draw's vertices.
   static bool IsBig(const DrawCapture &c) {
@@ -1908,7 +1934,10 @@ void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
   SetReplayStackHeaders(capture->stack_headers.count ? &capture->stack_headers : nullptr);
   if (capture->binding) {  // halo3-nx (2026-11-03): after a replay's, this draw's own
     ApplyBindingLocked(capture->binding);
-    capture->binding = 0;
+    // pgr4-nx (A/B 520): left for Fresh to clear when the capture is taken again (the item reads it no more), not a
+    // store into the game thread's line at every draw.
+    if (!(GiveReadonlyOn() && BindingResetOn()))
+      capture->binding = 0;
   }
   if (capture->snapshot != SnapshotKind::Whole && ChainConstantsOn()) {
     // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas_constants): every constant is the rebuilt device's (no running device).
@@ -1937,7 +1966,10 @@ bool StagingOn();                    // (the same)
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_prefetch_next): the capture and its device bytes, written on the game thread's core,
   // are fetched into the render thread's cache while it does the item before this one.
   render_thread::QueuePrefetchedPlain(capture, capture->narrowed ? capture->narrow.get() : capture->state.data(),
-                                      &RunCaptureItem, capture);
+                                      &RunCaptureItem, capture,
+                                      !capture->narrowed && capture->snapshot == SnapshotKind::Delta
+                                          ? capture->delta_bytes
+                                          : 0u);  // pgr4-nx (A/B 519)
 }
 // ssasr-nx (2026-11-27, batch 5 N15): QueueDraw's captures (CaptureDelta's and Capture's) are never narrowed (only
 // CaptureDeferred narrows, and the pool's Give clears the flag), so their device is 'state': the flag's line, last
@@ -1950,7 +1982,9 @@ bool StagingOn();                    // (the same)
     return;
   }
   CapturePool::Measure(*capture);  // pgr4-nx (2026-12-05)
-  render_thread::QueuePrefetchedPlain(capture, capture->state.data(), &RunCaptureItem, capture);
+  // pgr4-nx (A/B 519): a delta's length with it, for the render thread's prefetch of the whole delta.
+  render_thread::QueuePrefetchedPlain(capture, capture->state.data(), &RunCaptureItem, capture,
+                                      capture->snapshot == SnapshotKind::Delta ? capture->delta_bytes : 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -2568,6 +2602,7 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   h.ps = ps_take;
   std::memcpy(begin, &h, sizeof(h));
   capture->snapshot = SnapshotKind::Delta;
+  capture->delta_bytes = size;  // pgr4-nx (A/B 519)
   ++c.deltas;
   c.bytes += size;
   const u32 chunks = u32(std::popcount(take));
@@ -2699,6 +2734,7 @@ bool StagingOn() {
   }
   capture->staged = true;
   capture->snapshot = SnapshotKind::Delta;
+  capture->delta_bytes = 0;  // pgr4-nx (A/B 519): finished on the submit worker, its length not known here
   if (::ssasr::host50::On(::ssasr::host50::N(60)))  // ssasr-nx (2026-11-28): the next draw's buffer, for writing
     g_capture_pool.PrefetchNextStateForWrite(1536);
 }
@@ -3262,6 +3298,7 @@ void LayoutGuardInit() {
       out.assign(begin, to);  // the capture's storage kept (a pooled vector keeps its capacity)
     }
     capture->snapshot = SnapshotKind::Delta;
+    capture->delta_bytes = u32(to - begin);  // pgr4-nx (A/B 519)
     ++c.deltas;
     c.bytes += uint64_t(to - begin);
     c.chunks += chunks;
@@ -3422,7 +3459,39 @@ std::string SnapshotDeltaReport() {
   }
 }
 
+// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_ring_backlog_cap, A/B 518): the game thread ran up to ~1,500 items ahead
+// of the render thread on average (5,800 at most) in the console's race (the ring holds 16,384): a draw's capture,
+// written on the game thread's core, was read by the render thread ~0.6 frame later, long out of the cores' shared L2
+// (the delta header, chunks and constant groups, and the ring slot: DeviceForDraw and the ring's loop read them cold).
+// At a draw's entry, before any lock of this file's, every 32nd draw looks at the backlog and, past the cap, yields
+// until it is under half of it (the ready callbacks run meanwhile, as at every draw), for 2 ms at most: a wait never
+// blocks the render thread's progress, and no lock is held across it. The same items, in the same order.
+// Off by default (0): console e45 -3.2 % a draw on the render thread (74 cycles, ~2.5 standard errors), but -0.9 fps
+// (the game threads waited ~1 s a 10 s: the game thread is on the frame's critical path too). A/B 519 asks for the
+// whole delta ahead instead.
+REXCVAR_DEFINE_INT32(pgr4_ring_backlog_cap, 0, "PGR4/Enhancements",
+                     "Renut's renderer: the game thread waits at a draw (at most 2 ms) while more than this many items "
+                     "are queued for the render thread, so the draws' captures are still in the cache when read. 0: "
+                     "no cap. In-run A/B 518")
+    .range(0, 16384)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::cold, gnu::noinline]] void WaitForBacklog(uint64_t cap) {
+  const auto start = std::chrono::steady_clock::now();
+  const auto until = start + std::chrono::milliseconds(2);
+  do {
+    RunReadyCallbacks();
+    std::this_thread::yield();
+  } while (render_thread::Backlog() > cap / 2 && std::chrono::steady_clock::now() < until);
+  render_thread::NoteBacklogWait(uint64_t(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
+}
 [[gnu::hot]] void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+  {
+    static const uint64_t cap = uint64_t(REXCVAR_GET(pgr4_ring_backlog_cap));
+    static u32 tick = 0;  // (several game threads may draw: a lost count only moves the look)
+    if (cap && (++tick & 31u) == 0 && banjo::renut_gpu::g_ab_off_plain != 518 && render_thread::Backlog() > cap)
+      WaitForBacklog(cap);
+  }
   // blur-nx (2026-11-18, the census's #29): the immediate draws and their queueing time on the game threads.
   struct HbScope {
     bool on;
