@@ -483,7 +483,7 @@ the emulation is mostly one thing:
 The conversion of bytes that really change is the floor (the GPU runs frames behind the game); what can go is the
 bookkeeping around it.
 
-### Part 2, phase 6's CPU steps (A/B 479-481, all exact, on by default)
+### Part 2, phase 6's CPU steps (A/B 479-482, all exact, on by default)
 
 - **`pgr4_whole_recheck_once` (A/B 479):** a whole range found written in a kick interval is not read again in that
   interval: it cannot be due a copy before kWholeStableFlushes more kicks whatever its cards say, so the answer and
@@ -520,3 +520,24 @@ bookkeeping around it.
   83-221 MB a 10 s); bytes met before, anywhere, are under 2k. **So no cache by content:** what is converted is new,
   the floor of dynamic data. What could go is the bookkeeping around it, which 480-482 take. The console's driven race
   is still to be counted (the game may write its buffer otherwise while driving).
+
+### What is left, read against the code (2026-12-07 afternoon)
+
+Before the console's numbers, each remaining area of the Tokyo profile (b20, everyday build) was read line by line for a
+skip that is exact and needs no shader or plume change:
+- **Textures (FillTextures 5.9 %, TextureMemoSlot 1.1 %):** 96 % of slots are answered by the slot's last answer; the
+  time is the per-slot proof that the texture's guest header is unchanged (a guest line read a slot), memory latency.
+  A packet cannot hold it (the fetch constants are not in the packet's words).
+- **Spec answers:** made for 24 % of the draws at ~0.15 us each: a multi-entry keep would save about 0.3 % of the
+  thread. Not done.
+- **Viewport, targets, EDRAM notes (SetViewport 1.2 %, BindTargets 1.8 %, the notes ~1 %):** already compares that
+  emit nothing when nothing changed, or early-outs; their time is g_bound's and the surfaces' lines. Idea 7 would save
+  about 1 %.
+- **The hand-over (Run 3.4 %, DeviceForDraw 2.4 %, RunCaptureItem 1.3 %, Give 1.2 %):** the ring's cross-core lines
+  and prefetches; Give's batching was done on 2026-12-05.
+- **Constants (PushFloatConstants 6.3 %):** incremental bookkeeping of the GPU's copy of the register file; only idea 5
+  removes it, a shader-translator change (constants read by group) with more uniform-buffer binds a draw.
+- **Copies of dynamic data (memcpy 4.4-8.8 %, ConvertVertices 1-3.5 %):** the floor (new bytes; see the census).
+
+So the exact, contained skips are the ones taken (478-482); what remains is either the floor or a larger change
+(idea 5, level b) whose worth the console's A/B of 478-482 should decide first.
