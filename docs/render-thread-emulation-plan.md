@@ -754,6 +754,44 @@ emulation (no inlining or layout work: PGO and LTO do that).
 - **Console e17_ab495 (64 cycles, 496 on throughout):** 495 +0.1 % a draw (spread 1.57): the remake it saves is cheaper
   than the census's timers made it look. Left on (exact, verified). Binds with 496: 6-8k a 10 s (e16's two ways
   ~14k, e11's 4,096 entries ~34k), "another entry" 2-3k.
-- **Run to run (the overlay on, driven Tokyo, run_stats.py from the drive's start):** e9 14.65 us a draw (37.2 ms a
+- **A per-material pool's ceiling (run e18: the steady census split by the state key, the race):** the draws that are
+  not steady (~30 % of them) are nearly all material changes: ~120k a 10 s changed and met within four frames at ~21 us
+  each, ~3k changed and new (binds and uploads, 60-110 us), ~13k not steady with the material kept (~22 us). Of a met
+  change's ~21 us, the parts a material's own state keeps are the texture prefetch (0.6), FillTextures (4.8, most of it
+  the frame's content check when the state is from the frame before), after the fill (0.3), bools and viewport (0.5),
+  render state (0.9), spec (1.8), key and pipeline (0.7) and the shaders' lookups: ~4-8 us a switch.
+- **`pgr4_material_states` (A/B 497):** a fast state by material (1,024, two ways by the state key: the material words
+  but the clip planes and target words, kept a delta at a time in DeviceForDraw). A draw of another material than the
+  draw before switches to its material's state: the persistent shared block's lines that differ from the state's own
+  copy are put back and marked for the push (and left out of the spec answers' lines: they are the words its answers
+  last saw), its bookkeeping (DrawSharedTrack, the clip plane flag, the spec lines seen) restored, the per-slot last
+  answers forgotten, its own spec keep current, and the fields its key does not cover (the geometry's, the target
+  words) taken as changed; the draw's sequence continues from the state's last draw. Everything else the fast path
+  tests compares the state's own record with the device, the global epochs and guest memory as after a draw of the
+  same material: a state from an earlier frame refills its textures (the frame check), one whose pipeline cache entry
+  another key took (FastPipeline::fill) makes its key again, and the depth restore's write sequence is the draw
+  before's. A material without a state takes a copy of the current one (as without states); a draw without a key
+  (a whole capture) leaves the current state keyless, as does the full path's store for a state of another material.
+  - Ryujinx ms1/ms2 (every verify on, banjo_renut_persistent_shared_verify too): the fast draw verify clean (0 in
+    ~270-290k draws a 10 s), ~76 % of the switches to a state of their own; but the persistent block's verify found
+    texture slot words left after a put-back block (182 words in a run, all at draws that put a state back, none with
+    the states off): a draw that missed the fast path after the switch went the full way, whose chain reuse took the
+    texture words of the draw before, no longer the block's. Fixed: a put-back block marks every field and chunk
+    changed in the chain's hint (the fast path reads its own fields).
+  - **Console e19_ab497 (63 cycles): +16.7 % a draw** (16.76 against 14.36 us; spread 1.67): ~85k switches a 10 s, so
+    ~20 us more a switch. The profile is the usual one, a little slower everywhere (MaterialStateForDrawLocked 1.1 %):
+    the cost is the states' memory, 1,024 of ~7.7 KB (8 MB) against the A57's 2 MB L2. A switch writes the block out
+    (25 lines), compares the state's block (25 lines) and then the fast path reads a cold FastState (~80 lines): ~130
+    misses at ~150 ns. The one state of before stays in the cache because every draw uses it. A state small enough to
+    stay cached would hold too little to save its misses.
+  - The chain-hint fix did not clear the verify's finds (Ryujinx ms3: still texture slot words after a put-back, never
+    with the states off). With the feature slower anyway, **its code was taken out again** (the key, the states, the
+    switch); kept: the persistent block's verify census by kind, and the exempt-lines mechanism, which 498 uses.
+- **`pgr4_spec_lines_narrow` (A/B 498):** two exact narrowings of the spec answers' word compare (the e18 case census:
+  ~130k "kept by their words" a 10 s at ~1.4 us). The compare reads only the groups of words whose lines were written
+  since the answers last held (texture and sampler words, the fetch slots 64-95, the scalars, the bound fetch
+  entries; the texel step words with the texture words): a group whose lines were not written holds what the answers
+  saw. And a fetch upload that moved only its copies' offsets (not a slot's byte order, bits 0-1) and the fetch byte
+  count (not screen_space, which shares its line) leaves those lines out of the answers' lines at the push. e9 14.65 us a draw (37.2 ms a
   frame), e11 14.01 (36.1), e12b 13.88 (38.4), e17 14.26 (35.9); before the overlay e2 12.5 (32.6). The steps since
   489 are within the runs' spread; the overlay itself costs ~12 %.

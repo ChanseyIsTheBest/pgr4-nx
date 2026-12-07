@@ -1364,6 +1364,8 @@ const char *AbName(int target) {
   case 494: return "the texture slot memo with 8,192 entries, 4,096 sets of two (pgr4_texture_memo_8k)";
   case 495: return "only the fetch spec answers made again when only the bound fetch words moved (pgr4_spec_bound_only)";
   case 496: return "the texture slot memo as 2,048 sets of four (pgr4_texture_memo_4way)";
+  case 497: return "(retired: pgr4_material_states, slower; docs/render-thread-emulation-plan.md)";
+  case 498: return "the spec answers compared only in the lines written, fetch offsets not counted (pgr4_spec_lines_narrow)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

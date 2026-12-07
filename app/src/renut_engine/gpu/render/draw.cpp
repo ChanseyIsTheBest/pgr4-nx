@@ -5921,9 +5921,16 @@ constexpr u32 SharedLinesOf(size_t offset, size_t size) {
 }
 static_assert(SharedLinesOf(0, 1) == 1u && SharedLinesOf(60, 8) == 3u && SharedLinesOf(64, 64) == 2u &&
               SharedLinesOf(1344, 16) == (1u << 21) && SharedLinesOf(100, 300) == 0x7Eu, "SharedLinesOf");
+// pgr4-nx (2026-12-08, pgr4_spec_lines_narrow, A/B 498): lines written with nothing the spec answers read changed
+// (PushSharedConstants leaves them out of g_spec_lines_seen; a mark of the line since takes it back).
+u32 g_sc_spec_exempt = 0;
+uint64_t g_spec_lines_exempted = 0;  // pgr4-nx (A/B 498): the fetch sections whose lines were left out (the 10 s line)
 inline void MarkShared(const SharedConstants &sc, const void *p, size_t size) {
-  if (&sc == &g_draw_sc)
-    g_sc_dirty |= SharedLinesOf(size_t(static_cast<const u8 *>(p) - reinterpret_cast<const u8 *>(&sc)), size);
+  if (&sc == &g_draw_sc) {
+    const u32 lines = SharedLinesOf(size_t(static_cast<const u8 *>(p) - reinterpret_cast<const u8 *>(&sc)), size);
+    g_sc_dirty |= lines;
+    g_sc_spec_exempt &= ~lines;  // pgr4-nx (A/B 498): written again, so new to the spec answers
+  }
 }
 // A field set to 'value', its line marked when that changes it (the bits: -0.0 is not 0.0).
 template <typename T>
@@ -6001,7 +6008,10 @@ void PushSharedConstants(plume::RenderCommandList *cmd, const SharedConstants &s
   // banjo-nx (2026-10-26, API-level stage 1): the persistent block's lines are known: those written with a new value
   // since its last push (g_sc_dirty), the held copy being the block in every other line.
   const bool tracked = &sc == &g_draw_sc;
-  g_spec_lines_seen |= tracked ? g_sc_dirty : ~0u;  // banjo-nx (2026-11-21): the spec answers kept
+  // banjo-nx (2026-11-21): the spec answers kept. pgr4-nx (A/B 498): not the lines written with nothing they read
+  // changed (and not written since).
+  g_spec_lines_seen |= tracked ? (g_sc_dirty & ~g_sc_spec_exempt) : ~0u;
+  g_sc_spec_exempt = 0;
   if (!g_bound.pushed_shared_valid) {
     g_spec_lines_seen = ~0u;  // banjo-nx (2026-11-21): a whole push does not need the marks, so trust none
     DiagPushLines(0, kSharedLines);  // banjo-nx (2026-10-28, diagnostic)
@@ -7293,9 +7303,14 @@ inline u32 last_dim(const SharedConstants &sc, u32 r) {
 // banjo-nx (2026-10-26, banjo_renut_persistent_shared_verify): the words of the persistent block the draw did not set,
 // as a new block would hold them. 'texture_mask', 'fetch_mask', 'bound_entries': what the draw set.
 bool g_cp_fetch_on = false;  // vivapinata-nx (2026-11-03): this draw is a tessellated list with its indices' fetch (ControlPointFetchMask)
+// pgr4-nx (2026-12-08): the verify's finds by kind (texture slots, fetch slots, bound fetch entries, the rest; the 10 s
+// line).
+uint64_t g_psv_wrong[4][1] = {};
 void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32 bound_entries, bool exports,
                       bool point, bool tessellation, bool skin) {
   u32 wrong = 0;
+  constexpr u32 when = 0;
+  u32 first_kind = 4, first_at = 0;
   for (u32 r = 0; r < 32; ++r) {
     if (r < d3d::kTextureFetchSlots && (texture_mask >> r) & 1)
       continue;
@@ -7303,6 +7318,11 @@ void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32
     if (sc.texture_indices[0][r] != kNullTextureSlot || sc.texture_indices[1][r] != kNullTexture3DSlot ||
         sc.texture_indices[2][r] != kNullTextureCubeSlot || sc.sampler_indices[r] != sampler) {
       ++wrong;
+      ++g_psv_wrong[0][when];
+      if (first_kind == 4) {
+        first_kind = 0;
+        first_at = r;
+      }
       SetSlotDefaults(sc, r);
     }
   }
@@ -7311,6 +7331,11 @@ void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32
       continue;
     if (sc.vertex_fetch_slots[i]) {
       ++wrong;
+      ++g_psv_wrong[1][when];
+      if (first_kind == 4) {
+        first_kind = 1;
+        first_at = i;
+      }
       sc.vertex_fetch_slots[i] = 0;
     }
   }
@@ -7320,10 +7345,16 @@ void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32
     for (u32 k = 0; k < 4; ++k) {
       if (sc.bound_fetch[i][k]) {
         ++wrong;
+        ++g_psv_wrong[2][when];
+        if (first_kind == 4) {
+          first_kind = 2;
+          first_at = i;
+        }
         sc.bound_fetch[i][k] = 0;
       }
     }
   }
+  const u32 wrong_before_rest = wrong;
   auto zero = [&wrong](void *p, size_t n) {
     const u8 *b = static_cast<const u8 *>(p);
     for (size_t i = 0; i < n; ++i) {
@@ -7355,13 +7386,29 @@ void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32
     ++wrong;
     sc.pad_1512[1] = -std::numeric_limits<float>::max();
   }
+  if (wrong > wrong_before_rest)
+    g_psv_wrong[3][when] += wrong - wrong_before_rest;
   if (wrong) {
     g_sc_dirty = kAllSharedLines;  // put right: pushed whole
     static uint32_t logged = 0;
     if (logged++ < 16)
-      RGPU_WARN("banjo_renut_persistent_shared_verify: {} words of the kept SharedConstants differ from a new block's",
-                wrong);
+      RGPU_WARN("banjo_renut_persistent_shared_verify: {} words of the kept SharedConstants differ from a new block's "
+                "(first: kind {} at {}; texture mask {:08X}, fetch mask {:08X}, bound {:04X})",
+                wrong, first_kind, first_at, texture_mask, fetch_mask, bound_entries);
   }
+}
+std::string PersistentVerifyReport() {
+  uint64_t any = 0;
+  for (const auto &k : g_psv_wrong)
+    for (const uint64_t v : k)
+      any += v;
+  if (!any)
+    return {};
+  std::string out = "; persistent shared verify finds (texture slots / fetch slots / bound / other):";
+  for (u32 k = 0; k < 4; ++k)
+    out += fmt::format(" {}", g_psv_wrong[k][0]);
+  std::memset(g_psv_wrong, 0, sizeof(g_psv_wrong));
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -10886,6 +10933,36 @@ constexpr u32 kSpecLines =
 constexpr u32 kSpecTextureBits = 0x1FF00000u;
 constexpr u32 kSpecSamplerBits = 0x000FE000u;
 constexpr u32 kSpecScalars = 20;  // port 461 (ssasr-nx 2026-11-30): + pixel_origin[0-1] and tessellation[3]
+// pgr4-nx (2026-12-08, pgr4_spec_lines_narrow, A/B 498): the lines each group of the words SpecInputsSame compares lies
+// in, so a compare after lines were written reads only the groups whose lines were (the others hold what the answers
+// last saw): the texture and sampler words, the vertex fetch slots 64-95 (the memory fetches' and bound fetches' byte
+// order), the scalars, the bound fetch entries.
+constexpr u32 kSpecTextureLines =
+    SharedLinesOf(offsetof(SharedConstants, texture_indices), sizeof(SharedConstants::texture_indices)) |
+    SharedLinesOf(offsetof(SharedConstants, sampler_indices), sizeof(SharedConstants::sampler_indices));
+constexpr u32 kSpecSlotLines = SharedLinesOf(offsetof(SharedConstants, vertex_fetch_slots) + 64 * 4, 32 * 4);
+constexpr u32 kSpecBoundLines =
+    SharedLinesOf(offsetof(SharedConstants, bound_fetch), sizeof(SharedConstants::bound_fetch));
+constexpr u32 kSpecScalarLines =
+    SharedLinesOf(offsetof(SharedConstants, tessellation), sizeof(SharedConstants::tessellation)) | kSpecBoundLines |
+    SharedLinesOf(offsetof(SharedConstants, user_clip_planes), 16) |
+    SharedLinesOf(offsetof(SharedConstants, resolution_scale), 4) |
+    SharedLinesOf(offsetof(SharedConstants, screen_space), 4) | SharedLinesOf(offsetof(SharedConstants, depth_remap), 4) |
+    SharedLinesOf(offsetof(SharedConstants, pixel_origin), 8);
+// The line of the fetch data's byte count, which the answers do not read (screen_space, which they do, shares it).
+constexpr u32 kFetchBytesLine = SharedLinesOf(offsetof(SharedConstants, vertex_fetch_bytes), 4);
+static_assert((kSpecSlotLines & ~kSpecLines) == 0 && (kSpecTextureLines & ~kSpecLines) == 0 &&
+              (kSpecScalarLines & ~kSpecLines) == 0 && (kFetchBytesLine & ~kSpecLines) == 0);
+REXCVAR_DEFINE_BOOL(pgr4_spec_lines_narrow, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path's kept spec answers are compared after a written line only in the "
+                    "words of the lines written, and a vertex fetch upload that moved only its copies' offsets and byte "
+                    "count (not the slots' byte order or screen_space) does not count as a write to them. Exact. false: "
+                    "every word compared at any written line, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool SpecLinesNarrowOn() {
+  static const bool on = REXCVAR_GET(pgr4_spec_lines_narrow);
+  return on && banjo::renut_gpu::g_ab_off_plain != 498;  // A/B 498
+}
 // asura-nx (v1.0.0): the per-target specialisation (SasrtSpecWordsOf's 7e3 clamp bits, MakeKey's gamma and bias bits)
 // only for the targets the colour mask writes: fewer pipeline variants, the same pixels. false: every bound target, as
 // before (the spec answers kept by SpecKeep then compare a constant mask).
@@ -11095,31 +11172,35 @@ void SsasrTexelStepWords(const SharedConstants &sc, u32 ps_fetches, u32 out[2]) 
 // The console's Tokyo race (run e16, pgr4_spec_census) made the answers again ~60k times a 10 s for other words read,
 // ~95 % of them the bound fetch words alone (meshes of one shader pair with other strides, offsets or slots).
 enum : u32 { kSpecDiffer = 0, kSpecSame = 1, kSpecBoundOnly = 2 };
-[[gnu::noinline]] u32 SpecInputsCompare(const SpecKeep &k, const SharedConstants &sc) {
+[[gnu::noinline]] u32 SpecInputsCompare(const SpecKeep &k, const SharedConstants &sc, u32 lines) {
+  // pgr4-nx (A/B 498): 'lines', the lines written since the answers were last found to hold (all: every group).
   u32 d = 0;
-  for (u32 bits = k.fetches; bits; bits &= bits - 1) {
+  const bool texture_lines = (lines & kSpecTextureLines) != 0, slot_lines = (lines & kSpecSlotLines) != 0;
+  for (u32 bits = texture_lines ? k.fetches : 0u; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
     d |= ((sc.texture_indices[0][r] & kSpecTextureBits) ^ k.tex0[r]) | (sc.texture_indices[1][r] ^ k.tex1[r]) |
          ((sc.texture_indices[2][r] & kSpecTextureBits) ^ k.tex2[r]) |
          ((sc.sampler_indices[r] & kSpecSamplerBits) ^ k.sampler[r]);
   }
-  for (u32 bits = k.memory_fetches; bits; bits &= bits - 1) {
+  for (u32 bits = slot_lines ? k.memory_fetches : 0u; bits; bits &= bits - 1) {
     const u32 i = u32(std::countr_zero(bits));
     d |= (sc.vertex_fetch_slots[64 + i] & 3u) ^ k.slots[i];
   }
-  u32 now[kSpecScalars];
-  SpecScalarsOf(sc, now);
-  for (u32 j = 0; j < kSpecScalars; ++j)
-    d |= now[j] ^ k.scalars[j];
+  if (lines & kSpecScalarLines) {
+    u32 now[kSpecScalars];
+    SpecScalarsOf(sc, now);
+    for (u32 j = 0; j < kSpecScalars; ++j)
+      d |= now[j] ^ k.scalars[j];
+  }
   if (d != 0)
     return kSpecDiffer;
-  if ((k.words.w[35] & 12u) && k.ps_entry) {
+  if (texture_lines && (k.words.w[35] & 12u) && k.ps_entry) {
     u32 known[2];
     SsasrTexelStepWords(sc, k.ps_entry->textureFetchMask, known);
     if (known[0] != (k.words.w[35] >> 16) || known[1] != ((k.words.w[7] >> 11) & 0xFFFFu))
       return kSpecDiffer;
   }
-  if (k.bound_fetches) {
+  if (k.bound_fetches && (lines & (kSpecBoundLines | kSpecSlotLines))) {
     u32 bound[16] = {}, types_hi[12] = {};
     BoundSpecWords(sc, k.ab, bound, types_hi);
     if (!SameBytes<sizeof(bound)>(bound, k.fetch.bound) || !SameBytes<sizeof(types_hi)>(types_hi, k.fetch.types_hi))
@@ -15074,7 +15155,8 @@ uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
   e.id = ++g_rs_next_id;
   return e.id;
 }
-FastState g_fast;
+FastState g_fast_single;
+inline FastState &Fast() { return g_fast_single; }
 
 // banjo-nx (2026-10-28, host packets, banjo_renut_host_packets; the user's mandate): a replayed draw's derived state kept
 // by its packet key (ChainHint::packet_key: the device words these answers read, guest/command_buffers.cpp
@@ -15274,7 +15356,7 @@ inline int FastMiss(u32 why) {
 // banjo-nx (2026-10-26, the record-time draw path's round 3: the next draw's lookups ahead): the texture slots the
 // last draw bound (most next draws bind the same ones), and a slot's memo entry fetched for the given texture and
 // fetch constant (render thread).
-u32 FastTextureMaskGuess() { return g_fast.valid ? g_fast.texture_mask : 0u; }
+u32 FastTextureMaskGuess() { return Fast().valid ? Fast().texture_mask : 0u; }
 void PrefetchTextureMemoLocked(u32 va, const d3d::TextureFetchConstant &fetch) {
   const TextureSlotMemo &m = TextureMemoSlot(va, TextureFetch::FromGuest(fetch));
   __builtin_prefetch(&m);
@@ -15349,7 +15431,7 @@ void ForgetBoundGraphicsStateLocked() {
 
 void InvalidateFastDrawLocked() {
   ForgetSpecKeepLocked();
-  g_fast.valid = false;
+  Fast().valid = false;
   ++g_fast_pipeline_generation;
   ++g_packet_epoch;  // banjo-nx (2026-10-28, host packets)
   for (LastStreamSource &l : g_last_stream_sources)  // banjo-nx (2026-10-27): they name the shader record
@@ -15363,8 +15445,8 @@ void InvalidateFastDrawLocked() {
 // the full path and made their pipeline keys again.
 void InvalidateFastDrawForRecordLocked(const void *record) {
   ForgetSpecKeepLocked();  // banjo-nx (2026-11-21): the kept spec answers read the vertex shader record's summary
-  if (g_fast.vs == record || g_fast.ps == record || g_fast.declaration == record)
-    g_fast.valid = false;
+  if (Fast().vs == record || Fast().ps == record || Fast().declaration == record)
+    Fast().valid = false;
   for (LastStreamSource &l : g_last_stream_sources)
     l.valid = false;
   g_bound_fetch_plan.valid = false;  // pgr4-nx (A/B 471)
@@ -15808,7 +15890,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     c.verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
     return c;
   }();
-  FastState &f = g_fast;
+  FastState &f = Fast();
   g_skip_fx = f.fx;  // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip's array
   // banjo-nx (2026-10-27, render thread night): the A/B half read once (it changes between frames, on this thread).
   const int ab = banjo::renut_gpu::g_ab_off_plain;
@@ -16616,6 +16698,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   constexpr u32 kBoundEntries = sizeof(SharedConstants::bound_fetch) / sizeof(SharedConstants::bound_fetch[0]);
   static_assert(kBoundEntries <= 32);
   uint64_t steady_sub_t6 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: fetch data
+  // pgr4-nx (2026-12-08, A/B 498): the fetch slots 64-95 and screen_space before this section, and the lines then
+  // written, to tell a write of the copies' offsets and byte count alone (below).
+  const bool lines_narrow = SpecLinesNarrowOn();
+  u32 spec_slots_before[32];
+  if (lines_narrow)
+    std::memcpy(spec_slots_before, &sc.vertex_fetch_slots[64], sizeof(spec_slots_before));
+  const u32 spec_dirty_before = g_sc_dirty, spec_screen_space_before = sc.screen_space;
   const u32 old_entries = g_draw_sc_track.bound_entries;
   u32 old_bound[kBoundEntries][sizeof(sc.bound_fetch[0]) / 4];
   for (u32 bits = old_entries; bits; bits &= bits - 1) {
@@ -16698,6 +16787,25 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
 #endif
   }
   CheckBoundFetchEndians(sc, bound_entries);  // pgr3-nx (2026-12-02)
+  // pgr4-nx (2026-12-08, pgr4_spec_lines_narrow, A/B 498): the lines this section wrote that hold nothing the spec answers
+  // read that changed: the slots 64-95 when no slot's byte order (bits 0-1) moved, the byte count's line when
+  // screen_space did not (and neither was written before in this draw). Left out of the spec answers' lines at the
+  // push (g_sc_spec_exempt; a later write to them takes them back).
+  if (lines_narrow) {
+    const u32 new_lines = g_sc_dirty & ~spec_dirty_before;
+    u32 exempt = 0;
+    if (new_lines & kSpecSlotLines) {
+      u32 order = 0;
+      for (u32 i = 0; i < 32; ++i)
+        order |= (spec_slots_before[i] ^ sc.vertex_fetch_slots[64 + i]) & 3u;
+      if (!order && (new_lines & kSpecSlotLines) == (g_sc_dirty & kSpecSlotLines))
+        exempt |= new_lines & kSpecSlotLines;
+    }
+    if ((new_lines & kFetchBytesLine) && sc.screen_space == spec_screen_space_before)
+      exempt |= kFetchBytesLine;
+    g_sc_spec_exempt |= exempt;
+    g_spec_lines_exempted += exempt != 0;
+  }
   if (SteadyCensusOn()) [[unlikely]] {
     steady_sub[6] += SteadyTicks() - steady_sub_t6;
     SteadyCase(keep_fetch ? 7 : fetch_mask == 0 ? 6 : 8, steady_sub_t6);  // none, kept, uploaded
@@ -16865,8 +16973,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     // A line they read was written: the words they read. pgr4-nx (2026-12-07, A/B 495): when only the bound fetch
     // words moved, the fetch answers made again in the keep and the others kept (no other answer reads those words);
     // g_spec_gen moves (A/B 489: other answers). The verify below compares every answer with ones made whole.
-    const u32 cmp = SpecBoundOnlyOn() ? SpecInputsCompare(*sk_ptr, sc) : SpecInputsSame(*sk_ptr, sc) ? kSpecSame
-                                                                                                        : kSpecDiffer;
+    const u32 cmp = SpecBoundOnlyOn() ? SpecInputsCompare(*sk_ptr, sc, SpecLinesNarrowOn() ? g_spec_lines_seen : ~0u)
+                    : SpecInputsSame(*sk_ptr, sc)                    ? kSpecSame
+                                                                    : kSpecDiffer;
     if (cmp == kSpecBoundOnly) {
       sk_ptr->fetch = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);
       ++g_spec_gen;
@@ -17548,7 +17657,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
                           bool declaration_from_va, const Targets &targets, const ViewportState &viewport,
                           const PipelineKey &key, plume::RenderPipeline *pipeline, u32 texture_mask,
                           const TextureFetch *fetches, u32 alpha_test_func, bool per_instance, bool usable) {
-  FastState &f = g_fast;
+  FastState &f = Fast();
   ++g_full_draws;
   ++g_sasrt_order_draws;  // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order)
   f.fetch_kept = false;  // banjo-nx (2026-10-27): DrawStateLocked bound its own
@@ -22312,7 +22421,8 @@ std::string WholeBuffersReport() {
                      "a buffer with waiting streams not tried whole {} ({} notes; pgr4_whole_dynamic_buffers, A/B 482); "
                      "draws whose key's spec compares were left out {} (pgr4_key_spec_kept, A/B 489; verify: {} differ); "
                      "spec answers taken from the earlier states' {} (pgr4_spec_keeps, A/B 491); only the fetch answers "
-                     "made again {} (pgr4_spec_bound_only, A/B 495); texture slots kept at a "
+                     "made again {} (pgr4_spec_bound_only, A/B 495); fetch uploads not counted as spec writes {} "
+                     "(pgr4_spec_lines_narrow, A/B 498); texture slots kept at a "
                      "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ)",
                      std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
                      std::exchange(g_written_backoff_skipped, 0), std::exchange(g_written_backoff_pages, 0),
@@ -22320,9 +22430,10 @@ std::string WholeBuffersReport() {
                      std::exchange(g_dynamic_gated, 0), std::exchange(g_dynamic_noted, 0),
                      std::exchange(g_key_spec_kept, 0), g_key_spec_verify_differ,
                      std::exchange(g_spec_from_keeps, 0), std::exchange(g_spec_bound_only, 0),
+                     std::exchange(g_spec_lines_exempted, 0),
                      std::exchange(g_tex_slots_kept, 0),
                      std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ) +
-         SpecCensusReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
+         SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
 }
 
 std::string RepeatCensusReport() {
