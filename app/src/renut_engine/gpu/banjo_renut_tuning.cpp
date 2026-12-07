@@ -1368,6 +1368,8 @@ const char *AbName(int target) {
   case 498: return "the spec answers compared only in the lines written, fetch offsets not counted (pgr4_spec_lines_narrow)";
   case 499: return "a shader's literal groups made once with its runs (pgr4_literal_groups_kept)";
   case 500: return "the fetch data section skipped when nothing is fetched by address (pgr4_fetch_none_kept)";
+  case 501: return "the texture memo sets prefetched only for slots their last answer does not hold";
+  case 502: return "the sample mask recorded only when it changes on the list";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

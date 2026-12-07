@@ -971,6 +971,8 @@ struct Bound {
   // uploads' (point-sprite draws keep those, and the two must not share one model: emulator verify run 60).
   ConstantUpload pushed_vs, pushed_ps;
   bool blend_constant_set = false;
+  // pgr4-nx (2026-12-08, A/B 502): the sample mask SetSampleMaskLocked last recorded on this list (UINT32_MAX: none).
+  uint32_t sample_mask = UINT32_MAX;
   // rr6-nx (2026-11-03, rr6_depth_bias): the device words SetDrawDepthBias last set.
   bool depth_bias_set = false;
   u32 depth_bias_scale = 0, depth_bias_offset = 0, depth_bias_float24 = 0;
@@ -15682,6 +15684,11 @@ void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &devic
     if (mask == all)
       mask = 0xFFFFu;
   }
+  // pgr4-nx (2026-12-08, A/B 502): recorded only when it changes on the list (plume's Deko3DSetSampleMask leaves the
+  // same mask out per list; the render thread recorded it at every draw for the stage to drop).
+  if (mask == g_bound.sample_mask && banjo::renut_gpu::g_ab_off_plain != 502)
+    return;
+  g_bound.sample_mask = mask;
   banjo::renut_gpu::record::SetSampleMask(cmd, mask);
 #else
   (void)cmd;
@@ -15896,9 +15903,16 @@ inline void SteadyCase(u32 k, uint64_t since, u32 slots = 0) {
 
 int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kFastDraw);  // blur-nx (2026-11-17)
-  const uint64_t steady_t0 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
-  uint64_t steady_st[9] = {};  // the sections' boundaries (pgr4_steady_census)
-  uint64_t steady_sub[16] = {};  // the sub-timers' sums
+  // pgr4-nx (2026-12-08): the census switch read once (a call and a guard at ~40 places a draw before), and its arrays
+  // zeroed only with it on.
+  const bool steady_on = SteadyCensusOn();
+  const uint64_t steady_t0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
+  uint64_t steady_st[9];  // the sections' boundaries (pgr4_steady_census)
+  uint64_t steady_sub[16];  // the sub-timers' sums
+  if (steady_on) [[unlikely]] {
+    std::memset(steady_st, 0, sizeof(steady_st));
+    std::memset(steady_sub, 0, sizeof(steady_sub));
+  }
   // It keeps what the persistent shared constants, the pushed constants and the chain's hints make possible.
   // banjo-nx (round 4, ARM): the switches read once, one guard a draw.
   struct Config {
@@ -16142,13 +16156,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // (PrepareGeometry; Draw*UP's own vertices and indices among them). Nothing is recorded for either.
   Geometry geometry;
   CachedStream *whole_copies[kMaxVertexStreams] = {};
-  const uint64_t steady_g0 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
+  const uint64_t steady_g0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
   steady_st[1] = steady_g0;
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
                                          declaration->layout_hash, geometry, whole_copies);
   if (!whole && !PrepareGeometry(device, call, geometry))
     return FastMiss(kFastGeometry);
-  const uint64_t steady_g1 = SteadyCensusOn() ? SteadyTicks() : 0;
+  const uint64_t steady_g1 = steady_on ? SteadyTicks() : 0;
   steady_st[2] = steady_g1;
   // banjo-nx (2026-10-27, render thread night, A/B 30): a whole-buffer draw whose vertex shader never reads the vertex
   // index draws with its base vertex (the hardware adds it to each index) from copies bound at their start, rather than
@@ -16175,7 +16189,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   SyncBound(s);
   // The targets: the draw before's, or gathered again as DrawStateLocked gathers them (with the smaller depth target
   // left out for a draw that does not use it).
-  uint64_t steady_sub_t0 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: targets and hand-over
+  uint64_t steady_sub_t0 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: targets and hand-over
   Targets gathered;
   if (targets_changed && pk_targets) {
     gathered = pk->targets;  // banjo-nx (2026-10-28, host packets): the same state and surfaces, the same targets
@@ -16210,7 +16224,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
                            u32(device.dev().m_ValuesPacket.StencilRefMask),
                            u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu);  // dmc_devil-nx: MakeKey's mask
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[0] += SteadyTicks() - steady_sub_t0;
   // banjo-nx (2026-10-28, cache-miss audit 2): the targets' write counters the draw bumps at its end (a miss there).
   for (u32 i = 0; i < targets.color_count; ++i)
@@ -16291,7 +16305,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool check_index = exports_pending && call.indexed && (!export_generation_same || !f.export_index_ok ||
                                                                (fields & kFieldIndex));
   const bool check_textures = exports_pending && (!export_generation_same || !f.export_textures_ok || textures_inputs);
-  uint64_t steady_sub_t1 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: texture prefetch
+  uint64_t steady_sub_t1 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: texture prefetch
   if (textures_inputs || check_textures || verify) {
     for (u32 bits = texture_mask; bits; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
@@ -16308,7 +16322,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         const u32 va = SlotTextureVa(device, r);
         if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
           __builtin_prefetch(&header->Format);
-        if (TextureMemo4WayOn()) {
+        // pgr4-nx (2026-12-08, A/B 501): not for a slot its last answer holds the address and fetch words of (FillTextures
+        // answers it there, without the memo: four lines asked for in vain, ~1.7 % of FastDrawLocked's samples in e17).
+        const SlotLast &last = g_slot_last[r];
+        if (ab != 501 && last.valid && last.va == va && SameBytes<24>(last.device, fetches[r].dword)) {
+        } else if (TextureMemo4WayOn()) {
           PrefetchTextureMemoSet4(va, fetches[r]);  // pgr4-nx (A/B 496): the set's compared lines, no lookup
         } else {
           const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
@@ -16318,7 +16336,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       }
     }
   }
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[1] += SteadyTicks() - steady_sub_t1;
   // banjo-nx (2026-10-27, Phase A): the slots' objects as the recording gave them, every slot of the mask (else the
   // headers, below).
@@ -16420,7 +16438,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   }
 
   // Textures.
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_st[3] = SteadyTicks();  // pgr4-nx (pgr4_steady_census)
   // banjo-nx (2026-10-27, render thread night, A/B 31): a draw that samples nothing (the shadow maps' depth-only draws)
   // leaves the texture words in the block as the draw before set them: its shaders read none of them, and the next
@@ -16438,7 +16456,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     f.fx_float_sampled = f.fx_words_viewed = 0;
     f.layout_epoch = g_layout_epoch;
   } else if (textures_inputs) {
-  uint64_t steady_sub_t2 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: FillTextures
+  uint64_t steady_sub_t2 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: FillTextures
     // pgr4-nx (2026-12-07, pgr4_texture_slots_kept, A/B 492): the slots whose inputs are the last fill's kept as that
     // fill left them (FillTextures would answer them by the slot's last answer, words already in the block): sampled
     // then and now, filled through the memo then (textures_valid), the same device bytes (fetch constant and texture
@@ -16483,7 +16501,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     bool all_memo = false;
     const uint64_t bind_gen_before = g_texture_bind_gen;
     g_handover_targets = &targets;
-    const bool fill_census = SteadyCensusOn();  // pgr4-nx (pgr4_steady_census): the call's case and time
+    const bool fill_census = steady_on;  // pgr4-nx (pgr4_steady_census): the call's case and time
     const uint64_t fill_t0 = fill_census ? SteadyTicks() : 0;
     const uint64_t fill_last0 = g_tex_last, fill_memo0 = g_tex_memo, fill_bind0 = g_tex_bind;
     FillTextures(device, texture_mask & ~keep_mask, sc, f.fx, &all_memo, fetches, nullptr, nullptr, keep_mask);
@@ -16517,9 +16535,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     // pgr4-nx (A/B 492): the generation this fill's answers hold at; none when its own binds moved it (they may have
     // moved a bucket an earlier answer of the mask reads: the next fill asks every slot again).
     f.texture_bind_gen = g_texture_bind_gen == bind_gen_before ? g_texture_bind_gen : 0;
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[2] += SteadyTicks() - steady_sub_t2;
-  uint64_t steady_sub_t3 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: after the fill
+  uint64_t steady_sub_t3 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: after the fill
     for (u32 bits = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u); bits && all_memo; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
       const u32 va = SlotTextureVa(device, r);
@@ -16545,7 +16563,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       f.fx_words_viewed += fx.words_viewed;
     }
     f.layout_epoch = g_layout_epoch;
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[3] += SteadyTicks() - steady_sub_t3;
   } else {
     // The headers (guest memory, which no device field covers) the same, or the slots filled again.
@@ -16630,9 +16648,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   }
 
   // The bools and the alpha test (the alpha-to-mask test depends on the pixel shader drawn and the first target).
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_st[4] = SteadyTicks();  // pgr4-nx (pgr4_steady_census)
-  uint64_t steady_sub_t4 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: bools
+  uint64_t steady_sub_t4 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: bools
   u32 alpha_test_func = f.alpha_test_func;
   if (((fields & (kFieldBools | kFieldViewPackets)) || entries_changed || depth_only != f.depth_only ||
        targets_changed) &&
@@ -16674,11 +16692,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     SetShared(sc, sc.alpha_threshold, threshold);
     alpha_test_func = func;
   }
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[4] += SteadyTicks() - steady_sub_t4;
 
   // The viewport.
-  uint64_t steady_sub_t5 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: viewport
+  uint64_t steady_sub_t5 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: viewport
   const bool viewport_inputs = (fields & (kFieldViewPackets | kField29C0 | kFieldPredication)) ||
                                f.viewport_tiles != g_tiles.size() ||
                                f.viewport_predication != g_replay_predication || targets_changed;
@@ -16706,7 +16724,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       SetShared(sc, sc.pad_1352[1], std::bit_cast<float>(InternalHeightsWord()));
     }
   }
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[5] += SteadyTicks() - steady_sub_t5;
 
   // What depends on the call: the geometry's vertex index offset, the bound fetches and the fetch data.
@@ -16721,7 +16739,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // their lines to the GPU again at every draw): the last draw's entries kept, zeroed, described again, compared.
   constexpr u32 kBoundEntries = sizeof(SharedConstants::bound_fetch) / sizeof(SharedConstants::bound_fetch[0]);
   static_assert(kBoundEntries <= 32);
-  uint64_t steady_sub_t6 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: fetch data
+  uint64_t steady_sub_t6 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: fetch data
   // pgr4-nx (2026-12-08, A/B 498): the fetch slots 64-95 and screen_space before this section, and the lines then
   // written, to tell a write of the copies' offsets and byte count alone (below).
   const bool lines_narrow = SpecLinesNarrowOn();
@@ -16846,13 +16864,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     g_sc_spec_exempt |= exempt;
     g_spec_lines_exempted += exempt != 0;
   }
-  if (SteadyCensusOn()) [[unlikely]] {
+  if (steady_on) [[unlikely]] {
     steady_sub[6] += SteadyTicks() - steady_sub_t6;
     SteadyCase(keep_fetch ? 7 : fetch_mask == 0 ? 6 : 8, steady_sub_t6);  // none, kept, uploaded
   }
 
   // The float constants (the groups the recording says changed), then the shared constants' marked lines.
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_st[5] = SteadyTicks();  // pgr4-nx (pgr4_steady_census)
   static constexpr u32 kNoRegisters[8] = {};
   static constexpr u32 kAllRegisters[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
@@ -16870,7 +16888,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       }
     }
   }
-  uint64_t steady_sub_t7 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: float constants
+  uint64_t steady_sub_t7 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: float constants
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
 #if defined(PLUME_DEKO3D)
   g_diag_draw_no_ps = !ps;  // banjo-nx (2026-10-28, diagnostic)
@@ -16886,9 +16904,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   }
   g_bound.vs_constants.replay = 0;
   g_bound.ps_constants.replay = 0;
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[7] += SteadyTicks() - steady_sub_t7;
-  uint64_t steady_sub_t8 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: shared constants
+  uint64_t steady_sub_t8 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: shared constants
   banjo::renut_gpu::CountPushedConstants(1, 2);
   plume::RenderBuffer *memexport = MemExportBufferLocked(s);
   if (!memexport)
@@ -16903,7 +16921,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   SetShared(sc, sc.memexport_address, memexport_address);
   banjo::renut_gpu::record::BindMemExport(cmd, memexport);
   PushSharedConstants(cmd, sc);
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[8] += SteadyTicks() - steady_sub_t8;
   // Port 458 (the cache-key audit, gap 2): the buffer's fetch slot lines are this draw's now, not the zeros
   // DrawStateLocked's fetch_slots_skip takes them for (it would leave them unpushed and drop their dirty marks).
@@ -16911,11 +16929,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   banjo::renut_gpu::CountSharedConstants(false);
 #endif
 
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_st[6] = SteadyTicks();  // pgr4-nx (pgr4_steady_census)
   // The pipeline key and the pipeline: the draw before's when nothing MakeKey reads changed; else from the pipeline
   // cache (FastPipeline) by the render state's epoch and the rest of the key's inputs; else made and looked up.
-  uint64_t steady_sub_t9 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: render state
+  uint64_t steady_sub_t9 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: render state
   const int ab_off = ab;
   bool rs_new = targets_changed;  // the key reads the targets' formats and samples
   const bool rs_key_words = RsKeyWordsOn();  // deadpool-nx (deadpool_rs_key_words)
@@ -16981,13 +16999,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                                                     : RenderStateIdLocked(key_rs, targets);
     }
   }
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[9] += SteadyTicks() - steady_sub_t9;
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
   const u32 misc = call.primitive | u32(geometry.per_instance) << 8 | alpha_test_func << 9 | u32(ab_off) << 16;
   const ShaderCacheEntry *const ps_entry = ps ? ps->entry : nullptr;
   // banjo-nx (2026-11-21, A/B 172): the spec answers kept (SpecKeep) or made.
-  uint64_t steady_sub_t10 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: spec
+  uint64_t steady_sub_t10 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: spec
   SpecKeep *sk_ptr = g_spec_cur;  // pgr4-nx (A/B 491): the current keep, or another of the pool below
   const u32 sk_mask = AsuraSpecWrittenTargetsOn() ? (u32(dev.m_ValuesPacket.ColorMask) & 0xFFFFu) : 0xFFFFu;  // asura-nx
   const u32 sk_colors = std::min<u32>(targets.color_count, 4u);
@@ -17006,7 +17024,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         return false;
     return true;
   };
-  const uint64_t spec_case_t0 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
+  const uint64_t spec_case_t0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
   bool sk_hit = sk_cacheable && sk_holds(*sk_ptr);
   bool sk_by_words = false;
   if (sk_hit && (g_spec_lines_seen & kSpecLines) != 0) {
@@ -17133,7 +17151,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     g_spec_lines_seen = 0;
   }
-  if (SteadyCensusOn()) [[unlikely]] {
+  if (steady_on) [[unlikely]] {
     steady_sub[10] += SteadyTicks() - steady_sub_t10;
     SteadyCase(!sk_hit ? 3 : sk_by_words ? 4 : 5, spec_case_t0);  // made, kept by their words, kept
   }
@@ -17148,7 +17166,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // and fetch spec against the spec answers: FetchSpecDiffers alone 0.7 % of the render thread in the console's Tokyo
   // race) only when the answers were made again since the kept key was last found to agree with them, or the key is
   // another: the same answers and the same key compare the same. 82-85 % of the race's draws keep their answers.
-  uint64_t steady_sub_t11 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: key and pipeline
+  uint64_t steady_sub_t11 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: key and pipeline
   const bool spec_key_kept = f.kp && f.key_spec_kp == f.kp && f.key_spec_gen == g_spec_gen && KeySpecKeptOn() &&
                              ab_off != 489;
   g_key_spec_kept += spec_key_kept;
@@ -17279,12 +17297,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       f.pipeline = made;
     }
   }
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[11] += SteadyTicks() - steady_sub_t11;
   plume::RenderPipeline *pipeline = f.pipeline;
   if (!pipeline)
     return -1;
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_st[7] = SteadyTicks();  // pgr4-nx (pgr4_steady_census)
   // pgr4-nx (A/B 489): the key at kp agrees with these spec answers now (kept, found or made from them above).
   f.key_spec_gen = g_spec_gen;
@@ -17300,7 +17318,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // framebuffer retired, a depth target handed over, or the GPU profile's per-target marks.
   // banjo-nx (2026-10-28, banjo_deko3d_depth_handover_readonly): a handed-over depth target bound again only for a draw
   // that writes its depth or stencil (BindTargets then draws the resolve first).
-  uint64_t steady_sub_t12 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: bind targets
+  uint64_t steady_sub_t12 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: bind targets
   const u32 fast_dc = f.kp_hot.depth_control;
   const bool fast_depth_writes = ((fast_dc & 2) && (fast_dc & 4)) ||
                                  DmcStencilWrites(fast_dc, f.kp_hot.stencil_ref_mask);  // dmc_devil-nx
@@ -17329,7 +17347,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     f.framebuffer_epoch = FramebufferEpochLocked();
   }
   g_uip.draw_ok = false;
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[12] += SteadyTicks() - steady_sub_t12;
 #if defined(PLUME_DEKO3D)
   if (plume::Deko3DRefreshPipeline(pipeline))
@@ -17337,7 +17355,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (g_bound.pipeline != pipeline)
     plume::Deko3DPrefetchPipelineShaders(pipeline);  // banjo-nx (2026-10-27): while the viewport and layout go first
 #endif
-  uint64_t steady_sub_t13 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: viewport, pipeline and push binds
+  uint64_t steady_sub_t13 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: viewport, pipeline and push binds
   SetViewport(cmd, f.viewport.viewport, f.viewport.scissor, targets.color_count);
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
@@ -17405,12 +17423,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     g_bound.shared_words_set = true;
   }
 #endif
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[13] += SteadyTicks() - steady_sub_t13;
   // banjo-nx (2026-11-21, its lean batch): sasrt_rt4_export_reads_fast's call apart, so the common call keeps the
   // constant empty streams (one call with the runtime value left LTO no specialised copy of BindStreams for the fast
   // path: one 14 KB copy at every draw).
-  uint64_t steady_sub_t14 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: streams
+  uint64_t steady_sub_t14 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: streams
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, base_draw ? 0u : geometry.whole_base,
                                 geometry.zero_stride_mask)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
@@ -17418,9 +17436,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                              : !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, GpuStreams{}, nullptr))
     return -1;
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[14] += SteadyTicks() - steady_sub_t14;
-  uint64_t steady_sub_t15 = SteadyCensusOn() ? SteadyTicks() : 0;  // pgr4_steady_census: bookkeeping and draw
+  uint64_t steady_sub_t15 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: bookkeeping and draw
   if (targets_changed || (key_inputs && banjo::renut_gpu::DiagGpuShadersOn()) || SasrtProfileVsOn())
     f.profile_label = UINT32_MAX;  // the label reads the targets (and with the shaders' breakdown the shader and key)
   if (gpu_profile::Timed()) {
@@ -17492,7 +17510,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
     cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, base_draw ? geometry.whole_base : 0u, 0);
   }
-  if (SteadyCensusOn()) [[unlikely]]
+  if (steady_on) [[unlikely]]
     steady_sub[15] += SteadyTicks() - steady_sub_t15;
   f.seq = chain.seq;
   if (targets_changed) {
@@ -17563,7 +17581,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   g_last_draw_kind = DrawKindOf(targets, ps);  // banjo-nx (2026-10-27): the census's
   g_last_draw_fields = fields;
   g_last_draw_fast = true;
-  if (SteadyCensusOn()) [[unlikely]] {
+  if (steady_on) [[unlikely]] {
     // pgr4-nx (2026-12-07, pgr4_steady_census): this draw's moved inputs.
     constexpr u32 kGeometryFields = kFieldVertexFetch | kFieldStreams | kFieldIndex | kFieldUnread;
     const bool moved[kSwCount] = {(fields & ~kGeometryFields) != 0, targets_changed, textures_inputs,
