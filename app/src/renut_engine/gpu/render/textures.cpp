@@ -707,6 +707,7 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
       }
     }
     banjo::renut_gpu::CountTextureCards(bytes, 0);
+    g_refresh_kind = 2;  // pgr4-nx (pgr4_steady_census): proven by the cards
     return t.last_hash;
   }
   const uint64_t hash = sampled ? SampleHash(fetch, t) : ContentHash(fetch, t);
@@ -2958,8 +2959,10 @@ uint32_t g_texture_page_epochs[kTextureEpochBuckets] = {};  // banjo-nx (2026-10
 uint64_t g_texture_bind_gen = 1;  // banjo-nx (2026-10-27, Phase A): textures.h
 uint32_t g_texture_va_epochs[kTextureEpochBuckets] = {};
 
+u32 g_refresh_kind = 0;  // pgr4-nx (2026-12-08): textures.h
 bool RefreshBindingLocked(u32 texture_va, const TextureFetch &device_fetch, const BindEffects &fx) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kRefreshBinding);  // blur-nx (2026-11-17)
+  g_refresh_kind = 0;
   HostTexture *t = fx.transition[0];
   if (!t || fx.depth_source || fx.words_viewed || fx.handover_surface || fx.handover_image || fx.transition[1])
     return false;
@@ -2995,12 +2998,15 @@ bool RefreshBindingLocked(u32 texture_va, const TextureFetch &device_fetch, cons
   }
   t->checked_frame = g_frame;
   if (!fetch.Tiled()) {
+    g_refresh_kind = 1;
     RefreshLinearLocked(*t, fetch);
   } else {
+    g_refresh_kind = 3;  // (CheckedHash makes it 2 when the cards prove the bytes)
     const uint64_t hash = CheckedHash(fetch, *t, true);
     if (!t->uploaded || hash != t->content_hash) {
       t->content_hash = hash;
       t->uploaded = Upload(*t, fetch, false);
+      g_refresh_kind = 4;
     }
   }
   return true;

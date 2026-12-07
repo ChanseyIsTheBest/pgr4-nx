@@ -289,6 +289,10 @@ inline u32 TextureEpochBucket(u32 key) { return (key * 0x9E3779B1u) >> 20; }
 // banjo-nx (2026-10-27, Phase A: texture objects): raised with every bucket either count raises, so an answer whose
 // epoch was checked at this generation still holds without reading the buckets (render/draw.cpp TextureObject).
 extern uint64_t g_texture_bind_gen;
+// pgr4-nx (2026-12-08, pgr4_steady_census): how the last RefreshBindingLocked answered (render/draw.cpp's census):
+// 0 at once (a resolve's alias, GPU-written, checked this frame) or not at all, 1 linear (RefreshLinearLocked),
+// 2 tiled with clean cards, 3 tiled hashed and the same, 4 tiled hashed and uploaded.
+extern u32 g_refresh_kind;
 inline void BumpTexturePage(u32 page) {
   ++g_texture_page_epochs[TextureEpochBucket(page)];
   ++g_texture_bind_gen;

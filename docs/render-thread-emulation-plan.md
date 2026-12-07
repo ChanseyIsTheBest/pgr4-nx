@@ -832,6 +832,32 @@ emulation (no inlining or layout work: PGO and LTO do that).
   its transition target (~22 % of FillTextures' samples in e28); with four ways it now asks for the set's lines and
   the second pass looks the entry up. Ryujinx ft1 clean (304,228 draws verified, 0 differ); console e30 **-1.7 % a
   draw** (71 cycles, spread 1.32), 12.75 against 12.97 us.
+- **`pgr4_mesh_next_prefetch` (A/B 507):** a frame's draws come in the last frame's order, but each mesh object's
+  entry (2 MB of them) was asked for only as its probe hashed the key, and touched straight after (the first compare
+  ~12 % of WholeGeometryTry's e28 samples); its reproof's copies and cards only as they were proven. Each entry now
+  keeps the entries the next two mesh draws took after it (12 free bytes of its third line): a hit asks for the lines
+  of the entry two draws on and, from the next one's (asked for a draw ago), the copies and card lines its reproof
+  will read. Prefetches only. Ryujinx nx1 clean (306-309k draws verified a window, 0 differ; ~260k entries a 10 s
+  asked for ahead). Console e31 (with 508, 35 cycles each): **+1.0 % a draw** (+0.13 us, spread 1.15 us: under one
+  standard error): no gain shown. The chain's read of the next entry for its reproof is a miss of its own when that
+  entry's lines have not come yet, and the links dirty the entries' lines: what it hides it pays back.
+- **`pgr4_texture_epoch_prefetch` (A/B 508):** the two epoch buckets a slot's answer compares (16 KB tables 8 KB apart)
+  were read cold at the compare (~12 % of FillTextures' e28 samples); the first pass asks for both with the memo set.
+  Console e31 (37 cycles): **+3.7 % a draw** (+0.45 us, spread 1.19 us: ~2.3 standard errors), worse.
+- **`pgr4_rr_covered_skip` (A/B 509):** a fast draw's write of a colour target with a tracked resolve
+  (ssasr_resolve_dirty_rect) read the four entries' destinations (five lines of the target) and noted its rect into
+  each, though the main resolve's union is the whole target a few draws into the frame (~2 % of the render thread in
+  e28 with the caller's test). The draws are counted on the target's hot line (each entry's count is the target's less
+  its base: the resolve's test of every write being known reads the same number), and only the entries whose union is
+  not whole yet are read (a mask beside the count, every entry opened again where the target's size is set). Exact:
+  every rect is cut to the target, so a whole union is what any later draw leaves. Checked under the fast-draw verify
+  (the mask against the destinations, a closed entry's union against the whole target): Ryujinx rc1 and e33v, no
+  find, 258-275k draws verified a window, 0 differ, partial resolve copies still taken. Console e33 **-3.0 % a draw**
+  (74 cycles, -0.39 us, spread 1.14 us: ~3 standard errors), 12.64 against 13.03 us.
+- **Two exact trims with it (no A/B of their own, under the noise):** 498's copy of the 32 fetch slots is taken where
+  the fetch section starts, not at every draw (the section is skipped at ~60 % of the race's draws, A/B 500, and writes
+  nothing then); the EDRAM stencil note takes the four key fields it reads from the fast path's hot copy (KeyHot)
+  instead of the key's third and fourth lines at every fast draw (EdramStencilNoteDrawLocked ~0.8 % in e28).
 - **The stage's commands by kind (pgr4_proxy_op_census, run e28, the race, ~760k draws a 10 s):** float constant pushes
   1.24-1.35M (1.7 a draw), DrawIndexed 757-819k, SetVertexBuffers 740-791k (each mesh's copies are another binding),
   shared constant pushes 623-661k and their line notes 280-306k, SetPipeline 157-167k, SetIndexBuffer 84-97k (the
