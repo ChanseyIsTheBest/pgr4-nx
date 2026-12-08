@@ -1428,6 +1428,7 @@ const char *AbName(int target) {
   case 551: return "the texel step words kept by their inputs (pgr4_step_inputs_kept)";
   case 552: return "texture memo epochs by the binding generation (pgr4_memo_bind_gen)";
   case 553: return "FastForceFields asked only with a window given";
+  case 554: return "the switch table's fifth batch (counts, Timed, repeat ring, three A/B switches)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

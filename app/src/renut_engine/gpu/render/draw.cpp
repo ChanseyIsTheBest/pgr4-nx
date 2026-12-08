@@ -655,6 +655,20 @@ namespace renut::gpu {
 [[gnu::always_inline]] static inline bool IsDeko3DSw() {
   return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsIsDeko3D, [] { return IsDeko3D(); });
 }
+// pgr4-nx (2026-12-09, A/B 554): three switches that take the A/B half (6, 75, 7), through the switch table at the render
+// thread's own sites in this file (their other callers read them as before).
+[[gnu::always_inline]] static inline bool ExactStreamsSw() {
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsExactStreams,
+                                             [] { return ::banjo::renut_gpu::ExactStreamsOn(); });
+}
+[[gnu::always_inline]] static inline bool DepthHandOverSampledSw() {
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsDepthHandOverSampled,
+                                             [] { return ::banjo::renut_gpu::DepthHandOverSampledOn(); });
+}
+[[gnu::always_inline]] static inline bool BoolSpecSw() {
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsBoolSpec,
+                                             [] { return ::banjo::renut_gpu::BoolSpecOn(); });
+}
 
 // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling / A/B 87): a colour clear of 's' (its writes counted already): its
 // rect goes with the sibling, or the sibling ends when four are taken.
@@ -3761,7 +3775,7 @@ uint64_t g_kept_unhanded = 0;  // the 10 s line's: draws that skipped the tests
                                                             const plume::RenderRect *cover = nullptr) {
   const bool writes = ((depth_control & 2) && (depth_control & 4)) ||
                       DmcStencilWrites(depth_control, stencil_ref_mask);  // dmc_devil-nx
-  const bool sampled = banjo::renut_gpu::DepthHandOverSampledOn();
+  const bool sampled = DepthHandOverSampledSw();  // pgr4-nx (A/B 554)
   g_handover_depth_readonly = sampled && !writes;
   for (uint32_t i = 0; i < t.color_count; ++i) {
     if (t.colors[i]->handed && (!DmcColorHandOverReadonlyOn() || ((color_mask >> (4 * i)) & 0xFu) != 0u))
@@ -8293,7 +8307,7 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
     return false;
   CachedIndices &c = entry->second;
   c.last_used = g_stream_cache_frame;
-  if (banjo::renut_gpu::ExactStreamsOn()) {
+  if (ExactStreamsSw()) {
     // banjo-nx (2026-10-17): banjo_renut_exact_streams, as for streams. A changed range is dropped and the draw reads
     // it itself (TrackIndices hashes it again).
     if (c.proven_flush != g_flush_serial &&
@@ -8979,7 +8993,7 @@ constexpr u32 kWholeIndexPrimitive = 0x80000000u;  // a whole index buffer's key
 bool ProveStreamCopy(const StreamKey &key, CachedStream &c) {
   if (!c.copy)
     return false;
-  if (banjo::renut_gpu::ExactStreamsOn()) {
+  if (ExactStreamsSw()) {
     if (c.proven_flush != g_flush_serial &&
         CardsProve(key.guest, size_t(key.count) * key.stride, c.proven_flush, c.hash)) {
       c.proven_flush = g_flush_serial;
@@ -9009,7 +9023,7 @@ bool ProveIndexCopy(const IndexKey &key, CachedIndices &c) {
   if (!c.copy)
     return false;
   const size_t bytes = size_t(key.count) * (key.is32 ? 4 : 2);
-  if (banjo::renut_gpu::ExactStreamsOn()) {
+  if (ExactStreamsSw()) {
     if (c.proven_flush != g_flush_serial && CardsProve(key.src, bytes, c.proven_flush, c.hash)) {
       c.proven_flush = g_flush_serial;
     } else if (c.proven_flush != g_flush_serial) {
@@ -9561,7 +9575,7 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) 
   c.whole = true;  // banjo-nx (2026-10-28): the answers, mesh objects and last pointers that may hold it
   if (c.copy)
     return ProveStreamCopy(key, c) ? &c : WholeMiss<CachedStream>(kWhyStreamDropped);
-  if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
+  if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !ExactStreamsSw())
     return WholeMiss<CachedStream>(kWhyStreamDynamic);
   const u32 bytes = key.count * hs.host_stride;
   // sasrt-nx (2026-12-03, the render thread off Ocean View): a stream refused for overlapping in the last
@@ -9657,7 +9671,7 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
   c.whole = true;  // blur-nx (2026-11-18, #36): the mesh objects and the whole-repeat answer may hold it
   if (c.copy)
     return ProveIndexCopy(key, c) ? &c : WholeMiss<CachedIndices>(kWhyIndexDropped);
-  if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
+  if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !ExactStreamsSw())
     return WholeMiss<CachedIndices>(kWhyIndexDynamic);
   const size_t guest_bytes = size_t(key.count) * (key.is32 ? 4 : 2);
   if (!WholeRangeHeld(key.src, guest_bytes, c.whole_seen))
@@ -10469,7 +10483,7 @@ u32 g_whole_repeat_next = 0;
 bool WholeRepeatHit(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const u32 *strides,
                     const HostVertexLayout &layout, uint64_t layout_hash, int64_t base, Geometry &g,
                     CachedStream *copies[kMaxVertexStreams]) {
-  const bool ring = sasrt::gpu_round::On(sasrt::gpu_round::kRt2RepeatRing);
+  const bool ring = ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsRepeatRing, [] { return sasrt::gpu_round::On(sasrt::gpu_round::kRt2RepeatRing); });
   const WholeRepeat *found = nullptr;
   for (u32 i = 0; i < (ring ? 4u : 1u); ++i) {
     const WholeRepeat &c = g_whole_repeats[i];
@@ -10544,7 +10558,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   const bool hb_census = ::renut::gpu::host_batch::CensusOn();
   if (hb_census)
     ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kWholeTries);
-  const bool repeat_on = !exports_pending && !g_draw_resources && banjo::renut_gpu::ExactStreamsOn() &&
+  const bool repeat_on = !exports_pending && !g_draw_resources && ExactStreamsSw() &&
                          ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsHbWholeRepeat, [] {  // pgr4-nx (A/B 548)
                            return ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kWholeRepeat);
                          });
@@ -10806,7 +10820,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     repeat_keep = (active_mask & ~keyed) == 0;
   }
   if (repeat_keep) {
-    const bool ring = sasrt::gpu_round::On(sasrt::gpu_round::kRt2RepeatRing);  // sasrt-nx (2026-11-20)
+    const bool ring = ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsRepeatRing, [] { return sasrt::gpu_round::On(sasrt::gpu_round::kRt2RepeatRing); });  // sasrt-nx (2026-11-20)
     WholeRepeat &r = g_whole_repeats[ring ? (g_whole_repeat_next++ & 3u) : 0u];
     r.valid = true;
     r.vs = &vs;
@@ -11105,7 +11119,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     CachedStream *const cached = queued && src.stride && !src.held ? RangeEntry(key, src.data) : nullptr;  // sasrt-nx: a kept export's is not cached
     if (cached) {
       cached->last_used = g_stream_cache_frame;
-      if (cached->copy && banjo::renut_gpu::ExactStreamsOn()) {
+      if (cached->copy && ExactStreamsSw()) {
         // banjo-nx (2026-10-17): banjo_renut_exact_streams. The copy's guest bytes hashed whole on its first use
         // after each kick; changed, it is dropped and the stream converted below, as an uncached one.
         if (cached->proven_flush != g_flush_serial &&
@@ -13147,7 +13161,7 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   std::memcpy(key.fetch_types_hi, fetch_spec.types_hi, sizeof(key.fetch_types_hi));
   // banjo-nx (banjo_gpu_bool_spec): the draw's values of the bools its shaders specialise (the same words the shaders
   // read at run time, SharedConstants.booleans).
-  if (banjo::renut_gpu::BoolSpecOn()) {
+  if (BoolSpecSw()) {
     const u32 *vm = BoolSpecMask(vs);
     const u32 *pm = ps ? BoolSpecMask(ps) : nullptr;
     bool any = false;
@@ -17717,7 +17731,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     const u32 depth_control = u32(device.dev().m_ControlPacket.DepthControl);
     const bool writes = ((depth_control & 2) && (depth_control & 4)) ||
                         DmcStencilWrites(depth_control, u32(device.dev().m_ValuesPacket.StencilRefMask));
-    g_handover_depth_readonly = banjo::renut_gpu::DepthHandOverSampledOn() && !writes;
+    g_handover_depth_readonly = DepthHandOverSampledSw() && !writes;
     ++g_kept_unhanded;
   } else {
     DmcFullscreenTakeLocked(device, targets, device_ps, call, u32(device.dev().m_ValuesPacket.ColorMask));  // dmc_devil-nx
@@ -18579,7 +18593,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // deadpool-nx (2026-11-17, deadpool_rs_key_words): the bools as MakeKey reads them (rs[10..17] & the vertex and the
   // draw's pixel shader's BoolSpecMask; none without the bool specialisation), made again when they, the shaders (the
   // entries, the depth-only answer that drops the pixel shader) or BoolSpecOn() (A/B 7) may have changed.
-  const bool bool_spec = rs_key_words && banjo::renut_gpu::BoolSpecOn();
+  const bool bool_spec = rs_key_words && BoolSpecSw();
   if (rs_key_words && (!rs_was_valid || rs_new || entries_changed || depth_only != f.depth_only ||
                        (fields & kFieldBools) || bool_spec != f.rs_bool_spec)) {
     u32 masked[8] = {};
