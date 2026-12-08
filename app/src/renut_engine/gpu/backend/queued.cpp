@@ -283,7 +283,10 @@ std::atomic<uint64_t> g_pool_new{0}, g_pool_deleted{0};
 // deadpool-nx (deadpool_capture_binding_reset): a capture's binding cleared before its next use.
 inline bool BindingResetOn() {
   static std::atomic<int8_t> latch{0};  // port 459: latched without a guard
-  return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(deadpool_capture_binding_reset)); });
+  // pgr4-nx (A/B 548): through the switch table (a key: fixed, whichever thread fills it)
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsBindingReset, [] {
+    return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(deadpool_capture_binding_reset)); });
+  });
 }
 // pgr4-nx (2026-12-08): see CapturePool::Give.
 // Off by default: console e48 +1.0 % a draw (73 cycles, about one standard error), no gain.
@@ -1679,7 +1682,10 @@ bool DeltasOn() {
 }
 bool ChainConstantsOn() {
   static std::atomic<int8_t> on{0};
-  return LatchedSwitch(on, [] { return DeltasOn() && REXCVAR_GET(banjo_renut_snapshot_deltas_constants); });
+  // pgr4-nx (A/B 548): through the switch table (keys: fixed)
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsChainConstants, [] {
+    return LatchedSwitch(on, [] { return DeltasOn() && REXCVAR_GET(banjo_renut_snapshot_deltas_constants); });
+  });
 }
 // bangaio-nx (2026-10-29, ARM): these read the latched switches (banjo_renut_tuning.h, plain loads), not function
 // statics: each static's guard was a load-acquire at every draw on the game thread (the v4 console profile).
@@ -1707,7 +1713,10 @@ bool DeferredChainOn() {
   return LatchedSwitch(on, [] { return bool(REXCVAR_GET(banjo_renut_deferred_chain)); });
 }
 bool DeltasVerifyOn() {
-  return banjo::renut_gpu::Latch().deltas_verify;  // bangaio-nx (2026-10-29): latched (with the deltas on)
+  // pgr4-nx (A/B 548): through the switch table (DeviceForDraw asks twice a draw)
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsDeltasVerify, [] {
+    return banjo::renut_gpu::Latch().deltas_verify;  // bangaio-nx (2026-10-29): latched (with the deltas on)
+  });
 }
 
 // The original draw calls consume the device's dirty masks as they write

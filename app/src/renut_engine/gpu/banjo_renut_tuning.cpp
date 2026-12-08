@@ -1422,6 +1422,9 @@ const char *AbName(int target) {
   case 544: return "the draw path's switches from one table (pgr4_draw_switch_table)";
   case 546: return "the switch table's second batch (59 more switches)";
   case 547: return "the switch table's third batch (the hot functions' local switches)";
+  case 548: return "the switch table's fourth batch (latched structs' switches at the hot sites)";
+  case 549: return "the spec keep held from the draw before (pgr4_spec_held)";
+  case 550: return "the aliased-colour call only with the depth restore on";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

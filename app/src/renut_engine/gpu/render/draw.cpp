@@ -650,6 +650,12 @@ REXCVAR_DECLARE(bool, banjo_renut_neon_compare);  // banjo-nx (2026-10-20, from 
 
 namespace renut::gpu {
 
+// pgr4-nx (2026-12-09, A/B 548): the back end from the switch table (fixed once resolved): IsDeko3D read a byte of its
+// own (ActiveBackend's, behind a GOT entry) at every draw (0.4 % of the line bench's render thread in e84).
+[[gnu::always_inline]] static inline bool IsDeko3DSw() {
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsIsDeko3D, [] { return IsDeko3D(); });
+}
+
 // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling / A/B 87): a colour clear of 's' (its writes counted already): its
 // rect goes with the sibling, or the sibling ends when four are taken.
 void NoteSiblingClear(HostSurface &s, const plume::RenderRect &host_rect) {
@@ -3374,7 +3380,7 @@ REXCVAR_DEFINE_BOOL(ssasr_diag_ui_depth_rect, false, "SSASR/GPU",
                     "Diagnostic: the rect the draws after the composite use of the UI depth target, every 10 s")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 [[gnu::always_inline]] inline bool SsasrResolveDirtyOn() {
-  static const bool on = REXCVAR_GET(ssasr_resolve_dirty_rect) && IsDeko3D();
+  static const bool on = REXCVAR_GET(ssasr_resolve_dirty_rect) && IsDeko3DSw();
   return on && banjo::renut_gpu::g_ab_off_plain != 317 && banjo::renut_gpu::g_ab_off_plain != 327;
 }
 uint64_t g_rr_partial = 0, g_rr_partial_px = 0, g_rr_full_px = 0, g_rr_none = 0;  // the resolves so (the 10 s line)
@@ -3446,7 +3452,7 @@ struct UiDepthPartial {
   uint64_t begun = 0, strips = 0, strip_px = 0, completed = 0, cleared = 0, lost = 0;  // the 10 s line
 } g_uip;
 bool SsasrUiDepthPartialOn() {
-  static const bool on = REXCVAR_GET(ssasr_ui_depth_partial) && IsDeko3D();
+  static const bool on = REXCVAR_GET(ssasr_ui_depth_partial) && IsDeko3DSw();
   return on && banjo::renut_gpu::g_ab_off_plain != 319 && banjo::renut_gpu::g_ab_off_plain != 327;
 }
 // Fills what of 'want' (host pixels) is not filled yet.
@@ -4305,7 +4311,7 @@ bool InheritEdramSurfaceLocked(HostSurface *target, bool from_view_sync = false)
     // BOUND texture (binding 0: tools/deko3d_glsl.py makes a host shader's bindless Texture2DMS dk_ms_b0), as the depth
     // resolve's multisampled variant does (katamari-nx: Ryujinx cannot follow a bindless multisampled fetch).
     // Without it they read whatever binding 0 last held.
-    if (src_ms && IsDeko3D())
+    if (src_ms && IsDeko3DSw())
       banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &source_slot, 1);
 #endif
     cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
@@ -4769,7 +4775,7 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
                                         min_z, max_z);
     // sasrt-nx (2026-10-20): a backwards depth range (MinZ 1 to MaxZ 0) on a back end that cannot take one (D3D12): 0-1 here,
     // and the vertex shader writes the guest's depth (g_DepthRemap).
-    if (min_z > max_z && !IsDeko3D() && banjo::renut_gpu::ReverseDepthRemapOn()) {
+    if (min_z > max_z && !IsDeko3DSw() && banjo::renut_gpu::ReverseDepthRemapOn()) {
       vs.viewport.minDepth = 0.0f;
       vs.viewport.maxDepth = 1.0f;
       vs.depth_remap[0] = zs;
@@ -4848,7 +4854,7 @@ REXCVAR_DEFINE_BOOL(dmc_renut_handover_fullscreen_take, false, "Banjo/Renut",
 void DmcFullscreenTakeLocked(const GuestDevice &device, const Targets &t, const ShaderRecord *ps, const DrawCall &call,
                              u32 color_mask) {
   static const bool on = REXCVAR_GET(dmc_renut_handover_fullscreen_take);
-  if (!on || !IsDeko3D() || t.color_count == 0 || !ps || !ps->entry) [[likely]]
+  if (!on || !IsDeko3DSw() || t.color_count == 0 || !ps || !ps->entry) [[likely]]
     return;
   bool any_handed = false;
   for (u32 i = 0; i < t.color_count && i < 4; ++i)
@@ -6535,7 +6541,7 @@ u32 g_fetch_owner[d3d::kTextureFetchSlots] = {};
 // banjo-nx (deko3d renderer, docs/deko3d-renderer.md): the sampler words hold the sampler id where a texture handle has
 // it (bit 20 up), so the deko3d shaders make the handle as (texture word & 0xFFFFF) | (sampler word & 0xFFF00000): no
 // shift, and the form Ryujinx's shader translator follows back to the constant buffer (the emulator tests).
-inline u32 SamplerWord(u32 slot) { return IsDeko3D() ? slot << 20 : slot; }
+inline u32 SamplerWord(u32 slot) { return IsDeko3DSw() ? slot << 20 : slot; }
 
 }  // namespace
 
@@ -7089,7 +7095,7 @@ void BindingWords(const TextureBinding &binding, const TextureFetch &fetch, u32 
         biased |= 1u << c;
     }
     sign_flags = gamma << 16 | biased << 13;
-    if (!IsDeko3D())
+    if (!IsDeko3DSw())
       index |= sign_flags;
   }
   // sasrt-nx (2026-10-20): the fetch's scale as a power of two in bits 20-25 (signed): the fetch constant's exponent adjust (every
@@ -7107,7 +7113,7 @@ void BindingWords(const TextureBinding &binding, const TextureFetch &fetch, u32 
   exponent = std::max(-32, std::min(31, exponent));
   index |= u32(exponent & 63) << 20;
   sampler = SamplerWord(SamplerSlotLocked(fetch, binding.lod_scale));
-  if (IsDeko3D())
+  if (IsDeko3DSw())
     sampler |= sign_flags;  // sasrt-nx: below the sampler id's bit 20
 }
 // sasrt-nx (2026-10-29, sasrt_renut_texture_memo_fetch_only): a slot's guest header, or for a slot bound by its fetch
@@ -10479,7 +10485,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   g_whole_why_last = kWhyKind;
   const bool on = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsWgtWholeBuffers, REXCVAR_GET(banjo_renut_whole_buffers));  // pgr4-nx (A/B 547)
   // A/B target 22 (banjo_renut_ab_targets) turns it off for a half.
-  if (!on || banjo::renut_gpu::g_ab_off_plain == 22 || !IsDeko3D() || call.tessellation ||
+  if (!on || banjo::renut_gpu::g_ab_off_plain == 22 || !IsDeko3DSw() || call.tessellation ||
       call.up_vertices || call.up_indices || !call.count || call.primitive == kTriangleFan ||
       call.primitive == kQuadList || DrawSummaryOf(vs).skin_once) {
     CountKindWhy(call, vs);
@@ -10498,7 +10504,9 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   if (hb_census)
     ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kWholeTries);
   const bool repeat_on = !exports_pending && !g_draw_resources && banjo::renut_gpu::ExactStreamsOn() &&
-                         ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kWholeRepeat);
+                         ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsHbWholeRepeat, [] {  // pgr4-nx (A/B 548)
+                           return ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kWholeRepeat);
+                         });
   if (repeat_on && WholeRepeatHit(device, call, vs, shader_strides, layout, layout_hash, base, g, copies)) {
     if (hb_census)
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kWholeRepeats);
@@ -11727,7 +11735,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // (fetch_copy_cs): its own work waited for before (the exports' writes) and after (the vertex shader's reads), not the
   // whole GPU with the copy engine; and the vertex shader's reads no longer race the copy engine, which the barrier
   // after the copies (a wait for the 3D engine) did not wait for. The same words land in the same places.
-  if (IsDeko3D() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kFetchCopyCompute)) {
+  if (IsDeko3DSw() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kFetchCopyCompute)) {
     plume::RenderBuffer *const fallback = dest;  // a slot without an export buffer: never read
     const plume::RenderBuffer *buffers[kFetchCopyBuffers] = {
         s.memexport_buffer[0] ? s.memexport_buffer[0].get() : fallback,
@@ -11994,7 +12002,7 @@ REXCVAR_DEFINE_BOOL(ssasr_gpu_vfetch_types_hi, true, "SSASR/GPU",
   static const bool index_on = REXCVAR_GET(ssasr_gpu_vfetch_index), layout_on = REXCVAR_GET(ssasr_gpu_vfetch_layout),
                     order_on = REXCVAR_GET(ssasr_gpu_vfetch_order), types_on = REXCVAR_GET(ssasr_gpu_vfetch_types_hi),
                     select_on = REXCVAR_GET(ssasr_gpu_vfetch_order_select);
-  if (!IsDeko3D())  // the deko3d GLSL's passes
+  if (!IsDeko3DSw())  // the deko3d GLSL's passes
     return;
   // ssasr-nx (2026-11-30): A/B 316, the whole of batch 1 off at once
   const bool batch = ab_off != 316;
@@ -12031,7 +12039,7 @@ FetchSpec FetchSpecWords(const SharedConstants &sc, const ShaderRecord &vs, bool
   static const bool round_on = REXCVAR_GET(vivapinata_shader_round);
   if (per_instance)
     s.kind = sc.tessellation[0] + 1;
-  else if (!round_on || ab_off == 150 || !IsDeko3D())  // deko3d's GLSL has the types (pass fetchspec); Vulkan's not
+  else if (!round_on || ab_off == 150 || !IsDeko3DSw())  // deko3d's GLSL has the types (pass fetchspec); Vulkan's not
     return s;
   if (DrawSummaryOf(vs).bound_fetches) {
     static const u32 slots = u32(std::clamp(REXCVAR_GET(renut_fetch_spec_slots), 4, 9));  // port 419
@@ -12073,7 +12081,7 @@ inline u32 SasrtClipBit(const SharedConstants &sc) {
 // three times through fetch constant 16, which no pixel shader of theirs samples.
 [[gnu::always_inline]] inline u32 SasrtPlainFetchMask(const SharedConstants &sc, const ShaderCacheEntry *ps_entry,
                                                       const ShaderCacheEntry *vs_entry = nullptr) {
-  if (!ps_entry || !IsDeko3D())
+  if (!ps_entry || !IsDeko3DSw())
     return 0;
   const bool plain_on = sasrt::gpu_round::On(sasrt::gpu_round::kPlainFetches);
   const bool one_x_on = sasrt::gpu_round::On(sasrt::gpu_round::kOneX);
@@ -12302,7 +12310,26 @@ bool SpecKeepsOn() {
 void ForgetSpecKeepLocked() {
   for (SpecKeep &k : g_spec_pool)  // pgr4-nx (A/B 491): every keep
     k.valid = false;
+  ++g_spec_gen;  // pgr4-nx (2026-12-09, A/B 549): no keep is held across this
 }
+// pgr4-nx (2026-12-09, A/B 549): a fast draw whose spec keep the draw before found holding (or made), with none of
+// what the keep's own test (sk_holds) reads changed since: the same keep (no answers made in between: the spec
+// generation), the same shaders' cache entries and depth-only answer, the same targets (their RB_COLOR_INFO format
+// and bias, which the answers read, move the surface epoch: renut_color_info_epoch), instancing, bound-fetch flag, A/B
+// word, colour mask and dims epoch. The keep holds without its test: its ten compares and the targets' colour words,
+// an out-of-line call at every fast draw (0.75 % of the line bench's render thread in e84). The words the answers read
+// keep their own test (g_spec_lines_seen). Under the fast-draw verify the test runs too (a differing EDRAM base alone is
+// counted, the answers' own check follows).
+REXCVAR_DEFINE_BOOL(pgr4_spec_held, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path's spec keep taken as holding without its test when the draw "
+                    "before found it holding and none of the test's inputs changed since. Exact. In-run A/B 549")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool SpecHeldOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsSpecHeld);
+  static const bool on = REXCVAR_GET(pgr4_spec_held);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecHeld, on && banjo::renut_gpu::g_ab_off_plain != 549);
+}
+uint64_t g_spec_held = 0, g_spec_held_differ = 0;  // the 10 s line's (A/B 549)
 [[gnu::always_inline]] inline void SpecScalarsOf(const SharedConstants &sc, u32 out[kSpecScalars]) {
   out[0] = sc.tessellation[0];
   for (u32 k = 0; k < 9; ++k)  // port 450: every slot FetchSpecWords reads (renut_fetch_spec_slots at most 9)
@@ -12766,7 +12793,7 @@ namespace {
                                                               const Targets *targets = nullptr,
                                                               u32 color_mask = 0xFFFFu) {  // asura-nx
   SasrtSpecWords s{};
-  if (!IsDeko3D())
+  if (!IsDeko3DSw())
     return s;
   // dishonored-nx (2026-10-31, dishonored_renut_clamp_7e3; port 106): [7] bits 28-31, colour target i a
   // 2_10_10_10_FLOAT (7e3) one with colour exponent bias 0 (RB_COLOR_INFO format 3, or 12,
@@ -13116,7 +13143,7 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // banjo-nx (banjo_deko3d_alpha_spec, 2026-10-18): the alpha test's function as the pixel shader's constant 903 (+1):
   // without the test (7) no compare and no discard, and the GPU tests depth before the pixel shader.
   if (ps && (banjo::renut_gpu::AlphaSpecOn() ||
-             (IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kAlphaSpec))))  // sasrt-nx (2026-11-08)
+             (IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kAlphaSpec))))  // sasrt-nx (2026-11-08)
     key.alpha_func = alpha_test_func + 1;
   // banjo-nx (2026-10-20, in-run A/B targets 15 / 16): in the off half of banjo_deko3d_light_branch's or
   // banjo_deko3d_gpr32's A/B the pipelines are built without its constant (911 / 910): keys of their own (reserved
@@ -13733,7 +13760,7 @@ plume::RenderBuffer *MemExportBufferSlowLocked(VideoState &s, uint64_t size) {
   // so a cache line belongs to one window, and the CPU never reads the buffer.
   if (!sasrt::gpu_round::g_latched_ready.load(std::memory_order_acquire)) [[unlikely]]
     sasrt::gpu_round::LatchNow();
-  const bool cached = IsDeko3D() && sasrt::gpu_round::g_latched.on[sasrt::gpu_round::kRtCachedExportSeeds];
+  const bool cached = IsDeko3DSw() && sasrt::gpu_round::g_latched.on[sasrt::gpu_round::kRtCachedExportSeeds];
   if (!EnsureBuffer(buffer, s.memexport_capacity[s.frame], size,
                     cached ? plume::RenderBufferDesc::UploadBuffer(0, StorageBufferFlags() | AddressableBufferFlags() |
                                                                           plume::RenderBufferFlag::HOST_CACHED)
@@ -13941,7 +13968,7 @@ SasrtExportWrite g_sasrt_export_write;
 bool SasrtSeedExportsCpuLocked(plume::RenderBuffer *buffer, const MemExportStream *fresh, const u32 *fresh_offsets,
                                const u32 *indices, u32 count) {
 #if defined(PLUME_DEKO3D)
-  if (!IsDeko3D() || !sasrt::gpu_round::On(sasrt::gpu_round::kSeedCpu))
+  if (!IsDeko3DSw() || !sasrt::gpu_round::On(sasrt::gpu_round::kSeedCpu))
     return false;
   u8 *const window = static_cast<u8 *>(buffer->map());
   if (!window)
@@ -14117,7 +14144,7 @@ bool PrepareMemExportLocked(VideoState &s, const MemExportStream *streams, u32 c
   // full barrier, and the export draw that follows no longer races the copy engine (the barrier below waits for the 3D
   // engine only, and the copy engine is not it). The same bytes from the same upload in the same places.
   bool dispatched = false;
-  if (IsDeko3D() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kFetchCopyCompute) &&
+  if (IsDeko3DSw() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kFetchCopyCompute) &&
       SasrtSeedExportsComputeLocked(s, buffer, fresh, fresh_count, fresh_offsets, in_place, &dispatched)) {
 #if defined(PLUME_DEKO3D)
     // sasrt-nx (2026-11-08, sasrt_gpu_seed_cpu_direct; the third GPU round): no dispatch recorded (the seeds written by
@@ -14193,7 +14220,7 @@ bool FinishMemExportLocked(VideoState &s, const MemExportStream *streams, u32 co
                                std::memory_order_relaxed);
   plume::RenderCommandList *cmd = s.command_list;
 #if defined(PLUME_DEKO3D)
-  if (IsDeko3D())
+  if (IsDeko3DSw())
     g_sasrt_export_write = {cmd, banjo::renut_gpu::record::BufferWaits(cmd)};
 #endif
   if (SasrtOrderEvery() > 0 && count) [[unlikely]]  // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order)
@@ -14255,7 +14282,7 @@ void FlushExportReadbacksLocked() {
   // fetch_copy_cs dispatches on the 3D engine when every source is one of the slots' export buffers: a wait for the 3D
   // engine before (the exports' writes) instead of a full barrier, then a wait and the L2's dirty lines to memory for the
   // CPU (Deko3DFlushL2). The copy engine's copies had no flush of their own; its full barrier waited for everything.
-  if (IsDeko3D() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kReadbackCompute)) {
+  if (IsDeko3DSw() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kReadbackCompute)) {
     plume::RenderBuffer *e0 = s.memexport_buffer[0].get(), *e1 = kFramesInFlight > 1 ? s.memexport_buffer[1].get() : nullptr;
     bool ok = true;
     for (const DeferredReadback &r : g_deferred_readbacks)
@@ -14589,7 +14616,7 @@ bool ConvertExportedStreamsLocked(VideoState &s, const GuestDevice &device, cons
   // writes is fresh (past 'used'): no wait first. The barrier after it stays.
   bool lead = true;
 #if defined(PLUME_DEKO3D)
-  if (IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertLead) && g_sasrt_export_write.cmd == cmd &&
+  if (IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertLead) && g_sasrt_export_write.cmd == cmd &&
       banjo::renut_gpu::record::BufferWaits(cmd) > g_sasrt_export_write.waits) {
     lead = false;
     sasrt::gpu_round::Count(sasrt::gpu_round::kConvertLead);
@@ -14602,7 +14629,7 @@ bool ConvertExportedStreamsLocked(VideoState &s, const GuestDevice &device, cons
     // sasrt-nx (2026-11-08, sasrt_gpu_convert_lead_data_only; the second GPU round): the conversion reads the export
     // windows by storage-buffer loads (the global-data cache) and its push constants from fresh transient memory
     // (Deko3DOptions::freshComputeConstants): the wait drops that cache alone, not the texture and constant caches.
-    if (IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertLeadData)) {
+    if (IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertLeadData)) {
       banjo::renut_gpu::record::BufferWait(cmd, plume::Deko3DGlobalDataInvalidate, true);
       sasrt::gpu_round::Count(sasrt::gpu_round::kConvertLeadData);
     } else
@@ -14659,7 +14686,7 @@ bool ConvertExportedStreamsLocked(VideoState &s, const GuestDevice &device, cons
   // the shaders' global-data and constant caches, which no reader of the stream buffer goes through.
   if (SasrtExpNoChainWaits()) {  // sasrt-nx (2026-11-08): an EXPERIMENT (not identical): no wait
   } else
-  if (IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertTail)) {
+  if (IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertTail)) {
     // sasrt-nx (2026-11-08, sasrt_gpu_convert_tail_no_texture_drop; the third GPU round): the converted streams were
     // written past 'used' (fresh in the frame: nothing read them since the last queue flush, which dropped the texture
     // cache): no cache holds their lines, so the wait keeps the texture cache too.
@@ -16327,6 +16354,15 @@ struct FastState {
   // banjo-nx (2026-10-27, banjo_renut_fetch_cache): the kept data was the fetch cache's pool (proven for the kick: kept
   // for the same kick whatever the upload chunk is now).
   bool fetch_kept_pool = false;
+  // pgr4-nx (2026-12-09, pgr4_spec_held, A/B 549): the spec keep this state's last draw found holding (or made answers
+  // in), and what that keep's own test (sk_holds) read besides the shaders' entries, the depth-only answer and the
+  // targets: the chain number of that draw, the spec generation after it, instancing, the bound-fetch flag, the A/B
+  // word, the colour mask and the slots' dims epoch.
+  const void *spec_held_keep = nullptr;
+  uint64_t spec_held_seq = 0, spec_held_gen = 0, spec_held_dims = 0;
+  u32 spec_held_mask = 0;
+  int spec_held_ab = 0;
+  bool spec_held_per_instance = false, spec_held_bound = false;
 };
 
 // banjo-nx (2026-10-27): the render-state numbers by content (FastState::rs_epoch). Never two contents for one number:
@@ -17247,7 +17283,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   g_skip_fx = f.fx;  // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip's array
   // banjo-nx (2026-10-27, render thread night): the A/B half read once (it changes between frames, on this thread).
   const int ab = banjo::renut_gpu::g_ab_off_plain;
-  if (!cfg.on || !IsDeko3D() || ab == 25)
+  if (!cfg.on || !IsDeko3DSw() || ab == 25)
     return 0;
   if (!f.valid)
     return FastMiss(kFastNoState);
@@ -18480,7 +18516,23 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     return true;
   };
   const uint64_t spec_case_t0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
-  bool sk_hit = sk_cacheable && sk_holds(*sk_ptr);
+  // pgr4-nx (2026-12-09, pgr4_spec_held, A/B 549): the keep the draw before found holding, none of its test's inputs
+  // changed since (see SpecHeldOn). f.seq is the draw before's (this draw's is kept at its end).
+  const bool sk_held = sk_cacheable && f.spec_held_keep == sk_ptr && f.spec_held_seq == f.seq &&
+                       f.spec_held_gen == g_spec_gen && !entries_changed && depth_only == f.depth_only &&
+                       !targets_changed && f.spec_held_per_instance == geometry.per_instance &&
+                       f.spec_held_bound == sk_bound && f.spec_held_ab == ab_off && f.spec_held_mask == sk_mask &&
+                       f.spec_held_dims == sk_dims && SpecHeldOn();
+  bool sk_hit = sk_held || (sk_cacheable && sk_holds(*sk_ptr));
+  if (sk_held) {
+    ++g_spec_held;
+    if (verify && !sk_holds(*sk_ptr)) [[unlikely]] {
+      ++g_spec_held_differ;  // (an EDRAM base alone counts here too; the answers' own check is below)
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        RGPU_WARN("pgr4_spec_held: the keep taken as holding fails its own test (VS {:016X})", vs->hash);
+    }
+  }
   bool sk_by_words = false;
   if (sk_hit && (g_spec_lines_seen & kSpecLines) != 0) {
     // A line they read was written: the words they read. pgr4-nx (2026-12-07, A/B 495): when only the bound fetch
@@ -18610,6 +18662,19 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     steady_sub[10] += SteadyTicks() - steady_sub_t10;
     SteadyCase(!sk_hit ? 3 : sk_by_words ? 4 : 5, spec_case_t0);  // made, kept by their words, kept
   }
+  // pgr4-nx (A/B 549): this draw's keep, holding for this draw's inputs (found so, or made from them), for the next.
+  if (sk.valid) {
+    f.spec_held_keep = &sk;
+    f.spec_held_seq = chain.seq;
+    f.spec_held_gen = g_spec_gen;
+    f.spec_held_per_instance = geometry.per_instance;
+    f.spec_held_bound = sk_bound;
+    f.spec_held_ab = ab_off;
+    f.spec_held_mask = sk_mask;
+    f.spec_held_dims = sk_dims;
+  } else {
+    f.spec_held_keep = nullptr;
+  }
   const FetchSpec &fetch_spec = sk.fetch;
   // banjo-nx (2026-10-27, shadow sort): the key reads the shaders through their cache entries and the declaration
   // through its layout hash (MakeKey, BoolSpecMask), so another shader object of the same contents (N&B makes one per
@@ -18665,7 +18730,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     };
     FastPipeline *cp = &g_fast_pipelines[fp_index];
     bool hit = answers(*cp);
-    if (!hit && ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kPipelineTwoWay)) {
+    if (!hit && ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsHbPipelineTwoWay, [] {  // pgr4-nx (A/B 548)
+          return ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kPipelineTwoWay);
+        })) {
       FastPipeline &other = g_fast_pipelines[fp_index ^ 1u];
       if (answers(other)) {
         cp = &other;
@@ -18847,7 +18914,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // before in the chain (its mode control in the view packets, its words in the point packet, kFieldMisc, the depth
   // info in the destination packet): it would read three cold lines of the snapshot to set what is set.
   if (!(g_bound.depth_bias_set && !(fields & (kFieldDest | kFieldViewPackets | kFieldMisc)) &&
-        sasrt::gpu_round::On(sasrt::gpu_round::kRt3DepthBiasFields)))
+        ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsRt3DepthBiasFields, [] {  // pgr4-nx (A/B 548)
+          return sasrt::gpu_round::On(sasrt::gpu_round::kRt3DepthBiasFields);
+        })))
     SetDrawDepthBias(cmd, dev);
   else
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt3DepthBiasFields);
@@ -18929,7 +18998,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       targets.depth->write_seq = ++g_surface_write_seq;  // sasrt-nx: the EDRAM depth restore
       if (AsuraShadowDirtyRectOn() && (dc & 2) && (dc & 4))
         NoteDepthDirtyRect(targets.depth, f.viewport.scissor);  // asura-nx
-      SsasrAliasedColorWinsLocked(targets, f.kp_hot.color_count, f.kp_hot.color_mask);  // ssasr-nx (2026-11-25)
+      // pgr4-nx (2026-12-09, A/B 550): called only with the depth restore on (its own first test): with it off (PGR4)
+      // the call returned at once at every depth-writing fast draw (0.47 % of the line bench's render thread, e84).
+      if (DepthRestoreSw() || banjo::renut_gpu::g_ab_off_plain == 550)
+        SsasrAliasedColorWinsLocked(targets, f.kp_hot.color_count, f.kp_hot.color_mask);  // ssasr-nx (2026-11-25)
     }
     if (dc & 1) {  // sasrt-nx's SasrtWarnStencilOnD32f inside it (rr6-nx, 2026-11-09)
       const bool first_stencil = !targets.depth->stencil_used;  // sasrt-nx (2026-11-11, port 75; renut_diag_formats)
@@ -20814,7 +20886,7 @@ uint32_t S4DumpTextureLocked(plume::RenderTexture *tex, HostSurface *surface, Ho
     return 0;
   }
 #if defined(PLUME_DEKO3D)
-  if (!IsDeko3D()) {
+  if (!IsDeko3DSw()) {
     g_index += "  (not deko3d: images are not read back)\n";
     return 0;
   }
@@ -21069,7 +21141,7 @@ void S4CaptureDrawLocked(const GuestDevice &device, const DrawCall &call, const 
                      vp.scissor.right, vp.scissor.bottom);
   }
 #if defined(PLUME_DEKO3D)
-  if (IsDeko3D() && pipeline) {
+  if (IsDeko3DSw() && pipeline) {
     const auto *gp = static_cast<const plume::Deko3DGraphicsPipeline *>(pipeline);
     x += fmt::format("  pipeline {:p}: {}\n", static_cast<const void *>(pipeline),
                      gp->provisional.load(std::memory_order_relaxed)
@@ -21674,7 +21746,7 @@ std::unordered_map<uint64_t, std::unique_ptr<plume::RenderPipeline>> g_es_pipeli
 
 bool EsOn() {
   static const bool on = REXCVAR_GET(renut_edram_stencil);
-  return on && IsDeko3D();
+  return on && IsDeko3DSw();
 }
 
 u32 EsBase(const HostSurface *s) { return u32(s->color_info_word) & 0xFFFu; }  // RB_COLOR_INFO / RB_DEPTH_INFO's base
@@ -21904,7 +21976,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   }
   static const size_t split_chunks = [] {
     const int mb = banjo::renut_gpu::SplitFrameMb();
-    return mb > 0 && IsDeko3D() ? std::max<size_t>(size_t(mb) / 16, 1) : ~size_t(0);
+    return mb > 0 && IsDeko3DSw() ? std::max<size_t>(size_t(mb) / 16, 1) : ~size_t(0);
   }();
   // sasrt-nx (2026-11-09 night, sasrt_memory_governor; port 58): at 48 MB (3 chunks) while memory is low (SASRT's
   // load frames grew the rings to 160-240 MB in its docked crashes); a frame split is submitted, the same pixels.
@@ -22299,7 +22371,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // sasrt-nx (2026-11-08, sasrt_gpu_export_no_pixel_shader; the third GPU round): an export-only draw is drawn with the
   // rasterizer off and an empty scissor (sasrt_gpu_export_raster_discard, below): its pixel shader never runs, so it is
   // built without it (its vertex shader then writes no output for it). Not when the pixel shader exports itself.
-  if (ps && vs->export_only && IsDeko3D() && banjo::renut_gpu::ExportOnlyDrawsOn() &&
+  if (ps && vs->export_only && IsDeko3DSw() && banjo::renut_gpu::ExportOnlyDrawsOn() &&
       sasrt::gpu_round::On(sasrt::gpu_round::kExportDiscard) && sasrt::gpu_round::On(sasrt::gpu_round::kExportNoPs) &&
       !DrawSummaryOf(*ps).exports) {
     ps = nullptr;
@@ -22679,7 +22751,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // data address and size left 0 below) makes no allocation: it took 16 bytes at a 256-byte alignment of the upload
   // ring at every such draw (most draws: about 1.3 MB of ring a frame) and wrote the fetch record nothing reads then.
   const bool fetch_none_skip = g_ds_keys.fetch_none_skip;
-  const bool fetch_none = IsDeko3D() && fetch_mask == 0 && fetch_none_skip && !g_dump_fetch;
+  const bool fetch_none = IsDeko3DSw() && fetch_mask == 0 && fetch_none_skip && !g_dump_fetch;
   UploadAllocation fetch_alloc;
   if (fetch_none) {
     g_fetch_record.count = 0;
@@ -22713,10 +22785,10 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // 0 instead of this draw's new allocation, so the shared constants' line with them does not change at every draw,
   // and no binding is made.
   const bool fetch_data_unread = g_ds_keys.fetch_data_unread;
-  if (IsDeko3D() && fetch_mask == 0 && fetch_data_unread) {
+  if (IsDeko3DSw() && fetch_mask == 0 && fetch_data_unread) {
     SetShared(sc, sc.vertex_fetch_data, uint64_t(0));
     SetShared(sc, sc.vertex_fetch_bytes, 0u);
-  } else if (IsDeko3D() && sc.vertex_fetch_data) {
+  } else if (IsDeko3DSw() && sc.vertex_fetch_data) {
     const uint64_t address = sc.vertex_fetch_data;
     const uint64_t base = address & ~uint64_t(0xFF);
     banjo::renut_gpu::record::BindFetchData(s.command_list, base, u32(address - base) + sc.vertex_fetch_bytes);
@@ -22757,7 +22829,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // SharedConstants from UBO binding 2 (its BANJO_DEKO3D branch, the "banjo-dk ubo=0x4" of its header), the binding
   // the pushed shared buffer is bound at; the address read is the Vulkan shader's.
 #if defined(PLUME_DEKO3D)
-  const bool pushed = IsDeko3D() && banjo::renut_gpu::PushConstantsOn() &&
+  const bool pushed = IsDeko3DSw() && banjo::renut_gpu::PushConstantsOn() &&
                       !(call.primitive == kPointList && s.point_sprite_gs && !PointFastDrawOn()) &&
                       EnsurePushedBuffers();
 #else
@@ -22826,7 +22898,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
                      call.tessellation, false);
 #if defined(PLUME_DEKO3D)
   // banjo-nx (deko3d renderer): the deko3d shaders write memexport through a binding of the buffer itself.
-  if (memexport && IsDeko3D()) {
+  if (memexport && IsDeko3DSw()) {
     banjo::renut_gpu::record::BindMemExport(s.command_list, memexport);
     g_bound.memexport = nullptr;  // pgr4-nx (A/B 504): the fast path binds again at its next draw
   }
@@ -22924,7 +22996,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // with the rasterizer off. The export-only draws this tree can tell: vivapinata-nx's export-mode shaders, or a memexport
   // draw whose render state writes nothing (SasrtInertDrawLocked with the vertex shader's exports allowed).
   const bool sasrt_export_discard =
-      IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kExportDiscard) &&
+      IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kExportDiscard) &&
       ((vs->export_only && banjo::renut_gpu::ExportOnlyDrawsOn()) || (export_count && SasrtInertDrawLocked(device_state, true)));
   // sasrt-nx (2026-11-09, sasrt_gpu_export_no_point_gs; the fourth GPU round): such a draw of a point list without Renut's
   // point-sprite geometry shader. It made a quad of every point for a rasterizer that is off: SASRT's skinning exports
@@ -23106,7 +23178,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
 #if defined(PLUME_DEKO3D)
   // banjo-nx (2026-10-21, banjo_deko3d_async_variants): a pipeline drawing a shader's generic variant while its own was
   // compiled in the background takes it once done (one atomic load otherwise), bound again when a stage changed.
-  if (IsDeko3D() && plume::Deko3DRefreshPipeline(pipeline))
+  if (IsDeko3DSw() && plume::Deko3DRefreshPipeline(pipeline))
     g_bound.pipeline = nullptr;
 #endif
   // Port 550 (renut_edram_stencil): a stencil-tested draw on a depth target alone takes the stencil from the colour over
@@ -23168,7 +23240,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   if (g_bound.pipeline != pipeline) {
     // banjo-nx: NVK's prefetch hint (the Switch); the record worker gives it itself, on the core that binds.
     // banjo-nx (2026-10-23, batch 6): not on deko3d (two calls a bind that did nothing there).
-    if (!IsDeko3D() && !banjo::renut_gpu::record::IsProxy(cmd))
+    if (!IsDeko3DSw() && !banjo::renut_gpu::record::IsProxy(cmd))
       banjo::renut_gpu::BeforePipelineBind(pipeline);
     if (!g_bound.pipeline)
       g_bound.depth_bias_set = false;  // rr6-nx: after an internal pass, whose pipeline set its own bias
@@ -23400,7 +23472,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // back what they leave in the block, and binds its own streams, index buffer and fetch data.)
   // banjo-nx (2026-10-28, per-draw night, banjo_renut_point_fast_state / A/B 59): a point-sprite draw's ring uploads
   // too (the only draws not pushed when pushing is on).
-  const bool point_ring = !pushed && call.primitive == kPointList && s.point_sprite_gs && IsDeko3D() &&
+  const bool point_ring = !pushed && call.primitive == kPointList && s.point_sprite_gs && IsDeko3DSw() &&
                           banjo::renut_gpu::PushConstantsOn() && PointFastStateOn();
   const bool fast_usable = (pushed || point_ring) && persistent_sc && !(ps && DrawSummaryOf(*ps).composite);
   StoreFastStateLocked(call, vs, store_device_ps, store_depth_only, declaration, shader_strides, declaration_va != 0,
@@ -23544,7 +23616,7 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
   // engine, from the texture as the resolve left it (in the read layout): a wait for the 3D engine and the L2 written back
   // for the CPU (Deko3DFlushL2) instead of the copy layout's full barriers on both sides of a copy-engine copy. The
   // same 32 bits land at the same place.
-  if (IsDeko3D() && s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
+  if (IsDeko3DSw() && s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
       sasrt::gpu_round::On(sasrt::gpu_round::kTexelReadback)) {
     std::unique_ptr<plume::RenderDescriptorSet> &set = s.texel_readback_set[s.frame];
     if (!set || s.texel_readback_set_buffer[s.frame] != buffer) {
@@ -24092,6 +24164,8 @@ std::string WholeBuffersReport() {
                      "checked, {} differ)",
                      std::exchange(g_range_proof_hits, 0), std::exchange(g_range_proof_checks, 0),
                      std::exchange(g_mesh_bind_hits, 0), std::exchange(g_mesh_bind_verified, 0), g_mesh_bind_differ) +
+         fmt::format("; spec keeps taken as holding {} (pgr4_spec_held, A/B 549; verify: {} failed their own test)",
+                     std::exchange(g_spec_held, 0), g_spec_held_differ) +
          (ReuseCensusOn()
               ? fmt::format("; reuse census (pgr4_reuse_census): fetch data uploads {}, {} as one of the last 32 this "
                             "kick interval, {} as the draw before's; texture fills {}, {} as one of the last 32 this "
@@ -25290,7 +25364,7 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   // stencil view (binding 1) as BOUND textures (tools/deko3d_glsl.py). Bindless, the multisampled fetch was one Ryujinx's
   // shader translator cannot follow ("Failed to find handle source for bindless access of type texture2DMS"): it read
   // 0, and Beautiful Katamari's depth of field, which reads this resolve of its 4x depth, blurred the whole scene.
-  if (variant == 1 && IsDeko3D()) {
+  if (variant == 1 && IsDeko3DSw()) {
     const uint32_t slots[2] = {source_slot, push.param1 != 0.0f ? push.sampler_index : source_slot};
     banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, slots, 2);
   }
@@ -25332,7 +25406,7 @@ REXCVAR_DEFINE_BOOL(ssasr_depth_slice_direct, true, "SSASR/GPU",
                     "301). false: the scratch and the copy")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SsasrDepthSliceDirectOn() {
-  static const bool on = REXCVAR_GET(ssasr_depth_slice_direct) && IsDeko3D();
+  static const bool on = REXCVAR_GET(ssasr_depth_slice_direct) && IsDeko3DSw();
   return on && banjo::renut_gpu::g_ab_off_plain != 301;
 }
 uint64_t g_ssasr_slice_direct = 0;  // resolves drawn so (the slice log line)
@@ -25361,11 +25435,11 @@ REXCVAR_DEFINE_BOOL(ssasr_handover_pingpong, false, "SSASR/GPU",
                     "those resolves drawn")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SsasrPingPongOn() {
-  static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3D();
+  static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3DSw();
   return on && banjo::renut_gpu::g_ab_off_plain != 303;
 }
 bool SsasrPingPongKeyOn() {  // port 454
-  static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3D();
+  static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3DSw();
   return on;
 }
 // ssasr-nx (2026-12-01, the shader-cost goal's batch 2; A/B 318): the ping-pong's row hand-over (above) for one
@@ -25395,7 +25469,7 @@ void NoteScanOut(u32 va) {
   g_scanout_vas[0] = va;
 }
 bool SsasrScanoutRowsOn(u32 dest_va) {
-  static const bool on = REXCVAR_GET(ssasr_scanout_rows_handover) && IsDeko3D();
+  static const bool on = REXCVAR_GET(ssasr_scanout_rows_handover) && IsDeko3DSw();
   if (!on || dest_va == 0 || banjo::renut_gpu::g_ab_off_plain == 318 || banjo::renut_gpu::g_ab_off_plain == 327)
     return false;
   for (u32 va : g_scanout_vas)
@@ -25734,7 +25808,7 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
       HandOverSafetyReport();
     }
   }
-  bool can = IsDeko3D() && kind_on && whole && s->texture &&
+  bool can = IsDeko3DSw() && kind_on && whole && s->texture &&
              s->samples == plume::RenderSampleCount::COUNT_1 && d->width == s->width &&
              d->height == s->height && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
              d->alloc_height == s->scale.Size(s->height) && d->dimension == TextureDimension::Tex2D &&
@@ -26387,7 +26461,7 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
   // shader, which Zcull never sees; it kept describing the depth cleared above, and GTA IV's lighting tests this depth
   // right after. Dropped, as plume does after a copy into a depth target; through the command stage when it is on.
   static const bool zcull_drop = REXCVAR_GET(renut_restore_zcull_drop);
-  if (zcull_drop && IsDeko3D())
+  if (zcull_drop && IsDeko3DSw())
     banjo::renut_gpu::record::InvalidateZcull(cmd);
 #endif
   ++depth->writes;
@@ -26666,7 +26740,7 @@ uint64_t g_pgr3_layer_draws = 0;
 bool DrawResolveLayerCopyLocked(HostSurface *surface, HostTexture *dest, uint32_t slice, const plume::RenderRect &rect,
                                 uint32_t host_x, uint32_t host_y) {
   static const bool on = REXCVAR_GET(pgr3_resolve_layer_draw);
-  if (!on || !IsDeko3D() || banjo::renut_gpu::g_ab_off_plain == 401)  // A/B 401: copied in the off half
+  if (!on || !IsDeko3DSw() || banjo::renut_gpu::g_ab_off_plain == 401)  // A/B 401: copied in the off half
     return false;
   auto &s = State();
   if (!s.resolve_copy_ps || surface->samples != plume::RenderSampleCount::COUNT_1 || !dest->texture ||
@@ -27278,7 +27352,7 @@ REXCVAR_DEFINE_BOOL(ssasr_cascade_layers, false, "SSASR/GPU",
                     "false: each cascade resolved into its slice")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SsasrCascadeLayersOn() {
-  static const bool on = REXCVAR_GET(ssasr_cascade_layers) && IsDeko3D();
+  static const bool on = REXCVAR_GET(ssasr_cascade_layers) && IsDeko3DSw();
   return on && banjo::renut_gpu::g_ab_off_plain != 304;
 }
 struct CascadeLayers {
@@ -28547,10 +28621,10 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           // S4ep2-XBLA-nx (s4ep2_resolve_clamp_7e3): a 7e3 target, drawn with the console's range.
         } else if (copy_none) {
           // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect): nothing the target's writes changed reaches this rect
-        } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
+        } else if (IsDeko3DSw() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
                    DrawResolveCopy(surface, dest, copy_rect, copy_x, copy_y)) {
           // banjo-nx (2026-10-18): drawn, not copied (deko3d).
-        } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && z == 0 && dest_level == 0 && exp_bias == 0 &&
+        } else if (IsDeko3DSw() && banjo::renut_gpu::DrawResolvesOn() && z == 0 && dest_level == 0 && exp_bias == 0 &&
                    DrawResolveLayerCopyLocked(surface, dest, slice, rect, host_x, host_y)) {
           // pgr3-nx (2026-12-02, pgr3_resolve_layer_draw): a cube face, drawn into the face.
         } else {
