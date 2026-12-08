@@ -1332,7 +1332,9 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   37-95. The recording's (game-thread) switches are left out. A/B 546's off half stores none of the second batch.
   **The line bench A/B (e84, 500 s, targets 544 and 546 in turn): 544 (the whole table off) -3.97 % (se 0.10 %), 546
   (the second batch off) -1.12 % (se 0.08 %)**, both with the off half's own check at each read (so somewhat less in
-  truth). Kept.
+  truth). Kept. **The driven race (e84, 600 s, 128 halves, ab_fit at equal draws): 544 -1.69 ms a frame (se
+  0.29 ms) = -5.2 %**, the off half's check again included. The run's halves together read 31.88 ms at 2,500 draws
+  (e74's three clean runs 30.98): across builds the layout spread still hides a few percent either way.
 - **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
   thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
   g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:
