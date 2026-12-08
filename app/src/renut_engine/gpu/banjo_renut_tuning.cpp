@@ -1425,6 +1425,8 @@ const char *AbName(int target) {
   case 548: return "the switch table's fourth batch (latched structs' switches at the hot sites)";
   case 549: return "the spec keep held from the draw before (pgr4_spec_held)";
   case 550: return "the aliased-colour call only with the depth restore on";
+  case 551: return "the texel step words kept by their inputs (pgr4_step_inputs_kept)";
+  case 552: return "texture memo epochs by the binding generation (pgr4_memo_bind_gen)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

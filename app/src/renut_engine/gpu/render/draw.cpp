@@ -6935,6 +6935,41 @@ inline bool SlotLastEpochHolds(SlotLast &l, const TextureFetch &fetch, u32 va) {
   l.checked_gen = fine ? g_texture_bind_gen : ~0ull;
   return true;
 }
+// pgr4-nx (2026-12-09, pgr4_memo_bind_gen, A/B 552): a memo entry's epoch against BindingEpoch without the two bucket
+// reads while the binding generation is the one it was last found at, as the slot's last answer does (A/B 170): the
+// generation moves with every bucket bump (textures.h BumpTexturePage / BumpTextureVa). The stamp is kept in the entry's
+// depth_epoch, which only an entry through depth words reads (no stamp is taken for one, nor for a hand-over: their
+// epoch is the global count), with bit 63 set so that no depth epoch (a count from 0) can be taken for one. The entry
+// line is the one the hit test reads anyway. Called only once the entry's fetch words are the draw's (the same base page
+// and address as the stamp's). Exact: a stamp is set only when the buckets were compared at that generation.
+REXCVAR_DEFINE_BOOL(pgr4_memo_bind_gen, true, "PGR4/Enhancements",
+                    "Renut's renderer: a texture memo entry's binding epoch taken as holding while the binding "
+                    "generation is the one it was last found holding at (no bucket reads). Exact. In-run A/B 552")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool MemoBindGenOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsMemoBindGen);
+  static const bool on = REXCVAR_GET(pgr4_memo_bind_gen);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMemoBindGen, on && banjo::renut_gpu::g_ab_off_plain != 552);
+}
+constexpr uint64_t kMemoGenStamp = uint64_t(1) << 63;
+uint64_t g_memo_gen_hits = 0, g_memo_gen_differ = 0;  // the 10 s line's (A/B 552)
+inline bool FastDrawVerifyOn();
+inline bool MemoEpochHolds(TextureSlotMemo &m, const TextureFetch &fetch, u32 va) {
+  const bool fine = !(m.fx.depth_source || m.fx.handover_surface || m.fx.handover_image) && FineTextureEpochs();
+  if (fine && m.depth_epoch == (g_texture_bind_gen | kMemoGenStamp)) {
+    ++g_memo_gen_hits;
+    if (FastDrawVerifyOn() && m.epoch != BindingEpoch(m.fx, fetch, va)) [[unlikely]] {
+      ++g_memo_gen_differ;  // (under the fast-draw verify: the stamp against the buckets)
+      return false;
+    }
+    return true;
+  }
+  if (m.epoch != BindingEpoch(m.fx, fetch, va))
+    return false;
+  if (fine)
+    m.depth_epoch = g_texture_bind_gen | kMemoGenStamp;
+  return true;
+}
 inline bool SlotLastHolds(SlotLast &l, u32 va, const TextureFetch &fetch, const d3d::BaseTexture *header) {
   return l.valid && l.va == va && header && l.frame == TextureFrameLocked() && SlotLastEpochHolds(l, fetch, va) &&
          (!l.fx.depth_source || l.depth_epoch == g_depth_epoch) &&
@@ -7739,9 +7774,13 @@ ReuseRing g_reuse_fetch, g_reuse_textures;
         last.obj = obj;
       }
     };
-    if (memo && m.frame == TextureFrameLocked() && m.va == texture_va && m.epoch == BindingEpoch(m.fx, fetch, texture_va) &&
+    // pgr4-nx (2026-12-09, pgr4_memo_bind_gen, A/B 552): the entry's epoch by its binding-generation stamp (see
+    // MemoEpochHolds), compared after its fetch words (the stamp is for the entry's own page and address).
+    const bool memo_gen = MemoBindGenOn();
+    if (memo && m.frame == TextureFrameLocked() && m.va == texture_va &&
+        (memo_gen ? SameBytes<24>(m.device, fetch.dword) && MemoEpochHolds(m, fetch, texture_va)
+                  : m.epoch == BindingEpoch(m.fx, fetch, texture_va) && SameBytes<24>(m.device, fetch.dword)) &&
         (!m.fx.depth_source || m.depth_epoch == g_depth_epoch) &&
-        SameBytes<24>(m.device, fetch.dword) &&
         SameBytes<24>(m.header, &header->Format) &&
         !(m.fx.handover_surface && HandOverSourceIsDrawTarget(m.fx.handover_surface))) {
       // banjo-nx (2026-10-23): the call only when it can change something (it returns at once for a texture in the
@@ -7774,8 +7813,10 @@ ReuseRing g_reuse_fetch, g_reuse_textures;
     // banjo-nx (2026-10-27, render thread night, A/B 32): the entry of an earlier frame, all else the same: only the
     // frame's part of the bind (RefreshBindingLocked: the content check), not the bind's lookups again (340 binds a frame
     // in the setters2 city run went through BindTextureLocked for this alone).
-    if (memo && m.va == texture_va && m.frame != TextureFrameLocked() && m.epoch == BindingEpoch(m.fx, fetch, texture_va) &&
-        !m.fx.depth_source && SameBytes<24>(m.device, fetch.dword) &&
+    if (memo && m.va == texture_va && m.frame != TextureFrameLocked() &&
+        (memo_gen ? SameBytes<24>(m.device, fetch.dword) && MemoEpochHolds(m, fetch, texture_va)
+                  : m.epoch == BindingEpoch(m.fx, fetch, texture_va) && SameBytes<24>(m.device, fetch.dword)) &&
+        !m.fx.depth_source &&
         SameBytes<24>(m.header, &header->Format) &&
         !(m.fx.handover_surface && HandOverSourceIsDrawTarget(m.fx.handover_surface)) &&
         banjo::renut_gpu::g_ab_off_plain != 32 &&
@@ -12244,6 +12285,13 @@ struct SpecKeep {
   u32 scalars[kSpecScalars] = {};
   u32 tex0[32] = {}, tex1[32] = {}, tex2[32] = {}, sampler[32] = {}, slots[32] = {};
   uint64_t dims_epoch = 0;  // ssasr-nx (2026-12-01): Video::TextureSlotDimsEpochLocked when made
+  // pgr4-nx (2026-12-09, pgr4_step_inputs_kept, A/B 551): the whole 2D texture words of the pixel shader's fetches 0-15
+  // and the heights word the texel step words (words [35] >> 16, [7] >> 11) were last made or found from (step_known:
+  // kept). Their other inputs are compared already wherever the step words are: the 3D words whole (tex1), the slots'
+  // sizes by the dims epoch (the keep's own test). Mutable: the compares (const keeps) note a match.
+  mutable u32 step_words[16] = {};
+  mutable u32 step_heights = 0;
+  mutable bool step_known = false;
 };
 // pgr4-nx (2026-12-07, A/B 491): the keeps, the current one a pointer into them (one keep when pgr4_spec_keeps is off:
 // the first, as the single g_spec_keep was).
@@ -12341,6 +12389,82 @@ uint64_t g_spec_held = 0, g_spec_held_differ = 0;  // the 10 s line's (A/B 549)
   std::memcpy(out + 17, sc.pixel_origin, 8);  // ssasr-nx (2026-11-30, ssasr_gpu_pixel_origin_spec)
   out[19] = sc.tessellation[3];               // ssasr-nx (2026-11-30, ssasr_gpu_base_index_spec)
 }
+// pgr4-nx (2026-12-09, pgr4_step_inputs_kept, A/B 551): the texel step words made again only when their inputs moved.
+// A kept spec answer whose texture lines were written made the step words again to compare them with its own
+// (SsasrTexelStepWords: two slot lookups a sampled fetch, in tables indexed by the descriptor slot: ~0.3 % of the line
+// bench's render thread in e84, misses mostly); with the 2D words and the heights word as they were then, the step words
+// are the same (the 3D words and the slots' sizes are compared already). Exact; under the fast-draw verify they are made
+// again and compared.
+REXCVAR_DEFINE_BOOL(pgr4_step_inputs_kept, true, "PGR4/Enhancements",
+                    "Renut's renderer: the kept spec answers' texel step words made again only when the 2D texture words "
+                    "or the heights word they read changed. Exact. In-run A/B 551")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool StepMemoOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsStepMemo);
+  static const bool on = REXCVAR_GET(pgr4_step_inputs_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsStepMemo, on && banjo::renut_gpu::g_ab_off_plain != 551);
+}
+// banjo_renut_fast_draw_verify: FastDrawLocked's config byte in the switch table when it has one (A/B 547), else the key.
+inline bool FastDrawVerifyOn() {
+  if (const uint8_t c = ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsFdlConfig])
+    return (c & 16) != 0;
+  static const bool verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
+  return verify;
+}
+uint64_t g_step_kept = 0, g_step_kept_differ = 0;  // the 10 s line's (A/B 551)
+[[gnu::always_inline]] inline u32 StepHeightsWord(const SharedConstants &sc) {
+  u32 heights;
+  std::memcpy(&heights, &sc.pad_1352[1], 4);  // the internal heights word (InternalHeightsWord)
+  return heights;
+}
+// The step words' inputs into the keep, when its step words are in use (bits 2-3 of [35]) for a pixel shader.
+[[gnu::always_inline]] inline void StepInputsKeep(const SpecKeep &k, const SharedConstants &sc) {
+  if (!((k.words.w[35] & 12u) && k.ps_entry)) {
+    k.step_known = false;
+    return;
+  }
+  for (u32 bits = k.ps_entry->textureFetchMask & 0xFFFFu; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    k.step_words[r] = sc.texture_indices[0][r];
+  }
+  k.step_heights = StepHeightsWord(sc);
+  k.step_known = true;
+}
+// Whether the step words' inputs are the keep's (then its step words are this draw's).
+[[gnu::always_inline]] inline bool StepInputsSame(const SpecKeep &k, const SharedConstants &sc) {
+  if (!k.step_known || StepHeightsWord(sc) != k.step_heights)
+    return false;
+  u32 d = 0;
+  for (u32 bits = k.ps_entry->textureFetchMask & 0xFFFFu; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    d |= sc.texture_indices[0][r] ^ k.step_words[r];
+  }
+  return d == 0;
+}
+void SsasrTexelStepWords(const SharedConstants &sc, u32 ps_fetches, u32 out[2]);
+// The keep's step words against this draw's (made again unless their inputs are the keep's); a match notes the inputs.
+// Inline: A/B 551's off half is then the compare as it was.
+[[gnu::always_inline]] inline bool StepWordsHold(const SpecKeep &k, const SharedConstants &sc) {
+  const bool memo = StepMemoOn();
+  const bool same_inputs = memo && StepInputsSame(k, sc);
+  if (same_inputs && !FastDrawVerifyOn()) {
+    ++g_step_kept;
+    return true;
+  }
+  u32 known[2];
+  SsasrTexelStepWords(sc, k.ps_entry->textureFetchMask, known);
+  const bool hold = known[0] == (k.words.w[35] >> 16) && known[1] == ((k.words.w[7] >> 11) & 0xFFFFu);
+  if (same_inputs && !hold) [[unlikely]] {
+    ++g_step_kept_differ;
+    static uint32_t logged = 0;
+    if (logged++ < 8)
+      RGPU_WARN("pgr4_step_inputs_kept: the step words differ with their inputs the keep's ({:04X} {:04X} against "
+                "{:04X} {:04X})", known[0], known[1], k.words.w[35] >> 16, (k.words.w[7] >> 11) & 0xFFFFu);
+  }
+  if (hold && memo)
+    StepInputsKeep(k, sc);
+  return hold;
+}
 // The words read, kept with the answers made (fetches and memory_fetches set).
 [[gnu::noinline]] void SpecKeepInputs(SpecKeep &k, const SharedConstants &sc) {
   for (u32 bits = k.fetches; bits; bits &= bits - 1) {
@@ -12355,6 +12479,7 @@ uint64_t g_spec_held = 0, g_spec_held_differ = 0;  // the 10 s line's (A/B 549)
     k.slots[i] = sc.vertex_fetch_slots[64 + i] & 3u;
   }
   SpecScalarsOf(sc, k.scalars);
+  StepInputsKeep(k, sc);  // pgr4-nx (A/B 551): what the step words just made read
 }
 // ssasr-nx (2026-12-01, ssasr_gpu_texel_step_size / _rcp): bit r of out[0] (2D) / out[1] (3D): fetch constant r's word
 // of that dimension names a slot whose texel step size at the word's scale code is certain
@@ -12442,12 +12567,8 @@ void SsasrTexelStepWords(const SharedConstants &sc, u32 ps_fetches, u32 out[2]) 
   }
   // ssasr-nx (2026-12-01, ssasr_gpu_texel_step_size / _rcp): the step words read the 2D words' slots (not compared
   // above) and the heights: made again and compared with the kept ones.
-  if (d == 0 && (k.words.w[35] & 12u) && k.ps_entry) {
-    u32 known[2];
-    SsasrTexelStepWords(sc, k.ps_entry->textureFetchMask, known);
-    if (known[0] != (k.words.w[35] >> 16) || known[1] != ((k.words.w[7] >> 11) & 0xFFFFu))
-      return false;
-  }
+  if (d == 0 && (k.words.w[35] & 12u) && k.ps_entry && !StepWordsHold(k, sc))  // pgr4-nx (A/B 551)
+    return false;
   return d == 0;
 }
 // pgr4-nx (2026-12-07, pgr4_spec_bound_only, A/B 495): SpecInputsSame's compares with the bound fetch words apart:
@@ -12477,12 +12598,8 @@ enum : u32 { kSpecDiffer = 0, kSpecSame = 1, kSpecBoundOnly = 2 };
   }
   if (d != 0)
     return kSpecDiffer;
-  if (texture_lines && (k.words.w[35] & 12u) && k.ps_entry) {
-    u32 known[2];
-    SsasrTexelStepWords(sc, k.ps_entry->textureFetchMask, known);
-    if (known[0] != (k.words.w[35] >> 16) || known[1] != ((k.words.w[7] >> 11) & 0xFFFFu))
-      return kSpecDiffer;
-  }
+  if (texture_lines && (k.words.w[35] & 12u) && k.ps_entry && !StepWordsHold(k, sc))  // pgr4-nx (A/B 551)
+    return kSpecDiffer;
   if (k.bound_fetches && (lines & (kSpecBoundLines | kSpecSlotLines))) {
     u32 bound[16] = {}, types_hi[12] = {};
     BoundSpecWords(sc, k.ab, bound, types_hi);
@@ -24164,8 +24281,12 @@ std::string WholeBuffersReport() {
                      "checked, {} differ)",
                      std::exchange(g_range_proof_hits, 0), std::exchange(g_range_proof_checks, 0),
                      std::exchange(g_mesh_bind_hits, 0), std::exchange(g_mesh_bind_verified, 0), g_mesh_bind_differ) +
-         fmt::format("; spec keeps taken as holding {} (pgr4_spec_held, A/B 549; verify: {} failed their own test)",
-                     std::exchange(g_spec_held, 0), g_spec_held_differ) +
+         fmt::format("; spec keeps taken as holding {} (pgr4_spec_held, A/B 549; verify: {} failed their own test); "
+                     "texel step words kept by their inputs {} (pgr4_step_inputs_kept, A/B 551; verify: {} differ); "
+                     "texture memo epochs by their binding generation {} (pgr4_memo_bind_gen, A/B 552; verify: {} "
+                     "differ)",
+                     std::exchange(g_spec_held, 0), g_spec_held_differ, std::exchange(g_step_kept, 0),
+                     g_step_kept_differ, std::exchange(g_memo_gen_hits, 0), g_memo_gen_differ) +
          (ReuseCensusOn()
               ? fmt::format("; reuse census (pgr4_reuse_census): fetch data uploads {}, {} as one of the last 32 this "
                             "kick interval, {} as the draw before's; texture fills {}, {} as one of the last 32 this "

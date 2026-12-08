@@ -249,6 +249,8 @@ enum DrawSwitchId : uint8_t {
   kDsEdramCarry,
   kDsDepthRestore,
   kDsSpecHeld,  // pgr4_spec_held (A/B 549): its own A/B, kept with the third batch
+  kDsStepMemo,  // pgr4_step_inputs_kept (A/B 551): the same
+  kDsMemoBindGen,  // pgr4_memo_bind_gen (A/B 552): the same
   // The fourth batch (A/B 548): the latched structs' switches the draw path reads at every draw (Latch()'s, Ult()'s,
   // the GPU round's and the host batch's answers, the back end, queued.cpp's latched flags), each its own line and GOT
   // entry before.
@@ -269,10 +271,12 @@ enum DrawSwitchId : uint8_t {
   kDsConstNanFlush,
   kDsDmcWideAlpha,
   kDsCount,
-  kDsTableOn = 127  // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset
+  // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
+  // the table's last byte (192 bytes now: 127 entries filled its first two lines).
+  kDsTableOn = 191
 };
 struct alignas(64) DrawSwitchTable {
-  uint8_t v[128];
+  uint8_t v[192];
 };
 static_assert(kDsCount <= kDsTableOn);
 extern DrawSwitchTable g_draw_switches;
