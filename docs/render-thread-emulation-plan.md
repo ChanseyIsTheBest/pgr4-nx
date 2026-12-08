@@ -1189,3 +1189,33 @@ emulation (no inlining or layout work: PGO and LTO do that).
 - **Four series at once (12-08 ~23:30, runs void):** stopping a queued series with the tool's stop left its script
   running (Git Bash on Windows), so the queued e68, e69, e70 and e71 series all drove the console together; their runs
   are kept as *_void_2350. Cancelling a series now means killing its process tree by PID.
+- **The night's batch (A/B 540, e74, 2026-12-09 ~01:00, one 600 s drive, 128 halves):** 533 + 536 + 537 (direct-
+  mapped) + 538 switched off together: **-3.5 % at equal draws (-1.13 ms a frame, se 0.29 ms, ~3.9 standard
+  errors)**, us a draw -3.2 %, +0.3 fps. Each alone was within its run's noise (e71: 533 -1.9 %, 536 +0.6 %, 537
+  +0.7 % with sixteen-entry scans, each +-1.5-2 %). Verifies: 536 0 differ in ~70k (e71), 538 0 differ in ~1 M hits
+  with the whole buffers verify (e72). Kept, all on. Lesson: exact skips too small to measure alone are measured
+  together under one target, and over a longer drive (600 s: 128 halves).
+- **e74's steady census (2026-12-09 ~01:20):** steady draws 70.8 % at 6.37 us (to the textures 0.55, was 0.80 in e67:
+  533), the others 29.0 % at 17.46 us (their fill 4.39, spec + render state + key 2.24, binds and draw 2.99). Cases:
+  texture refreshes 163k a 10 s at 2.43 us, fetch uploads 99k at 4.35 us (22k of them from 536's memo), mesh reproofs
+  314k at 0.80 us, spec made 43k at 2.91 us and kept by words 165k at 0.66 us. The census's timers about double these
+  against the profiler. The profile is flat: no line of FastDrawLocked above 0.5 % of the render thread.
+- **The vertex conversion on the command stage (the user's one-off exception), looked at 2026-12-09:** the kick's
+  range conversions are ~2 % of the render thread by the profiler (SwapWords, ExpandElement, CopyElementWords,
+  TrackConvertedStream; the census: 129 ms converting a 10 s). The stage already submits each kick through a stage
+  call (video.cpp StageKickCall), so a conversion call recorded before it would run in order there. The obstacle is
+  the fence: the render thread writes the kick's fence when it reaches the fence item right after the kick
+  (render_thread.cpp QueueFenceCompletion), and from then the game may rewrite the dynamic buffers the conversions read.
+  Converting later needs either the render thread to wait for the stage at the fence item (526's form: no gain, fps
+  -1.1) or the fence's completion moved to the stage after the conversions (the game then hears of it later: its fence
+  waits may grow). Not started: ~2 % at best against that risk; sasrt_renut_kick_stream_copies (the game thread copies
+  at the kick) would remove the obstacle but puts the copies on the game thread.
+- **Not done, and why (2026-12-09):** the texture refresh's header decode skipped when its cards are clean (~0.2 %: the
+  refresh's cost is the texture record's lines and the cards, not the decode); a memo entry's layout epoch to skip
+  its transitions (the epoch moves at every layout change, dozens a frame); a texture-set memo (~0.4 %: each slot's
+  header and epochs are still read); earlier prefetch of the mesh entry (tuning, not removal); SetSampleMaskLocked's
+  skip (its read shares the line the fast path prefetches).
+- **Ryujinx run e74v (2026-12-09 ~01:40, 600 s, every verify on: fast draw, snapshot deltas, fetch cache, whole buffers,
+  persistent shared, fetch upload memo):** no verify found a difference; 538's kept spans checked ~300k times, 536's
+  uploads ~8k, 537 took ~100k range proofs a 10 s and 533 skipped ~150k hand-over tests a 10 s with the whole-buffer
+  and fast-draw verifies clean.
