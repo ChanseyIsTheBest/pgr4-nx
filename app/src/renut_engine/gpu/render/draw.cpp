@@ -2600,7 +2600,10 @@ uint64_t g_fetch_census_copies[8];
 }
 bool PagesCleanImpl(const u8 *data, size_t bytes, uint64_t proven);
 bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
-  if (!g_cards_census) [[likely]]
+  // pgr4-nx (A/B 557): the census' switch from its byte of the table (FastDrawLocked stored it in g_cards_census at
+  // every draw; the table has it once a fast draw asked SteadyCensusOn this half: a diagnostic's timer only).
+  if (!g_cards_census && !(banjo::renut_gpu::g_ab_off_plain != 557 &&
+                           ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsSteadyCensusOn] == 2)) [[likely]]
     return PagesCleanImpl(data, bytes, proven);
   const uint64_t t0 = CardTicks();
   const bool clean = PagesCleanImpl(data, bytes, proven);
@@ -17405,7 +17408,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // pgr4-nx (2026-12-08): the census switch read once (a call and a guard at ~40 places a draw before), and its arrays
   // zeroed only with it on.
   const bool steady_on = SteadyCensusOn();
-  g_cards_census = steady_on;  // pgr4-nx (2026-12-08): the card proofs' census (PagesClean)
+  // pgr4-nx (2026-12-08): the card proofs' census (PagesClean); (A/B 557) PagesClean asks the steady census' switch
+  // itself (the table), not a flag stored here at every draw.
+  if (banjo::renut_gpu::g_ab_off_plain == 557)
+    g_cards_census = steady_on;
   const uint64_t steady_t0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
   uint64_t steady_st[9];  // the sections' boundaries (pgr4_steady_census)
   uint64_t steady_sub[16];  // the sub-timers' sums

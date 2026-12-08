@@ -431,7 +431,11 @@ public:
   void Give(DrawCapture *capture, bool render_thread = false) {
     if (!capture)
       return;
-    if (banjo::renut_gpu::CapturePoolOn()) {
+    // pgr4-nx (2026-12-09, A/B 557): the render thread's give-back (every draw) reads the pool's switches from the
+    // switch table, filled only here (CapturePoolOn takes the A/B half: a game thread's fill could land after a clear).
+    if (render_thread ? ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsCapturePoolRt,
+                                                            [] { return banjo::renut_gpu::CapturePoolOn(); })
+                      : banjo::renut_gpu::CapturePoolOn()) {
       if (!render_thread) {  // ssasr-nx (loads batch L93): the render thread's are emptied when taken again (Fresh)
         capture->vertices.clear();
         capture->indices.clear();
@@ -450,7 +454,8 @@ public:
       }
       if (!give_readonly)
         capture->measured = false;  // measured again when it is next queued
-      if (CaptureBatchesOn() && render_thread) {
+      if (render_thread && ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsCaptureBatchesRt,
+                                                               [] { return CaptureBatchesOn(); })) {  // (A/B 557)
         // pgr4-nx (2026-12-05): its size and kind kept beside it, read here on the line the draw read: KeepLocked, 32
         // draws later, read them from each capture again (a line long gone from the cache by then).
         std::vector<Given> &given = render_given_;

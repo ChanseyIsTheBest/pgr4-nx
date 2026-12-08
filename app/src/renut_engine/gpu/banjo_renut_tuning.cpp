@@ -1430,6 +1430,8 @@ const char *AbName(int target) {
   case 553: return "FastForceFields asked only with a window given";
   case 554: return "the switch table's fifth batch (counts, Timed, repeat ring, three A/B switches)";
   case 555: return "the draw's last fixed reads (diagnostics gate, workload, RrNoteDraw, depth-restore order)";
+  case 556: return "the ring run's later lines prefetched at its start";
+  case 557: return "the capture pool's render-thread switches, the cards census flag";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

@@ -289,6 +289,11 @@ enum DrawSwitchId : uint8_t {
   kDsFdlDiagAny = kDsBatch6First,
   kDsWorkload,
   kDsRrCoveredSkip,
+  // The seventh batch (A/B 557): the capture pool's switches at the render thread's give-back (Give(render_thread)),
+  // filled only there (CapturePoolOn takes the A/B half), and the steady census' switch for PagesClean's timer.
+  kDsBatch7First,
+  kDsCapturePoolRt = kDsBatch7First,
+  kDsCaptureBatchesRt,
   kDsCount,
   // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
   // the table's last byte (192 bytes now: 127 entries filled its first two lines).
@@ -304,14 +309,15 @@ void ResetDrawSwitches();  // AbApply: every switch asked again in the new half
 // with one load of the table's own line more (the first form called out here at every read: an off half 4 ms slower
 // than the code before it, so that half was no baseline).
 // Whether this half may keep answer 'id' in the table: the table on, not A/B 544's off half, nor 546's for the second
-// batch, nor 547's for the third, nor 548's for the fourth, nor 554's for the fifth, nor 555's for the sixth.
+// batch, nor 547's for the third, nor 548's for the fourth, nor 554's for the fifth, nor 555's for the sixth, nor 557's for the seventh.
 [[gnu::always_inline]] inline bool DrawSwitchAllowed(unsigned id) {
   return g_draw_switches.v[kDsTableOn] && g_ab_off_plain != 544 &&
          (g_ab_off_plain != 546 || id < kDsAsuraShadowDirtyRectOn || id >= kDsBatch3First) &&
          (g_ab_off_plain != 547 || id < kDsBatch3First || id >= kDsBatch4First) &&
          (g_ab_off_plain != 548 || id < kDsBatch4First || id >= kDsBatch5First) &&
          (g_ab_off_plain != 554 || id < kDsBatch5First || id >= kDsBatch6First) &&
-         (g_ab_off_plain != 555 || id < kDsBatch6First);
+         (g_ab_off_plain != 555 || id < kDsBatch6First || id >= kDsBatch7First) &&
+         (g_ab_off_plain != 557 || id < kDsBatch7First);
 }
 [[gnu::always_inline]] inline bool DrawSwitchFill(unsigned id, bool value) {
   if (DrawSwitchAllowed(id))
