@@ -6,3 +6,7 @@
 827E3D10 the mixer's 1 KB gain ramp (hand native n_827E3D10)
 8280DBD8 the XAudio submix upmix and level meter (hand native n_8280DBD8)
 8280C500 the effect stage's block check (hand native n_8280C500)
+# pgr4-nx (2026-12-08): two audio natives of 2026-12-04 that had lost their copies the same way and ran as generated
+# code in the e50 race (sub_82929768 34 samples on XT@8291DA20, sub_8280F230 27 on XT@827FF688).
+82929768 the audio deinterleave with a gain ramp (hand native n_82929768)
+8280F230 the 1 KB block clears of an object's buffer (hand native n_8280F230)
