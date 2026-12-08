@@ -1335,6 +1335,15 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   truth). Kept. **The driven race (e84, 600 s, 128 halves, ab_fit at equal draws): 544 -1.69 ms a frame (se
   0.29 ms) = -5.2 %**, the off half's check again included. The run's halves together read 31.88 ms at 2,500 draws
   (e74's three clean runs 30.98): across builds the layout spread still hides a few percent either way.
+- **The third batch (A/B 547, e85):** the hot functions' own local switch statics (FastDrawLocked's cfg as one byte:
+  1 | on << 1 | draw_log << 2 | census << 3 | verify << 4, its whole_verify and shadow_census; MeshObjectHit's
+  whole_verify; WholeGeometryTry's banjo_renut_whole_buffers; FillTextures' defaults_copy, objects_verify and
+  skip_verify; PushFloatConstants' literals_resident; BindStreams' stream_mask; UploadVertexFetchData's fetch_lead and
+  verify; SetSampleMaskLocked's), each a const from PGR4_DRAW_SWITCH_LOCAL (a lambda of the same table read, its own
+  static only on a miss), and EdramCarryOn and sasrt_renut_depth_restore (DepthRestoreSw at draw.cpp's three sites):
+  111 table entries. **The line bench A/B (e85, 440 s, 41 static pairs at 2,864 draws): -0.91 % (-0.305 ms a frame, se
+  0.021 ms)**, the off half's check at each read included. Kept. e85's run as a whole: 33.53 ms a frame, 11.71 us a draw
+  (e84's: 33.48, 11.66: the same within the layout spread).
 - **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
   thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
   g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:

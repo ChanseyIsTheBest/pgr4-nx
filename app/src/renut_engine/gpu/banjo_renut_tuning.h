@@ -231,6 +231,23 @@ enum DrawSwitchId : uint8_t {
   kDsAsuraFixed16BiasOn,
   kDsDrawKindsCensusOn,
   kDsDepthWordsCensusOn,
+  // The third batch (A/B 547): the hot functions' own local switch statics, and two more switch functions.
+  kDsBatch3First,
+  kDsFdlConfig = kDsBatch3First,  // FastDrawLocked's cfg: 1 | on << 1 | draw_log << 2 | census << 3 | verify << 4
+  kDsFdlWholeVerify,
+  kDsFdlShadowCensus,
+  kDsMohWholeVerify,
+  kDsWgtWholeBuffers,
+  kDsFtDefaultsCopy,
+  kDsFtObjectsVerify,
+  kDsFtSkipVerify,
+  kDsPfcLiteralsResident,
+  kDsBsStreamMask,
+  kDsUvfFetchLead,
+  kDsUvfVerify,
+  kDsSampleMask,
+  kDsEdramCarry,
+  kDsDepthRestore,
   kDsCount,
   kDsTableOn = 127  // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset
 };
@@ -243,12 +260,20 @@ void ResetDrawSwitches();  // AbApply: every switch asked again in the new half
 // Stores the answer (A/B 544's on half) and returns it. Inline: A/B 544's off half then reads each switch as before,
 // with one load of the table's own line more (the first form called out here at every read: an off half 4 ms slower
 // than the code before it, so that half was no baseline).
+// Whether this half may keep answer 'id' in the table: the table on, not A/B 544's off half, nor 546's for the second
+// batch, nor 547's for the third.
+[[gnu::always_inline]] inline bool DrawSwitchAllowed(unsigned id) {
+  return g_draw_switches.v[kDsTableOn] && g_ab_off_plain != 544 &&
+         (g_ab_off_plain != 546 || id < kDsAsuraShadowDirtyRectOn || id >= kDsBatch3First) &&
+         (g_ab_off_plain != 547 || id < kDsBatch3First);
+}
 [[gnu::always_inline]] inline bool DrawSwitchFill(unsigned id, bool value) {
-  if (g_draw_switches.v[kDsTableOn] && g_ab_off_plain != 544 &&
-      (g_ab_off_plain != 546 || id < kDsAsuraShadowDirtyRectOn))  // A/B 546: the second batch (2026-12-09) alone
+  if (DrawSwitchAllowed(id))
     g_draw_switches.v[id] = value ? 2 : 1;
   return value;
 }
+// A local switch static of a hot function from the table (A/B 547): NAME = PGR4_DRAW_SWITCH_LOCAL(id, expression).
+#define PGR4_DRAW_SWITCH_LOCAL(id, expr)                                                 [] {                                                                                     if (const uint8_t pgr4_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])                  return pgr4_ds_ == 2;                                                                static const bool pgr4_ds_v_ = (expr);                                                 return ::banjo::renut_gpu::DrawSwitchFill(id, pgr4_ds_v_);                           }()
 // A switch function's first line: its answer from the table when this half has one.
 #define PGR4_DRAW_SWITCH_KNOWN(id)                                                     \
   if (const uint8_t pgr4_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])            \

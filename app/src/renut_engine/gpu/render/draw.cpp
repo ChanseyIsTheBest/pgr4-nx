@@ -3161,6 +3161,12 @@ plume::RenderPrimitiveTopology Topology(u32 primitive) {
 // Render targets
 // ---------------------------------------------------------------------------
 
+// pgr4-nx (2026-12-09, A/B 547): sasrt_renut_depth_restore (latched at start) from the switch table at the draw path's
+// sites.
+inline bool DepthRestoreSw() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsDepthRestore);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDepthRestore, banjo::renut_gpu::DepthRestoreOn());
+}
 struct Targets {
   HostSurface *colors[d3d::kMaxRenderTargets] = {};
   uint32_t color_count = 0;
@@ -3190,7 +3196,7 @@ struct Targets {
 // stencil pass in the same draws), then tests its bloom source pass (the waterfalls' glow) against that depth; without it
 // the glow showed through the stands' roofs. The colour is made the newer write again here.
 static void SsasrAliasedColorWinsLocked(const Targets &targets, u32 color_count, u32 color_mask) {
-  if (!targets.depth || !banjo::renut_gpu::DepthRestoreOn())
+  if (!targets.depth || !DepthRestoreSw())
     return;
   const std::vector<HostSurface *> &candidates = targets.depth->sasrt_restore_candidates;
   if (candidates.empty())
@@ -3856,7 +3862,7 @@ bool GatherTargetsWords(const u32 *words, Targets &t) {
   }
   t.guest_width = d3d::SurfaceWidth(first->size_word);
   t.guest_height = d3d::SurfaceHeight(first->size_word);
-  if (t.depth && banjo::renut_gpu::DepthRestoreOn()) {  // sasrt-nx (2026-10-20): the EDRAM depth restore
+  if (t.depth && DepthRestoreSw()) {  // sasrt-nx (2026-10-20): the EDRAM depth restore
     if (HostSurface *color = DepthRestoreSourceLocked(t.depth))
       RestoreDepthFromColorLocked(t.depth, color);
   }
@@ -4380,6 +4386,7 @@ void NoteCarryAny(uint64_t generation) {
 }
 
 inline bool EdramCarryOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsEdramCarry);  // pgr4-nx (A/B 547)
   static const bool on = [] {
     const bool v = REXCVAR_GET(banjo_renut_edram_carry);
     if (v)
@@ -4388,7 +4395,7 @@ inline bool EdramCarryOn() {
                                                              : "");
     return v;
   }();
-  return on && !banjo::renut_gpu::EdramInheritOn();
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsEdramCarry, on && !banjo::renut_gpu::EdramInheritOn());
 }
 
 void NoteEdramCarryClearLocked(HostSurface *c) {
@@ -5901,7 +5908,7 @@ inline bool LiteralGroupsKeptOn() {
   // banjo-nx (2026-10-27, A/B 34): its literal registers all still holding its values (lit_owner): they are its again.
   // Their 'valid' bits were cleared when they were pushed, and only a group update (which clears the owner) sets them.
   // 2026-10-28: banjo_renut_literals_resident, off (the console: the check cost more than the pushes it saved).
-  static const bool literals_resident = REXCVAR_GET(banjo_renut_literals_resident);
+  const bool literals_resident = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsPfcLiteralsResident, REXCVAR_GET(banjo_renut_literals_resident));  // pgr4-nx (A/B 547)
   const bool gv = GpuValidOn();  // deadpool-nx (deadpool_push_constants_gpu_valid)
   if (literals_resident && literals && last.literals != literals && (!gv || last.lit_owner_groups) &&
       summary.literal_runs && banjo::renut_gpu::g_ab_off_plain != 34) {
@@ -7386,7 +7393,7 @@ ReuseRing g_reuse_fetch, g_reuse_textures;
     }
     return w;
   }();
-  static const bool defaults_copy = REXCVAR_GET(banjo_renut_texture_defaults_copy);
+  const bool defaults_copy = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtDefaultsCopy, REXCVAR_GET(banjo_renut_texture_defaults_copy));  // pgr4-nx (A/B 547)
   // banjo-nx (2026-10-26, banjo_renut_persistent_shared): the persistent block holds the defaults but in the last
   // call's slots: those not set again are put back, below; the set ones write all their words.
   const bool persistent = &sc == &g_draw_sc;
@@ -7426,7 +7433,7 @@ ReuseRing g_reuse_fetch, g_reuse_textures;
   const TextureFetch *const fetches = draw_fetches ? draw_fetches : slots.f;
   // banjo-nx (2026-10-27, Phase A): the replayed draw's texture objects (not with A/B 35's off half: its answers hold
   // by g_texture_epoch, not the buckets the objects check).
-  static const bool objects_verify = REXCVAR_GET(banjo_renut_resource_objects_verify);
+  const bool objects_verify = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtObjectsVerify, REXCVAR_GET(banjo_renut_resource_objects_verify));  // pgr4-nx (A/B 547)
   const DrawResources *const objs = memo_on_objects(g_draw_resources);
   // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip, not in the verify forms (they compare the whole way's words).
   const bool slot_skip = slot_fx && slot_fx == g_skip_fx && TextureSlotSkipOn() && !objects_verify &&
@@ -7561,7 +7568,7 @@ ReuseRing g_reuse_fetch, g_reuse_textures;
     if (obj && memo && persistent && slot_skip && last.obj == obj && last.obj_fx == slot_fx &&
         last.obj_gen == g_texture_bind_gen && last.obj_frame == TextureFrameLocked() &&
         last.obj_layout == g_layout_epoch && last.va == texture_va && SameBytes<24>(last.device, fetch.dword)) {
-      static const bool skip_verify = REXCVAR_GET(banjo_renut_texture_slot_skip_verify);
+      const bool skip_verify = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtSkipVerify, REXCVAR_GET(banjo_renut_texture_slot_skip_verify));  // pgr4-nx (A/B 547)
       if (skip_verify) [[unlikely]] {
         ++g_tex_slot_skip_checked;
         bool refreshed = false;
@@ -10165,7 +10172,7 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
   g_mesh_binds_valid = binds;
   if (binds) {
     ++g_mesh_bind_hits;
-    static const bool whole_verify = REXCVAR_GET(banjo_renut_whole_buffers_verify);
+    const bool whole_verify = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsMohWholeVerify, REXCVAR_GET(banjo_renut_whole_buffers_verify));  // pgr4-nx (A/B 547)
     if (whole_verify) [[unlikely]] {
       ++g_mesh_bind_verified;
       bool same = true;
@@ -10470,7 +10477,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
                       CachedStream *copies[kMaxVertexStreams]) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kWholeGeometry);  // blur-nx (2026-11-17)
   g_whole_why_last = kWhyKind;
-  static const bool on = REXCVAR_GET(banjo_renut_whole_buffers);
+  const bool on = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsWgtWholeBuffers, REXCVAR_GET(banjo_renut_whole_buffers));  // pgr4-nx (A/B 547)
   // A/B target 22 (banjo_renut_ab_targets) turns it off for a half.
   if (!on || banjo::renut_gpu::g_ab_off_plain == 22 || !IsDeko3D() || call.tessellation ||
       call.up_vertices || call.up_indices || !call.count || call.primitive == kTriangleFan ||
@@ -11005,7 +11012,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   g_bound_stream_count = 0;
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_stream_mask): the used streams by their mask, in the same order (16 checks a draw
   // before, 1.3 % of the render thread in the second console run).
-  static const bool stream_mask = REXCVAR_GET(banjo_renut_stream_mask);
+  const bool stream_mask = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsBsStreamMask, REXCVAR_GET(banjo_renut_stream_mask));  // pgr4-nx (A/B 547)
   for (u32 left = stream_mask ? layout.used_mask : (1u << kMaxVertexStreams) - 1u; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
@@ -11362,7 +11369,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   u32 copy_count = 0;
   u32 total = 16;
   bool any_exported = false;
-  static const bool fetch_lead = REXCVAR_GET(renut_fetch_lead_bytes);  // port 406
+  const bool fetch_lead = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsUvfFetchLead, REXCVAR_GET(renut_fetch_lead_bytes));  // pgr4-nx (A/B 547)  // port 406
   // pgr4-nx (2026-12-08): the census's parts (g_fetch_census_part_ticks), only while it is on.
   const bool census = g_cards_census;
   uint64_t census_t = census ? CardTicks() : 0;
@@ -11516,7 +11523,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
       }
     }
     if (all && chunk_cpu) {
-      static const bool verify = REXCVAR_GET(banjo_renut_fetch_cache_verify);
+      const bool verify = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsUvfVerify, REXCVAR_GET(banjo_renut_fetch_cache_verify));  // pgr4-nx (A/B 547)
       u32 bytes = 0;
       for (u32 i = 0; i < copy_count; ++i) {
         const Copy &c = copies[i];
@@ -16956,7 +16963,7 @@ bool FastExportReads(const GuestDevice &device, const DrawCall &call, const Shad
 // sample j's bit (the base only ever lowers a target's count).
 void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &device, const Targets &t) {
 #if defined(PLUME_DEKO3D)
-  static const bool on = REXCVAR_GET(banjo_deko3d_sample_mask);
+  const bool on = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsSampleMask, REXCVAR_GET(banjo_deko3d_sample_mask));  // pgr4-nx (A/B 547)
   if (!on || !cmd)
     return;
   const HostSurface *first = t.color_count ? t.colors[0] : t.depth;
@@ -17215,16 +17222,27 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   struct Config {
     bool on, draw_log, census, verify;
   };
-  static const Config cfg = [] {
-    Config c;
-    c.on = REXCVAR_GET(banjo_renut_fast_draw) && REXCVAR_GET(banjo_renut_persistent_shared) &&
-           REXCVAR_GET(banjo_renut_fetch_data_unread) && REXCVAR_GET(banjo_renut_chain_reuse);
-    c.draw_log = !REXCVAR_GET(banjo_renut_lean_diagnostics) || REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0 ||
-                 !REXCVAR_GET(renut_diag_ps_constants).empty();  // port 444: LogPsConstants is the full path's
-    c.census = REXCVAR_GET(banjo_renut_diag_fast_census) || UnleashedCensusOn();
-    c.verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
-    return c;
-  }();
+  // pgr4-nx (A/B 547): the four answers from one byte of the switch table (1 | on << 1 | draw_log << 2 | census << 3
+  // | verify << 4), the static only when this half has none yet.
+  Config cfg;
+  if (const uint8_t pgr4_cfg_ = ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsFdlConfig]) {
+    cfg = Config{(pgr4_cfg_ & 2) != 0, (pgr4_cfg_ & 4) != 0, (pgr4_cfg_ & 8) != 0, (pgr4_cfg_ & 16) != 0};
+  } else {
+    static const Config cfg_slow = [] {
+      Config c;
+      c.on = REXCVAR_GET(banjo_renut_fast_draw) && REXCVAR_GET(banjo_renut_persistent_shared) &&
+             REXCVAR_GET(banjo_renut_fetch_data_unread) && REXCVAR_GET(banjo_renut_chain_reuse);
+      c.draw_log = !REXCVAR_GET(banjo_renut_lean_diagnostics) || REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0 ||
+                   !REXCVAR_GET(renut_diag_ps_constants).empty();  // port 444: LogPsConstants is the full path's
+      c.census = REXCVAR_GET(banjo_renut_diag_fast_census) || UnleashedCensusOn();
+      c.verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
+      return c;
+    }();
+    cfg = cfg_slow;
+    if (::banjo::renut_gpu::DrawSwitchAllowed(::banjo::renut_gpu::kDsFdlConfig))
+      ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsFdlConfig] = u8(1u | u32(cfg.on) << 1 | u32(cfg.draw_log) << 2 | u32(cfg.census) << 3 |
+                                                       u32(cfg.verify) << 4);
+  }
   FastState &f = Fast();
   g_skip_fx = f.fx;  // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip's array
   // banjo-nx (2026-10-27, render thread night): the A/B half read once (it changes between frames, on this thread).
@@ -17463,7 +17481,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     return FastMiss(kFastGeometry);
   // pgr4-nx (2026-12-08): the whole-buffer verify for the fast path's whole draws too (the mesh objects' answers, A/B
   // 534), as DrawStateLocked's.
-  static const bool whole_verify = REXCVAR_GET(banjo_renut_whole_buffers_verify);
+  const bool whole_verify = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFdlWholeVerify, REXCVAR_GET(banjo_renut_whole_buffers_verify));  // pgr4-nx (A/B 547)
   if (whole && whole_verify) [[unlikely]]
     VerifyWholeGeometry(device, call, *vs, shader_strides, declaration->layout, geometry, whole_copies);
   const uint64_t steady_g1 = steady_on ? SteadyTicks() : 0;
@@ -17525,7 +17543,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     return FastMiss(kFastSpecial);
   // sasrt-nx (2026-10-29): the EDRAM depth restore (GatherTargets does it for gathered targets) for kept ones too, when another
   // writer (a clear, a resolve, a draw of DrawStateLocked) moved the write sequence since.
-  if (!targets_changed && targets.depth && g_surface_write_seq != f.sasrt_write_seq && banjo::renut_gpu::DepthRestoreOn()) {
+  if (!targets_changed && targets.depth && g_surface_write_seq != f.sasrt_write_seq && DepthRestoreSw()) {
     if (HostSurface *color = DepthRestoreSourceLocked(targets.depth))
       RestoreDepthFromColorLocked(targets.depth, color);
   }
@@ -17568,7 +17586,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   ShaderRecord *ps = depth_only ? nullptr : device_ps;
   plume::RenderShader *draw_host_ps = depth_only ? nullptr : host_ps;
   {
-    static const bool shadow_census = REXCVAR_GET(banjo_renut_diag_shadow_census);  // banjo-nx (2026-10-27)
+    const bool shadow_census = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFdlShadowCensus, REXCVAR_GET(banjo_renut_diag_shadow_census));  // pgr4-nx (A/B 547)  // banjo-nx (2026-10-27)
     if (shadow_census && (depth_only || !device_ps) && targets.depth) [[unlikely]]
       ShadowCensusNote(targets, call);
   }

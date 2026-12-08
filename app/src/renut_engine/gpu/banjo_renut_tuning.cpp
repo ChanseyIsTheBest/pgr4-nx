@@ -1421,6 +1421,7 @@ const char *AbName(int target) {
   case 543: return "Begin*Vertices draws as chain deltas (banjo_renut_deferred_chain)";
   case 544: return "the draw path's switches from one table (pgr4_draw_switch_table)";
   case 546: return "the switch table's second batch (59 more switches)";
+  case 547: return "the switch table's third batch (the hot functions' local switches)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
