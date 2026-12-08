@@ -18,8 +18,8 @@
 // n_827FF840 makes them, then one clear of the 5 KB and one card pass; the frame words as the copy leaves them (the
 // link register's save at r1 - 8, r31's at r1 - 16, the back chain at r1 - 112, P at + 88, the last KB's address at
 // + 80 and 5 at + 84, sub_8280F1C8's back chain at r1 - 240).
-// Registers as the copy leaves them: r1, r3, r4; with blocks copied also r5-r10 and v0-v13 (sub_827FF840's native's:
-// r6-r9 its offsets, v0-v13 the last round's vectors). The link register as the copy's mtlr leaves it.
+// Registers as the copy leaves them: r1, r3, r4, r5, r9, r10; with blocks copied also r6-r8 and v0-v13 (sub_827FF840's
+// native's: r6-r9 its offsets, v0-v13 the last round's vectors). The link register as the copy's mtlr leaves it.
 // Declines: the 1 KB copy native off (its key), a frame under 64 KB or over the physical view's edge, any object word
 // in the frame, more than 4096 blocks, a destination or source not 16-byte aligned, ranges that wrap or cross the view,
 // the source overlapping what the copies write, the copies writing the count word or P, the byte O +13 on P, the clear
@@ -111,15 +111,17 @@ template <class S>
   pgr4::PutW(base, F + 84u, 5);
   r12.u64 = pgr4::GetW(base, sp - 8u);
   REX_LR_WRITE(r12);
+  // The copy's return writes back r1, r3, r4, r5, r9, r10 (its locals: r5 = r4 + 4, r9 the count or n_827FF840's
+  // 224, r10 the clear's last offset 896); the 1 KB copies' calls leave r6-r8 and v0-v13.
+  ctx.r5.u64 = r5;
+  ctx.r9.s64 = count ? 224 : 0;
+  ctx.r10.s64 = 896;
   if (count) {
     ctx.r3.u64 = dst64 + 1024ull * count;
     ctx.r4.u64 = uint64_t(buf) + 1024ull * count;
-    ctx.r5.u64 = r5;
     ctx.r6.s64 = 176;
     ctx.r7.s64 = 192;
     ctx.r8.s64 = 208;
-    ctx.r9.s64 = 224;
-    ctx.r10.u64 = r10;
   } else {
     ctx.r3.u64 = obj64;
     ctx.r4.u64 = buf;
@@ -142,7 +144,7 @@ template <class S>
 // copy's operations in the same order and precision (the same macros), the integer taken from the register; the stack
 // words stored as the copy leaves them (the link register's save at r1 - 8, r30's and r31's at r1 - 24 / r1 - 16, the
 // back chain at r1 - 112, the doubleword at + 80).
-// Registers as the copy leaves them: r1, r3 (0). The flush mode as the copy sets it (disableFlushMode, before the
+// Registers as the copy leaves them: f11, f12, f13, r1, r3 (0), r9, r10. The flush mode as the copy sets it (disableFlushMode, before the
 // arithmetic: the end-of-voice decline comes after it, where the copy would set the same mode before any float
 // operation); the link register as the copy's mtlr leaves it.
 // Declines: the lock call (word +80 set with its bit 18), the position reaching its end (the callbacks), a frame under
@@ -220,7 +222,16 @@ template <class S>
   }
   r12.u64 = pgr4::GetW(base, sp - 8u);
   REX_LR_WRITE(r12);
+  // The copy's return writes back f11, f12, f13, r1, r3, r9, r10: the fraction and the parameter as loaded, 1.0, and
+  // the counter test's 2q and 6q (q = the counter / 6 by mulhwu with 0xAAAAAAAB, then >> 2).
+  const uint32_t q = uint32_t((uint64_t(cnt) * 0xAAAAAAABull) >> 32) >> 2;
+  const uint32_t q2 = q << 1;
+  ctx.f11.f64 = f11;
+  ctx.f12.f64 = f12;
+  ctx.f13.f64 = one;
   ctx.r3.u64 = 0;
+  ctx.r9.u64 = q2;
+  ctx.r10.u64 = uint32_t(uint32_t(uint64_t(q) + q2) << 1);
   return true;
 }
 
