@@ -525,3 +525,124 @@ NaN *samples* meeting in one operation is the same open class as the copies' own
   key descriptions said "(sub_827E35D0)"), makes `localize_native.py` and `direct_calls.py` take the function for an
   app hook: its copies then call it as a real call ("an app hook may replace it") and its native is placed nowhere.
   The key descriptions name no address now.
+
+## The audio natives, round 2 (2026-12-08, the user: "another 15", reusing the other ports' natives where they match)
+
+Branch `natives-audio-2` (on `natives-audio`). The same evidence: the e50 console race (`cmp_e50_b`, reports 26-52,
+`out/elf/renut_e50.elf`). Samples inside the copies were named by guest function the first round's way, one copy at a
+time: the copy header from the main checkout's generated tree of 2026-12-04 (the tree e50 was built from) compiled
+alone with the shards' flags plus `-g1`, its instructions aligned with the ELF's symbol (89-100 % alike), each sampled
+pc named by the innermost `n_<ADDR>.h` line.
+
+**The ranking** (the two audio threads' 4567 samples, a function's own samples, its inlined copies included; the
+first round's natives in it for reference):
+
+| Guest function | Samples | What | Here |
+|---|---|---|---|
+| `sub_8290FFA8` and its members | 1045 | XAudio's reverb (`princeton_digital::stereo_room_t<float>::process`) | **native** (banjo-nx's) |
+| `sub_8280B878` | 476 | the mixer's biquad | round 1 |
+| `sub_827FC828` `827EC6E0` `827EB728` `827E59D0` `827E5CD0` `827FD768` `827F8E10` `827E87F8` `827E6878` | 26-212 | voice and node bodies | set aside (below) |
+| `sub_826A4970` | 168 | fill by 128-byte lines | set aside (round 1) |
+| `sub_82912960` | 86 | XAudio's ramped channel mix | **native** (banjo-nx's) |
+| `sub_827E35D0`, `sub_8280DBD8`, `sub_827E3D10`, `sub_8280C500` | 13-113 | | round 1 |
+| `sub_8280D3D0`, `sub_828000F8` | 59 / 47 | 45 / 47 of them inside the 2026-12-04 natives `n_827E3878` / `n_827E3AC0` | done |
+| `sub_8280ADD8`, `sub_8280AA48`, `sub_828092D0`, `sub_828173B8` | 46 / 40 / 26 / 16 | effects, a vector filter | set aside |
+| `sub_826A4B88` | 44 (and more on other threads) | XMemCpy | **native** |
+| `sub_8280E918`, `sub_8291C1A0`, `sub_8291D180` | 43 / 36 / 24 | | set aside (round 1) |
+| `sub_827E3F30` | 30 | crossfade | set aside (round 1) |
+| `sub_82818178` | 30 | int16 to float | **native** (blur-nx's design) |
+| `sub_8281BF38`, `sub_828D92F0` | 25 / 18 | a voice update and the C runtime's `pow` it calls | set aside |
+| `sub_82816A40` | 31 | a 5 KB clear after `sub_8280F1C8` | set aside |
+| `sub_82805FC0`, `sub_828135B0`, `sub_82831CD0`, `sub_828137F0`, `sub_82803D88`, `sub_8282E788`, `sub_82821360` | 13-22 | voice and stream updates | set aside |
+
+**The natives** (keys in `PGR4/Enhancements`, on by default, read once; code in `app/src/cpu/hot/pgr4_hand_reverb.h`
+and `pgr4_hand_audio2.h`; a hand.txt line with the evidence and a localized.txt line each):
+
+| Guest function | What | Samples | The cost removed | From | Key |
+|---|---|---|---|---|---|
+| `sub_8290FFA8` | XAudio's reverb with its ten members | 1045 (61.7 % of XT@8291DA20, 20 % of a core) | the late network's per-sample chain through guest memory: each sample reloads every section's write index, output and coefficients from the room and ~65 pointers from the frame and stores them back (byte-reversed, a card test each); here the state stays in registers, the network runs a section at a time over the 256 samples (no two-tap line feeds back inside a block for the game's delays), every other stage 4 samples a step | banjo-nx's `banjo_reverb_native.cpp` (the same XDK reverb), ported | `pgr4_hand_reverb` |
+| `sub_82912960` | XAudio's ramped channel mix | 86 (5.1 %) | a guard note and a store-card test on every 16-byte store (26 samples on the stores) | banjo-nx's `n_rex_XAudioMixFrameBufferChannel` | `pgr4_hand_ramp_mix` |
+| `sub_826A4B88` | XMemCpy | about 45 on the audio threads, inlined in many other copies | per-16-byte card tests, the unaligned path's byte reversals, the dcbzl loop's counter through the stack | new (the memcpy natives' contract) | `pgr4_hand_xmemcpy` |
+| `sub_82818178` | int16 PCM to float | 30 | the eight vector stores of each 32-sample pass, each a guard note and a card test; the merged-load checks | blur-nx's `n_822D92D8` (the same routine) | `pgr4_hand_pcm16` |
+
+**The reverb port.** banjo-nx's native is the same library routine (the same ten member calls in the same order, the
+same room offsets) but another compile of it, so three things differ in this build and were found by the check below:
+the occlusion filter's loop is unrolled 4x here and fuses `a * s1` at position 0 (banjo-nx's: 8x, the other product);
+the late network's two outputs add their taps the other way round (`(rmix + y19b) + y13b`, `(lmix + y26b) + y6b`); and
+every fmadds here is one single-precision fused operation (`FmaddsSingleKnown`), where banjo-nx's build rounded through
+double. banjo-nx also left its 18,000-byte frame alone; this build's 17,872-byte frame is written as the copy leaves
+it: every stage works on an image of the guest frame (so its buffers alias as the guest's do, some at `(r1 + k) & ~127`),
+and the image goes back whole with the copy's pointer spills, the late loop's counters and its spills of sample 255,
+and the two members' red-zone words (the crossfade length's fctidz at frame - 128 and - 112). The output mix is the
+copy's own vector operations on the written-back buffers, which also gives the copy's v1-v4.
+Declines: a non-finite input sample or a NaN gain or coefficient, and every later call on a room that has seen one (a
+table of tainted rooms: the copy has then put NaNs into its lines, and which of two NaNs survives an operation depends
+on operand order); write indices outside their lines; ranges over the physical view's edge, inputs or outputs over
+the room or the frame, a frame in pages whose cards Renut reads. vivapinata-nx and the base carry the same banjo-nx
+file (vivapinata-nx with its own addresses, never reached there); this is its first verified port to another build.
+
+**How each was checked.** As the first round: the copy's own statements (the worktree's generated tree, the same
+bytes as e50's for these copies) and the native compiled into one x86-64 test (MSYS2 GCC 16, the copies' defines,
+`-ffp-contract=off`), random inputs in a 4 GB guest space with the image at 0x82000000, buffers in a viewed range
+half the time (cards compared), the host's csr put back before each run; guest memory, cards, the listed registers
+and the flush mode compared:
+
+| Native | Calls | Declined | Differences |
+|---|---|---|---|
+| `n_8290FFA8`, random rooms (ordinary delays; small delays: the per-sample and group fallbacks) | 2,600 | 0 | 0 |
+| `n_8290FFA8`, one room carried over 250-400 calls (game-like indices; seven seeds) | 1,900 | 0 | 0 |
+| `n_8290FFA8`, built with hardware FMA | 50 | 0 | 0 |
+| `n_8290FFA8`, non-finite inputs | 100 | 98 | 0 |
+| `n_82912960` (0-600 samples, overlapping channels, NaN and denormal samples) | 3,000 | 61 (unaligned) | 0 |
+| `n_826A4B88` (0-4 KB, every alignment) | 20,000 | 1,114 (overlap, empty) | 0 |
+| `n_82818178` (0-1030 samples) | 20,000 | 545 (over 1024, unaligned) | 0 |
+
+Every path of the reverb was taken (of the 5,200 vardelay_t<16384> calls in the random rooms: crossfade 2,044, vector
+copy 304, general 2,852; the late network by block in 596 calls, per sample in 2,004; the sequences add 2,109 vector
+copies). Rooms with NaNs, infinities and denormals sprinkled into their state: 297 of 300 equal,
+the other 4 differ only in which NaN payload survives where two different NaNs meet: the state the taint rule keeps
+out (NaNs can enter a room only through declined inputs and parameters). Host timing of the reverb (a sanity check,
+not evidence): 76.5 us a call for the copy, 13.3 us for the native (x86-64 with FMA). Each compiles for the Switch
+with the shards' flags (the late network's loops as `fmla` on four lanes).
+
+**Reuse search.** Searched (code only) every port under `D:` with `app/src/cpu/hot`: banjo-nx (and -ult), blur-nx (and
+c1, public, base-update), pgr3-nx, katamari-nx, renut-ultimate's base, bangaio-nx, culdcept-nx, halo3-nx, hexic2 /
+hexichd, ilomilo-nx, kameo-nx, keflings / worldkeflings, ketsui-nx, nights-nx, pacman-nx, the PopCap ports (bejeweled3,
+blitz, feedingfrenzy 1/2, peggle 1/2, zuma, zumasrevenge), pokersmash-nx, rr6-nx, ssasr-nx, sa2-nx, sasrt-nx,
+vivapinata-nx; matched by instruction shape, constants and callees:
+
+- **Matched and reused**: banjo-nx's XAudio reverb (`stereo_room_t<float>::process`: the same call tree, room layout
+  and constants; listings 45 % alike by opcode, another compile) and its ramped channel mix (the same vmaddfp ramp;
+  banjo's build fixed at 256 samples, this one takes r7); blur-nx's int16-to-float `n_822D92D8` (the same routine and
+  2^-15, another compile: written again for this build's bounds and frame words).
+- **Matched, already here**: the C runtime's memcpy / memset / memmove (banjo-nx, sa2-nx, bangaio-nx, the PopCap and
+  Rare ports: PGR4's `sub_828D7DB0`, `sub_828D8238`, `sub_828DB5F0`, `sub_826A50F0`, `sub_828D8CA0`); blur-nx's 1 KB
+  add / copy / multiply-add and gain ramp (the 2026-12-04 natives and round 1); pgr3-nx's level meter (round 1's
+  `sub_8280DBD8`).
+- **No native anywhere**: XMemCpy (pokersmash-nx named it and set it aside; blur-nx's universal C-runtime list names it
+  without a native), so its native is new.
+- **Not matched / not used**: blur-nx's audio graph natives (`822BEDD0`, `8230AD50`, `822E17C8`, `822E98B0`...) and
+  pgr3-nx's audio natives (`82410420`, `8239D0E0`, `823974B0`...) are inexact (those users allowed it); this branch keeps
+  to exact natives. blur-nx's `82954478` (sine) and `82954F28` (an exp reduction): PGR4's hot maths is the C runtime's
+  `pow` `sub_828D92F0`, another routine. banjo-nx's XAudio voice filter and sample-rate converters, blur-nx's resampler
+  kernels and table lookups: PGR4's profile has no such function hot (its voices are the game's own mixer). sasrt-nx's
+  audio resampler: Sega's engine.
+
+**Set aside** (the guide's condition 5):
+
+| Function | Samples | Why not |
+|---|---|---|
+| the voice and node bodies (table above) | 26-212 own | object fields at their first load (68 of `827FC828`'s on one load, 43 of `827E59D0`'s on another), dispatch over node types, real and indirect calls; their peak loops' fsel tests are round 1's codegen note |
+| `sub_8280ADD8`, `sub_8280AA48`, `sub_828092D0`, `sub_828173B8` | 46 / 40 / 26 / 16 | flat over their vector / scalar arithmetic and stores (cards already by runs in `8280AA48`) |
+| `sub_828D92F0` (`pow`) in `sub_8281BF38` / `sub_828201A8` | 18 | its samples are the double-precision reduction chain itself |
+| `sub_82816A40` | 31 (22 in its clear) | the clear's stack reloads are removable, but its first call (`sub_8280F1C8`, a loop of `sub_827FF840`'s 1 KB copies, itself a native) would have to be done inside the native too |
+| `sub_82805FC0` | 21 | a fctidz / fcfid round trip through the stack, but real and indirect calls around it |
+| `sub_828135B0`, `sub_82831CD0`, `sub_828137F0`, `sub_82803D88`, `sub_8282E788`, `sub_82821360`, `sub_8291CC48`, `sub_8291D420`, `sub_829320A8`, `sub_82931B00` | 9-22 | object loads and indirect / kernel calls (spin locks) |
+
+That leaves 4 natives of the 15 asked for: past these, no audio function's samples show a cost a rewrite removes.
+
+**For the main session.** A console race of this branch's build against e50 (or the same scene): XT@8291DA20's CPU
+(32.7 % of a core at e50) should fall by most of the reverb's 20 % (`pgr4_hand_reverb` off for the A/B), and
+`n_82912A88`'s samples by the mix's store tests; XMemCpy's and the int16 converter's share on XT@827FF688 by their
+card tests. Function-level shares need the build's ELF (the reverb's samples move into the native's symbols:
+`pgr4rv::LateBlock`, `VarDelay`, `AllpassRun`...).
