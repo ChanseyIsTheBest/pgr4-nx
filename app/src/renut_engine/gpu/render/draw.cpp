@@ -1996,8 +1996,9 @@ private:
 // fields sat 72-144 bytes into the map's node, over two or three lines (MeshObjectHit's reproof loop, ~0.8 % of the
 // render thread in run e54, on its first line). A layout change, no switch.
 // pgr4-nx (2026-12-08 ~21:50): without the alignas(64) it had then (build e66): an over-aligned value makes every map
-// node an aligned allocation (newlib's memalign) padded to whole lines, in maps whose entries come and go every frame;
-// clean runs at equal load were ~2 % slower from e57 on. The fields keep their order.
+// node an aligned allocation (newlib's memalign) padded to whole lines, in maps whose entries come and go every frame.
+// The fields keep their order. (2026-12-09, the line bench: e66 10.87 us a draw against e65's 11.02; builds differ by up
+// to ~6 % from where their code and data land alone, see the plan.)
 struct CachedStream {
   PoolSpan copy;
   u32 bytes = 0;

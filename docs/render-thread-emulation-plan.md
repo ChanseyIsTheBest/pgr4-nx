@@ -1219,3 +1219,80 @@ emulation (no inlining or layout work: PGO and LTO do that).
   persistent shared, fetch upload memo):** no verify found a difference; 538's kept spans checked ~300k times, 536's
   uploads ~8k, 537 took ~100k range proofs a 10 s and 533 skipped ~150k hand-over tests a 10 s with the whole-buffer
   and fast-draw verifies clean.
+
+### Proposal, waiting for the user's word (2026-12-09): a lane for steady draws
+
+Pure removal now yields ~0.2-1 % a change, each too small to measure alone (the night's four measured -3.5 %
+together). The largest lever left that is not offloading or PGO is structural: **a lane for the steady draws** (71 %
+of the race's draws: only geometry and constants changed since the draw before). FastDrawLocked evaluates every
+section's change test for them (the targets and their hand-over, the shaders and declaration, the texture inputs and
+headers, the bools, viewport, render state, spec, key and pipeline, the export tests), each a few loads and branches
+that find nothing changed; e74's census puts those sections at ~2.1 us of a steady draw's 6.37 (census time; ~1.2 us
+real). A lane taken when the chain's fields are geometry and constants only and one combined generation of the
+globals those tests read (surface, texture, depth, layout, export, bind, list, prebuild, packet) is the draw before's
+would do only the geometry, the fetch section, the constants' pushes, the stream and index binds, the draw and the
+targets' write marks. Estimate: -0.6 to -0.8 us a steady draw, ~4-6 % of the render thread; part of that is fewer
+instructions fetched, which the user counts as PGO's kind of gain, so it waits for the user's answer. Its check would
+be banjo_renut_fast_draw_verify (each kept part derived again and compared) on Ryujinx, then an in-run A/B.
+Sized again on the line bench (below, 2026-12-09 ~04:00): FastDrawLocked's own lines are flat (no line above 2 % of
+its samples); the sections a steady draw only tests (the entry and chain tests, targets and hand-over, texture inputs,
+bools, viewport, render state, spec, key, bind targets) hold ~45 % of its samples, but most of that is the non-steady
+draws' real work in the same lines. The census's section times include its own ~20 timer reads a draw. A truer
+estimate: 0.3-0.5 us a steady draw, ~2 % of the render thread.
+
+### The line bench (2026-12-09)
+
+**The yardstick:** every Tokyo run waits on the start line after the intro flyby (bench_tokyo.sh's 90 s, the car
+still): the same scene every frame, ~2,832 draws, capped at 30 fps with the render thread at ~31 ms (not GPU-bound).
+Its 10 s lines agree within ~0.05 ms (sd), against +-0.7 ms for whole driven runs. scratchpad line_bench.sh
+NAME:BUILD... runs nav, then 220 s on the line (no drive), swapping builds on the card by renames only (a build the
+card does not hold is put once); line_fit.py reads the static window (16 lines), line_prof.py its profile (the 10 s
+reports placed by the render thread's summed busy time: the reports' windows are uneven), line_lines.py by source
+line, line_ab.py an in-run A/B's halves on the line (530: -3.59 % from 4 pairs; 540: -3.71 %, se 0.19 %, from 5).
+Note: the console's log clock runs ~76 s ahead of the PC's, so load_fit's "after the drive's start" took in ~7 lines
+of the intro and the line.
+
+**The old runs' static windows (us a draw on the line):** e65 10.91-11.02 (5 runs), e67 11.35 / 11.38, e74
+11.10-11.19 (4 runs), the PGO+LTO build 8.11.
+**Line bench, one session (03:45-04:11):** e66 10.874, e65 11.020, e74 11.203. e66 (no alignas on the cache records)
+is not the regression (it reads faster than e65); the profiles' shares barely differ between e66, e65 and e74, and the
+clocks (CPU 1020, memory 1600) and SoC temperature (45 C) are the same: a uniform slowdown. Every data symbol moves by
+4-5 KB between builds (e66 -> e67: 118,550 of 118,673, by 4,096-5,248 bytes in groups) while the heap tables do not,
+so which hot objects share the A57's 2-way L1 sets changes from build to build. A bisect of e66 -> e74 on the line
+bench (04:15-05:00): **e67 11.543** (e66 and only pgr4_reuse_census, switched off: two cold calls behind a switch and
+two 536-byte rings), e72 11.495, e75 11.223 (e74 with the alignas back: e74's own 11.203). So e66 -> e67 is +6 % from
+where the build's code and data landed alone, and the night's changes (e67 -> e74) -2.5 %, as their A/B said. **The
+layout lottery:** builds of the same emulation differ by up to ~6 % a draw; clean runs of two builds cannot judge a
+change under that, so every change is measured by an in-run A/B (one binary, both halves the same layout). Fixing
+the layout (hot code and data placed on purpose) is PGO's and LTO's kind of work: not done here (the user's rule). The
+PGO+LTO build reads 8.11 us a draw on the line (-28 % against e74). (e70, 537's first form, reads 11.99: its render
+thread over the 33.3 ms frame, 293 frames a 10 s; line_fit now takes lines of 280 frames or more, and draws a frame
+within 0.6 %: after the lights go green the race clock's digits move the count by ~0.4 %.)
+
+### The Begin*Vertices draws (2026-12-09)
+
+**What they cost:** PGR4 draws 60-100 a frame with Begin/End vertices (the line: ~59, the race ~99; 17,800-29,000 a
+10 s), in runs of ~11. Each is captured at its End as a whole device copy narrowed to its shaders' constants
+(CaptureDeferred: 2.7 KB copied on the game thread) outside the delta chain: the render thread's fast path makes that
+draw with every chunk and field marked changed, and the chain draw after a run again (its number does not follow).
+- **`pgr4_chain_resume` (A/B 541), off:** the render thread compared each whole copy's 39 read chunks with its copy of
+  the chain's device and marked only what differed (the chain's next draw: its own and the copy's). Exact (a verify
+  under banjo_renut_snapshot_deltas_verify checks every marked set against the true difference). The line bench A/B
+  (e77, 39 static pairs): **+0.84 % (+0.266 ms a frame, se 0.024)**: ~8,900 copies measured a 10 s half but only ~790
+  chain draws resumed (the runs), each copy differs from the 3D chain's device in most fields (little narrowed), and
+  the compare read 39 lines the game thread had just written (~4.5 us a copy). Kept in the code, off.
+- **`banjo_renut_deferred_chain` (the base's, off since package 36q) for PGR4, A/B 543:** a Begin*Vertices draw is a
+  chain delta, made under the chain's lock at its End and queued by the next hook's flush before any other draw of the
+  device. It was turned off for N&B, which draws on two devices from two threads (a draw of the other device between
+  a delta and its queueing put the delta on the wrong device); blur-nx #51 since makes any other device's draw a whole
+  capture while such a delta waits. PGR4 draws on one device from one thread ("drawing since the start: 1 devices").
+  The game thread then copies a delta (~300 bytes) instead of 2.7 KB, and the render thread gets an ordinary chain
+  draw. Made A/B-able (543's off half captures whole as before, decided where the draw is captured; the flush takes
+  the chain's lock for either kind while the key is on). Built in e78. **The line bench A/B (e78, 39 static pairs):
+  -0.95 % (-0.295 ms a frame, se 0.019)**, whole copies down to the off halves' ~9,200 a 10 s; the race draws ~1.7
+  times as many. Ryujinx run e78v (every verify on): 0 differ in every window but the first (boot: 4,414 draws checked,
+  15 differ, all at +12191, a byte of the device's own declaration, 02 rebuilt against the device's 01): a write no
+  mark named, which the marked delta (MarkedDelta / MarkedStage: the chunks the setters marked or the game's code
+  tagged, the rest compared only at the periodic check) missed and the whole copy had taken. e79: a Begin*Vertices
+  delta compares every read chunk with the shadow (the check's compare, forced: g_capture_full_check), the work the
+  whole copy's 2.7 KB copy did on the game thread.

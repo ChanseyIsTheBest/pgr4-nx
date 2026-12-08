@@ -655,6 +655,11 @@ std::string GrowReport() {
 }
 // ssasr-nx (2026-11-27, batch 5 N23): QueueDeferredDraw's CaptureDelta takes a big capture (under the chain's lock).
 bool g_capture_big_next = false;
+// pgr4-nx (2026-12-09, A/B 543): QueueDeferredDraw's CaptureDelta compares every read chunk with the shadow (the marks'
+// check, MarkedDelta / MarkedStage), not only the marked ones: Ryujinx run e78v (banjo_renut_deferred_chain on) had 15
+// Begin*Vertices deltas at boot without a write to the device's own declaration (+12191) that no mark named, which the
+// whole copy always took. Under the chain's lock, as the flag above.
+bool g_capture_full_check = false;
 
 // A Begin*Vertices draw waiting for its vertices, per device.
 // ssasr-nx (2026-11-26, batch 4 #13, ssasr_renut_host50): the chain's lock as one atomic word. std::mutex was
@@ -1731,6 +1736,76 @@ void ClearPending(d3d::Device *device, u32 device_va) {
     mask = 0;
 }
 
+// pgr4-nx (2026-12-09, the 20 ms goal; pgr4_chain_resume, A/B 541): a whole copy between two of the chain's draws (a
+// Begin*Vertices draw, 60-100 a frame in PGR4's race, captured narrowed at its End: CaptureDeferred) took a number of
+// its own with every chunk and field marked changed, and the chain's next draw, whose number then did not follow the
+// chain's, every chunk and field again: two draws in which the fast path made everything again. Here the whole copy's
+// device is compared with the render thread's copy of the chain's device (the 39 chunks a draw reads; the narrowed copy
+// holds exactly those), whose draw is the fast path's last when the numbers follow (nothing else took one between):
+// the copy's chunks and fields that differ are the whole draw's changes (and, after another whole copy, that one's
+// too: the fast path's last draw was it, and it differed from the chain's device by its own set). The chain's next
+// draw, whose delta is against the chain's device, then has its own chunks and fields and the whole copy's: what
+// differs between the whole copy's device and its own lies in one or the other. Exact (a field is its device bytes;
+// a set marked changed is a superset of what changed). The float constants are not in it: a whole copy's draw pushes
+// with no replay, and the next chain draw's replay is another, so its push compares every group its shaders read.
+// Off: the line bench's A/B (e77, 2026-12-09, 39 pairs on the start line) +0.84 % (se 0.08 %): the Begin*Vertices
+// draws come in runs (~8,900 whole copies a 10 s half, ~790 chain draws resumed), each copy differs from the chain's
+// device in most fields (little narrowed), and the compare read 39 lines the game thread had just written (~4.5 us a
+// copy). banjo_renut_deferred_chain (A/B 543) makes those draws chain deltas instead.
+REXCVAR_DEFINE_BOOL(pgr4_chain_resume, false, "PGR4/Enhancements",
+                    "Renut's renderer (banjo_renut_snapshot_deltas): a whole copy between two of the delta chain's draws "
+                    "(Begin*Vertices) marks only the chunks and fields where its device differs from the chain's, and the "
+                    "chain's next draw its own and those, not every one. Exact. In-run A/B 541")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool ChainResumeOn() {
+  static const bool on = REXCVAR_GET(pgr4_chain_resume);
+  return on && banjo::renut_gpu::g_ab_off_plain != 541;
+}
+struct ChainResume {
+  uint64_t last_seq = 0;   // the number of the last hint DeviceForDraw gave (0: none yet)
+  uint64_t chunks[2] = {};  // the last whole copy's chunks that differ from the chain's device
+  u32 fields = 0;           // and their fields (by word)
+  bool valid = false;       // the last hint was a whole copy's, measured
+};
+ChainResume g_chain_resume;
+std::atomic<uint64_t> g_resume_wholes{0}, g_resume_chains{0};  // the 10 s line's (written by the render thread alone)
+// Under banjo_renut_snapshot_deltas_verify: the last measured whole copy's device kept, and each draw that follows it
+// (a whole copy measured, or the chain draw resumed) checked: what truly differs between the two devices (the read
+// chunks, and their fields by word) must lie inside the chunks and fields the hint marked.
+u8 g_resume_verify_copy[d3d::kDeviceSnapshotSize];
+bool g_resume_verify_have = false;
+std::atomic<uint64_t> g_resume_verified{0}, g_resume_differ{0};
+void WholeAgainstChain(const u8 *whole, const u8 *chain, uint64_t chunks[2], u32 &fields);
+void ResumeVerify(const u8 *before, const u8 *now, const char *what) {
+  uint64_t chunks[2];
+  u32 fields;
+  WholeAgainstChain(now, before, chunks, fields);
+  g_resume_verified.fetch_add(1, std::memory_order_relaxed);
+  if ((chunks[0] & ~g_chain_hint.changed[0]) || (chunks[1] & ~g_chain_hint.changed[1]) || (fields & ~g_chain_hint.fields)) {
+    g_resume_differ.fetch_add(1, std::memory_order_relaxed);
+    static uint32_t logged = 0;
+    if (logged++ < 16)
+      RGPU_WARN("[renut] pgr4_chain_resume: {} changed chunks {:016X}{:016X} fields {:05X}, marked {:016X}{:016X} {:05X}", what,
+                chunks[1], chunks[0], fields, g_chain_hint.changed[1], g_chain_hint.changed[0], g_chain_hint.fields);
+  }
+}
+// The read chunks where 'whole' differs from the chain's device copy, and their fields by the words that differ.
+void WholeAgainstChain(const u8 *whole, const u8 *chain, uint64_t chunks[2], u32 &fields) {
+  chunks[0] = chunks[1] = 0;
+  fields = 0;
+  for (u32 r = 0; r < kDeltaReadRuns.count; ++r) {
+    const DeltaRun &run = kDeltaReadRuns.run[r];
+    const u32 at = DeltaChunkOffset(run.first);
+    uint32_t mask = run.short_chunk ? uint32_t(ShortChunkDiffers(whole + at, chain + at, DeltaChunkSize(run.first)))
+                                    : banjo::renut_gpu::Lines64DifferMask(whole + at, chain + at, run.count);
+    for (; mask; mask &= mask - 1) {
+      const u32 i = run.first + u32(std::countr_zero(mask));
+      chunks[i / 64] |= uint64_t(1) << (i % 64);
+      fields |= ChunkChangedFields(i, chain + DeltaChunkOffset(i), whole + DeltaChunkOffset(i));
+    }
+  }
+}
+
 // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas), on the render thread: the device a queued draw reads.
 const u8 *DeviceForDraw(const DrawCapture &capture) {
   // pgr4-nx (2026-12-08): the diagnostics' switches (fixed at start) read once a call, not one call each (in the chunks'
@@ -1743,14 +1818,45 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     // banjo-nx (2026-10-28, per-draw night, A/B 62): a number of its own, every chunk and field changed (as a replay's
     // first draw): the fast path may take it after the draw before it. The chain's own number stays (its next delta
     // draw is not consecutive with it: every chunk then too). Off half: not a chain draw, as before.
+    const u8 *whole = capture.narrowed ? capture.narrow.get() : capture.state.data();  // blur-nx (2026-11-13, #13)
     if (banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) == 62) {
       g_chain_hint = {};  // not a chain draw (banjo_renut_chain_reuse)
+      g_chain_resume.valid = false;
+      g_chain_resume.last_seq = 0;
+      g_resume_verify_have = false;
     } else {
-      g_chain_hint.seq = NextChainSeq();
-      g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);
-      g_chain_hint.fields = kFieldsAll;
+      const uint64_t seq = NextChainSeq();
+      g_chain_hint.seq = seq;
+      // pgr4-nx (A/B 541): against the chain's device when the last hint was this one's number - 1.
+      if (g_chain_resume.last_seq && seq == g_chain_resume.last_seq + 1 && ChainResumeOn()) {
+        uint64_t chunks[2];
+        u32 fields;
+        WholeAgainstChain(whole, g_delta_device, chunks, fields);
+        const bool after_whole = g_chain_resume.valid;  // the fast path's last draw was a whole copy's, not the chain's
+        g_chain_hint.changed[0] = chunks[0] | (after_whole ? g_chain_resume.chunks[0] : 0);
+        g_chain_hint.changed[1] = chunks[1] | (after_whole ? g_chain_resume.chunks[1] : 0);
+        g_chain_hint.fields = fields | (after_whole ? g_chain_resume.fields : 0u);
+        g_chain_resume.chunks[0] = chunks[0];
+        g_chain_resume.chunks[1] = chunks[1];
+        g_chain_resume.fields = fields;
+        g_chain_resume.valid = true;
+        g_resume_wholes.store(g_resume_wholes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        if (DeltasVerifyOn()) [[unlikely]] {
+          // Against the draw before's device: the last whole copy's when this follows one, else the chain's.
+          ResumeVerify(after_whole && g_resume_verify_have ? g_resume_verify_copy : g_delta_device, whole,
+                       after_whole ? "a whole copy after a whole copy:" : "a whole copy after the chain's draw:");
+          std::memcpy(g_resume_verify_copy, whole, d3d::kDeviceSnapshotSize);
+          g_resume_verify_have = true;
+        }
+      } else {
+        g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);
+        g_chain_hint.fields = kFieldsAll;
+        g_chain_resume.valid = false;
+        g_resume_verify_have = false;
+      }
+      g_chain_resume.last_seq = seq;
     }
-    return capture.narrowed ? capture.narrow.get() : capture.state.data();  // blur-nx (2026-11-13, #13)
+    return whole;
   }
   if (capture.snapshot == SnapshotKind::Rebase) {
     std::memcpy(g_delta_device, capture.state.data(), d3d::kDeviceSnapshotSize);
@@ -1759,6 +1865,9 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.seq = g_chain_seq = NextChainSeq();
     g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);  // a whole copy: every chunk
     g_chain_hint.fields = kFieldsAll;
+    g_chain_resume.last_seq = g_chain_seq;  // pgr4-nx (A/B 541): the chain's draw, the device copy its
+    g_chain_resume.valid = false;
+    g_resume_verify_have = false;
     if (ImmediatePacketKeysOn())  // pgr4-nx (2026-12-07): every packet chunk again
       RebuildImmediatePacketKey(g_delta_device);
     if (sw.material_key) {  // pgr4-nx (2026-12-07, pgr4_material_census): every material chunk again
@@ -1773,11 +1882,22 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     std::memcpy(&h, from, sizeof(h));
     from += sizeof(h);
     const uint64_t seq = NextChainSeq();
-    const bool consecutive = seq == g_chain_seq + 1;  // banjo-nx: no replayed draw in between
+    // pgr4-nx (A/B 541): after whole copies only (the last hint's number is this one's - 1, and it was measured), the
+    // chain resumes: its own chunks and fields and the last whole copy's. The device copy is still the chain's previous
+    // draw's (a whole copy does not change it), so the words compared below are this delta's own.
+    const bool resumed = seq != g_chain_seq + 1 && g_chain_resume.valid && seq == g_chain_resume.last_seq + 1 &&
+                         ChainResumeOn();
+    const bool consecutive = seq == g_chain_seq + 1 || resumed;  // banjo-nx: no replayed draw in between
+    const uint64_t resume0 = resumed ? g_chain_resume.chunks[0] : 0, resume1 = resumed ? g_chain_resume.chunks[1] : 0;
+    const u32 resume_fields = resumed ? g_chain_resume.fields : 0u;
+    g_chain_resume.valid = false;
+    g_chain_resume.last_seq = seq;
+    if (resumed)
+      g_resume_chains.store(g_resume_chains.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     g_chain_hint.seq = g_chain_seq = seq;
-    g_chain_hint.changed[0] = consecutive ? h.chunks[0] : ~uint64_t(0);
-    g_chain_hint.changed[1] = consecutive ? h.chunks[1] : ~uint64_t(0);
-    g_chain_hint.fields = consecutive ? ChainFields(h.chunks) : kFieldsAll;  // banjo-nx (2026-10-26)
+    g_chain_hint.changed[0] = consecutive ? h.chunks[0] | resume0 : ~uint64_t(0);
+    g_chain_hint.changed[1] = consecutive ? h.chunks[1] | resume1 : ~uint64_t(0);
+    g_chain_hint.fields = consecutive ? ChainFields(h.chunks) | resume_fields : kFieldsAll;  // banjo-nx (2026-10-26)
     g_chain_vs_dirty |= h.vs;
     g_chain_ps_dirty |= h.ps;
     // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the fields of the words that changed, before each chunk is
@@ -1810,6 +1930,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     if (word_fields) {
       // (One writer: plain loads and stores, no read-modify-write a draw; the 10 s line may lose a count to a reset.)
       g_word_fields_deltas.store(g_word_fields_deltas.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      changed_fields |= resume_fields;  // pgr4-nx (A/B 541): and the whole copy's, when resumed
       if (changed_fields != g_chain_hint.fields)
         g_word_fields_narrowed.store(g_word_fields_narrowed.load(std::memory_order_relaxed) + 1,
                                      std::memory_order_relaxed);
@@ -1841,6 +1962,10 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
         from += bytes;
       });
     }
+    // pgr4-nx (A/B 541): a resumed draw against the whole copy's device before it (the fast path's last draw).
+    if (resumed && g_resume_verify_have && DeltasVerifyOn()) [[unlikely]]
+      ResumeVerify(g_resume_verify_copy, g_delta_device, "the chain's draw after a whole copy:");
+    g_resume_verify_have = false;
   }
   if (DeltasVerifyOn() && g_immediate_key.valid && ImmediatePacketKeysOn()) {
     // pgr4-nx (2026-12-07): the key kept a delta at a time against every packet chunk hashed again.
@@ -2540,7 +2665,7 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   uint64_t take = blind_take | DifferingChunks(compare, bytes, c.shadow, neon);
   // The check: the chunks nothing named compared too (each a change the marks missed: taken, and counted).
   const int every = h50::MarkCheckEvery();
-  const bool check = h50::VerifyOn() || (every > 0 && ++g_marked_deltas >= u32(every));
+  const bool check = g_capture_full_check || h50::VerifyOn() || (every > 0 && ++g_marked_deltas >= u32(every));
   if (check) {
     g_marked_deltas = 0;
     if (h50::CensusOn())
@@ -2767,7 +2892,7 @@ bool StagingOn() {
   sh.blind = blind_take;
   const int every = h50::MarkCheckEvery();
   bool check_draw = false;
-  if (h50::VerifyOn() || (every > 0 && ++g_marked_deltas >= u32(every))) {
+  if (g_capture_full_check || h50::VerifyOn() || (every > 0 && ++g_marked_deltas >= u32(every))) {
     g_marked_deltas = 0;
     if (h50::CensusOn())
       h50::Add(h50::kMarkChecks);
@@ -3424,6 +3549,14 @@ std::string SnapshotDeltaReport() {
                         g_pool_deleted.exchange(0, std::memory_order_relaxed),
                         double(g_capture_pool.HeldBytesNow()) / 1048576.0);
   }
+  // pgr4-nx (2026-12-09, pgr4_chain_resume, A/B 541)
+  line += fmt::format("; whole copies measured against the chain's device {}, chain draws resumed after them {} "
+                      "(pgr4_chain_resume, A/B 541)",
+                      g_resume_wholes.exchange(0, std::memory_order_relaxed),
+                      g_resume_chains.exchange(0, std::memory_order_relaxed));
+  if (DeltasVerifyOn())
+    line += fmt::format(" (verify: {} checked, {} differ)", g_resume_verified.exchange(0, std::memory_order_relaxed),
+                        g_resume_differ.load(std::memory_order_relaxed));
   if (DeltasVerifyOn()) {
     line += fmt::format("; verify: {} draws checked, {} differ", g_delta_verified.exchange(0, std::memory_order_relaxed),
                         g_delta_differ.exchange(0, std::memory_order_relaxed));
@@ -3604,7 +3737,10 @@ void QueueDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u
   // recorded op made meanwhile (NewOp: ForgetSnapshotDeltas) only makes the next capture a whole one, queued after this
   // draw. A draw that will not be queued (no scratch) stays a whole capture outside the chain.
   // blur-nx (2026-11-13, #51): not while another device's delta waits (then a whole capture below, outside the chain).
-  if (DeltasOn() && DeferredChainOn() && scratch) {
+  // pgr4-nx (2026-12-09, the 20 ms goal; A/B 543): with banjo_renut_deferred_chain on, A/B 543's off half makes the whole
+  // capture below as before (decided here, where the draw is captured; FlushDeferredVertices takes the chain's lock for
+  // either kind while the key is on, so both kinds are queued in order).
+  if (DeltasOn() && DeferredChainOn() && scratch && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 543) {
     std::unique_lock<ChainMutex> chain(g_delta.mutex);
     if (g_delta.deferred_device && g_delta.deferred_device != device_va) {
       ++g_delta.cross;  // blur-nx (2026-11-13, #51): the whole capture below
@@ -3624,8 +3760,10 @@ void QueueDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u
         }
       }
       g_capture_big_next = true;  // ssasr-nx (batch 5 N23): under the chain's lock, read by CaptureDelta
+      g_capture_full_check = true;  // pgr4-nx (A/B 543): every read chunk compared
       DrawCapture *capture = CaptureDelta(device_va, call);
       g_capture_big_next = false;
+      g_capture_full_check = false;
       if (!capture)
         return;
       std::lock_guard lock(g_deferred_mutex);

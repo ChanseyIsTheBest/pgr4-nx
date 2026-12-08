@@ -238,5 +238,11 @@ banjo_renut_tags_check = 256
 # writes (EsNoteColour, EdramStencilNoteDrawLocked: ~1.4 % in e65) serve only those passes. Both exact.
 sasrt_gpu_skip_cull_both = false
 renut_edram_stencil = false
+# pgr4-nx (2026-12-09, the 20 ms goal; A/B 543): Begin*Vertices draws (60-100 a frame, in runs of ~11) as delta chain
+# draws, not whole device copies outside the chain (the base's default is off since package 36q: N&B draws on two
+# devices from two threads; blur-nx #51 since makes any other device's draw a whole capture while such a delta waits,
+# and PGR4 draws on one device from one thread). With pgr4-nx's full chunk check for those deltas (e79): Ryujinx run
+# e79v, 8.45 M draws checked by banjo_renut_snapshot_deltas_verify, 0 differ. The line bench's A/B (e78): -0.95 % a draw.
+banjo_renut_deferred_chain = true
 # The player's toml counts no calls (it feeds only the 10 s report's libnx line).
 switch_perf_count_calls = false

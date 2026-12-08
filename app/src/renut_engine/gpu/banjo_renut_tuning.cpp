@@ -1407,6 +1407,8 @@ const char *AbName(int target) {
   case 537: return "mesh parts' ranges proven this interval not proven again (pgr4_range_proof_memo)";
   case 538: return "mesh hits bound by their objects' kept spans (pgr4_mesh_bind_words)";
   case 540: return "the night's small exact skips together (533, 536, 537, 538)";
+  case 541: return "the delta chain resumed after whole copies (pgr4_chain_resume)";
+  case 543: return "Begin*Vertices draws as chain deltas (banjo_renut_deferred_chain)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
