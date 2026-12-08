@@ -2367,6 +2367,107 @@ bool PageSerialGroupsOn() {
   return on && banjo::renut_gpu::g_ab_off_plain != 493;  // A/B 493
 }
 
+// pgr4-nx (2026-12-08, the user's 24.4 ms goal; pgr4_card_groups, A/B 532): the card groups (rex/system/xmemory.h), a
+// byte for each 64 cards (one card line), which every writer zeroes after a card it zeroes, behind a store barrier. A
+// check reads its range's groups in the four views instead of their cards: a group still 1 holds no card written since
+// the check that set it, which first set the group, then (a full barrier) read the line's 64 cards, set those it found
+// written back to 1 and recorded their pages' serials, as the cards' own check does for its range. Then the serials as
+// before. The cards' lines (1,600 a view in the race, written by the game's cores, past the L1 between two checks of a
+// page) were PagesCleanImpl's and PrefetchCards' misses (~4 % of the render thread in cmp_e62); the groups a view takes
+// ~25 lines. A group found written again within kCardGroupWait intervals of its setting (a line that also holds pages
+// the game rewrites) is left to the cards' check for that range until then: each setting sets the line's written cards
+// too, whose next store then costs the writer a barrier. Exact: a write after the group's setting zeroes it (the
+// writer's barrier keeps the card's zero visible before the group's, the setting's keeps the group's 1 before its
+// reads); one before is in the line's cards when they are read.
+extern "C" u8 rex_card_groups[0x4000];
+REXCVAR_DEFINE_BOOL(pgr4_card_groups, true, "PGR4/Enhancements",
+                    "Renut's renderer: the store cards' checks read a byte for each 64 cards (zeroed by every writer "
+                    "after a card) instead of the cards, and read and set a line's cards only when its byte says one "
+                    "was written. Exact. In-run A/B 532")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool CardGroupsOn() {
+  static const bool on = REXCVAR_GET(pgr4_card_groups);
+  return on && banjo::renut_gpu::g_ab_off_plain != 532;
+}
+constexpr u32 kCardGroupWait = 256;  // intervals (~1.5 s in the race) before a group written again is set again
+u32 g_card_group_set_at[0x4000];     // the serial + 1 each group was last set at (0: never)
+// The 10 s line's: ranges answered by their groups, groups set, written cards found while setting, ranges left to the
+// cards (a group set lately).
+uint64_t g_card_group_ranges = 0, g_card_group_sets = 0, g_card_group_written = 0, g_card_group_left = 0;
+
+// The physical page of card offset 'c' (UINT32_MAX for a card no check reads): the view's offset, the 0xE0000000
+// view's cards a page lower (draw.cpp's PagesCleanImpl reads page p's at 0xE0000 + p - 1).
+[[gnu::always_inline]] inline u32 PageOfCard(u32 c) {
+  if (c >= 0xA0000u && c < 0xC0000u)
+    return c - 0xA0000u;
+  if (c >= 0xC0000u && c < 0xE0000u)
+    return c - 0xC0000u;
+  if (c >= 0xE0000u && c < 0xFFFFFu)
+    return c - 0xE0000u + 1u;
+  if (c >= 0x7F000u && c < 0x80000u)
+    return c - 0x7F000u;
+  return UINT32_MAX;
+}
+
+// Group g set back to 1, then its line's written cards back to 1 with their pages' serials (the check's own steps).
+[[gnu::noinline]] void CardGroupSet(u8 *cards, u32 g, u32 serial) {
+  __atomic_store_n(&rex_card_groups[g], u8(1), __ATOMIC_RELAXED);
+#if defined(__aarch64__)
+  __asm__ volatile("dmb ish" ::: "memory");  // the group's 1 before the cards are read
+#else
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+  u8 *const line = cards + size_t(g) * 64u;
+#if defined(__aarch64__)
+  const uint8x16_t m = vminq_u8(vminq_u8(vld1q_u8(line), vld1q_u8(line + 16)),
+                                vminq_u8(vld1q_u8(line + 32), vld1q_u8(line + 48)));
+  const bool any_written = vminvq_u8(m) == 0;
+#else
+  bool any_written = false;
+  for (u32 i = 0; i < 64; ++i)
+    any_written |= line[i] == 0;
+#endif
+  if (any_written) {
+    for (u32 i = 0; i < 64; ++i) {
+      if (__atomic_load_n(line + i, __ATOMIC_RELAXED))
+        continue;
+      __atomic_store_n(line + i, u8(1), __ATOMIC_RELAXED);
+      ++g_card_group_written;
+      const u32 page = PageOfCard(g * 64u + i);
+      if (page < 0x20000u) {
+        g_page_serial[page] = serial;
+        g_page_serial_group[page >> 4] = serial;  // (the group's newest: serials only grow)
+      }
+    }
+  }
+  g_card_group_set_at[g] = serial + 1u;
+  ++g_card_group_sets;
+}
+
+// Pages first..last's cards in the four views by their groups (as PagesCleanImpl's loop reads them: 0xA0000 + p,
+// 0xC0000 + p, 0xE0000 + p - 1 for p >= 1, 0x7F000 + p below 0x1000): true when every group is (or was just set)
+// clean; false when one was written again within kCardGroupWait of its setting (the cards' check then).
+bool CardGroupsClean(u8 *cards, u32 first, u32 last, u32 serial) {
+  u32 lo[4], hi[4], n = 0;
+  lo[n] = 0xA0000u + first, hi[n++] = 0xA0000u + last;
+  lo[n] = 0xC0000u + first, hi[n++] = 0xC0000u + last;
+  if (last >= 1)
+    lo[n] = 0xE0000u + (first ? first : 1u) - 1u, hi[n++] = 0xE0000u + last - 1u;
+  if (first < 0x1000u)
+    lo[n] = 0x7F000u + first, hi[n++] = 0x7F000u + std::min<u32>(last, 0xFFFu);
+  for (u32 k = 0; k < n; ++k) {
+    for (u32 g = lo[k] >> 6; g <= (hi[k] >> 6); ++g) {
+      if (__atomic_load_n(&rex_card_groups[g], __ATOMIC_RELAXED))
+        continue;
+      const u32 at = g_card_group_set_at[g];
+      if (at && serial + 1u - at < kCardGroupWait)
+        return false;
+      CardGroupSet(cards, g, serial);
+    }
+  }
+  return true;
+}
+
 // banjo_renut_store_cards_verify (PC): what the checks found. [0] pages read, [1] found written, [2..5] by the view
 // 0xA0000000 / 0xC0000000 / 0xE0000000 / 0x7F000000, [6] copies written only through the page before theirs,
 // [7] copies hashed after a written page whose bytes had not changed, [8] copies not in physical memory.
@@ -2418,6 +2519,12 @@ void PrefetchCardLines(u32 offset) {
   if (!cards)
     return;
   const u32 page = (offset >> 12) - ((offset >> 12) != 0);
+  // pgr4-nx (2026-12-08, A/B 532): with the card groups the check reads the groups (a few lines, kept in the cache) and
+  // the 16-page serial groups, not the cards.
+  if (CardGroupsOn()) {
+    __builtin_prefetch(&g_page_serial_group[page >> 4]);
+    return;
+  }
   __builtin_prefetch(cards + 0xA0000u + page);
   __builtin_prefetch(cards + 0xC0000u + page);
   __builtin_prefetch(cards + 0xE0000u + page);
@@ -2485,6 +2592,27 @@ bool PagesCleanImpl(const u8 *data, size_t bytes, uint64_t proven) {
         return false;
     return true;
   };
+  // pgr4-nx (2026-12-08, pgr4_card_groups, A/B 532): the cards by their groups (set where written), then the pages'
+  // serials as the loop below reads them (a page, or its 16-page group's newest, in or after the proof's interval).
+  // Under the cards' verify too (CardsProve hashes every range the groups find clean); its census is the cards' loop's.
+  if (CardGroupsOn()) {
+    if (CardGroupsClean(cards, page, last, serial)) {
+      ++g_card_group_ranges;
+      const u32 pr = u32(proven);
+      for (u32 p = page; p <= last;) {
+        const u32 group_end = std::min<u32>(last, p | 15u);
+        if (!groups || g_page_serial_group[p >> 4] >= pr) {
+          for (; p <= group_end; ++p)
+            if (g_page_serial[p] >= pr)
+              return false;
+        } else {
+          p = group_end + 1;
+        }
+      }
+      return true;
+    }
+    ++g_card_group_left;
+  }
   for (; page <= last; ++page) {
 #if defined(__aarch64__)
     // banjo-nx (2026-10-23, render-thread round): sixteen pages at a time where none of their cards is written (all
@@ -23374,7 +23502,9 @@ std::string WholeBuffersReport() {
                      "whole draws bound by their copies' chunk {} (A/B 527; of {} looked at, {} streams; not: {} a "
                      "stream without a copy or at stride 0, {} places differ, {} too far); "
                      "texture slots kept at a "
-                     "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ)",
+                     "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ); "
+                     "card checks by their groups {} ({} groups set, {} written cards found setting them, {} ranges "
+                     "left to the cards; pgr4_card_groups, A/B 532)",
                      std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
                      std::exchange(g_written_backoff_skipped, 0), std::exchange(g_written_backoff_pages, 0),
                      std::exchange(g_written_backoff_started, 0), std::exchange(g_changing_first, 0),
@@ -23393,7 +23523,9 @@ std::string WholeBuffersReport() {
                      std::exchange(g_chunk_stream_why[4], 0), std::exchange(g_chunk_stream_why[0], 0),
                      std::exchange(g_chunk_stream_why[1], 0), std::exchange(g_chunk_stream_why[2], 0),
                      std::exchange(g_tex_slots_kept, 0),
-                     std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ) +
+                     std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ,
+                     std::exchange(g_card_group_ranges, 0), std::exchange(g_card_group_sets, 0),
+                     std::exchange(g_card_group_written, 0), std::exchange(g_card_group_left, 0)) +
          SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
 }
 

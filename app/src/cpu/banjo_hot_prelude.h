@@ -49,9 +49,21 @@
     // is a char store the compiler must take as changing any guest word, so every guest value it held in a register
     // was loaded again after each one (a function's first store to a new page). The store is the same instruction
     // (strb wzr); only what the compiler assumes about the other memory changes.
-    if (*(volatile const u8*)card) __asm__ volatile("strb wzr, [%0]" : : "r"(card));
+    // pgr4-nx (2026-12-08, the card groups; rex/system/xmemory.h): the line's group zeroed after the card, behind a
+    // store barrier.
+    if (*(volatile const u8*)card)
+      __asm__ volatile("strb wzr, [%0]\n\tdmb ishst\n\tstrb wzr, [%1]" : : "r"(card), "r"(rex_card_groups + (page >> 6)));
 #else
-    if (*card) *card = 0;
+    if (*card) {
+      *card = 0;
+#if defined(__aarch64__)
+      // pgr4-nx (the card groups): see renut_pch.h's rex_card_gen_.
+      __asm__ volatile("dmb ishst\n\tstrb wzr, [%1]" : : "m"(*card), "r"(rex_card_groups + (page >> 6)));
+#else
+      __atomic_thread_fence(__ATOMIC_RELEASE);
+      rex_card_groups[page >> 6] = 0;
+#endif
+    }
 #endif
   }
 }

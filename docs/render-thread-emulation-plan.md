@@ -1075,3 +1075,43 @@ emulation (no inlining or layout work: PGO and LTO do that).
   many small calls. Small out-of-line functions called once a draw (Deko3DRefreshPipeline 0.8 %: ten instructions,
   its samples on its entry and two global loads) cost code and data cache misses: the layout work PGO and LTO do,
   left alone here.
+- **e62 again (cmp_e62_b):** 12.27 us a draw, 27.98 fps, render thread 32.80 ms, 2,673 draws a frame: the pair
+  12.27 / 12.27 against e56's 12.08 / 12.31. The clean runs do not show 530/531's in-run -5 %: by the profiles
+  (cmp_funcs.py cmp_e56_b cmp_e62_b) the ring's loop went from 3.8 % to 0.5 % and the run loop came in at 2.0 % (the
+  hand-over -1.3 %), while e62's scene drew ~10 % more draws a frame with more constants work (the float and shared
+  constants +2.0 %). A single clean run's scene moves ~2 %; the in-run A/B stays the measure.
+- **The goal (the user, 2026-12-08 ~17:40): the render thread at 24.4 ms a frame**, the PGO+LTO build's, without
+  PGO or LTO: ~9.2 us a draw at ~2,650 draws a frame against e62's 12.27 (-25 %). rt_areas.py on cmp_e62_a: the host
+  renderer's own work 1.56 us a draw, memcpy/malloc/unnamed 0.49, emulation ~10.2 (83 %; e2: 11.6, 85 %), by area:
+  geometry 3.03, the hand-over 1.76, textures 1.56, render state 1.52, other 1.19, constants 0.79, targets 0.25,
+  hashing 0.12. The emulation has to fall ~30 %.
+- **Where the geometry goes (e62's profiles, the census of e60_steady):** a mesh object's hit and its proof at each
+  new kick interval: MeshObjectHit 3.3 % of the thread, PagesCleanImpl 3.2 % (its card loads: vld1 at 2541/2494),
+  PrefetchCards 1.0 %. 6 kicks a frame; ~65 % of the mesh hits prove their copies again (250-400k a 10 s at ~1.4 us);
+  ~1 M card checks a 10 s at ~0.35 us, 730k of them clean against ~80 with a page written. The cards are 1,600 lines a
+  view in the race, past the L1 between two checks of a page.
+- **`pgr4_card_groups` (A/B 532), a change to the generated code's card marks:** a byte for each 64 cards (one card
+  line; rex/system/xmemory.h `rex_card_groups`, 0x4000 bytes), zeroed by every writer after a card it zeroes, behind a
+  store barrier (`dmb ishst`): the generated tree's `rex_card_gen_` (renut_pch.h and tools/store_cards.py), the bulk
+  copies' runs (banjo_hot_prelude.h `rex_card_mark_`), the hand natives' `CardPage` (banjo_hot_common.h) and the host
+  writers' `MarkStoreCardsAt` (which now writes a card only when it is not zero yet, and its groups only when it wrote
+  one). All of them write a card only when it is not zero yet, so the barrier and the group's store come only at the
+  first store to a page since Renut set its card. A check (PagesCleanImpl) reads its range's groups in the four views
+  instead of the cards: a group still 1 holds no card written since the check that set it, which set the group, then
+  (`dmb ish`) read the line's 64 cards, set the written ones back to 1 and recorded their pages' serials as the
+  cards' check does. Then the serials as before. Exact: a write after the group was set zeroes it (the writer's
+  barrier makes its card's zero visible first: with the setter's full barrier, the "R" pattern, forbidden on ARMv8),
+  one before is in the line's cards when they are read. A group written again within 256 intervals of its setting (a
+  line that also holds pages the game rewrites) leaves that range to the cards' check until then, so such lines do not
+  make the game pay a barrier at every interval. PrefetchCards fetches the 16-page serial group instead of four card
+  lines. The 10 s line counts the ranges answered by groups, the groups set, the cards found written and the ranges
+  left to the cards. Every generated unit is compiled again (the pch). Not for a build with REX_CARD_VIEWS_ONLY off or
+  BLUR_CARD_RUN_ALL_PAGES (their marks write no group); on Windows the table would have to be exported from the
+  runtime DLL.
+  Ryujinx e63v (every verify on, St Petersburg, A/B at 10 s): 0 changed under clean cards (every clean answer hashed),
+  no verify differs, the race drawn as before; ~40 % of its ranges were left to the cards there (the emulator's slow
+  frames: 256 intervals are seconds of streaming). Console e63 (73 cycles): **-2.4 % a draw** (-0.28 us, spread 0.88:
+  ~2.7 standard errors), render thread 27.58 against 28.06 ms a frame, fps the same; ~390-430k checks a 10 s answered
+  by groups, 16-50 groups set and 1-3k ranges left to the cards (under 1 %). Kept. The NRO grew 6 MB: the generated
+  code's 213,794 card sites each hold the group's store and barrier inline (five instructions in the block a
+  card's first write takes), on the game threads: a clean run (cmp_e63_a) against e62's for their time.
