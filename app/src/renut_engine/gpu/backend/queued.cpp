@@ -293,8 +293,9 @@ REXCVAR_DEFINE_BOOL(pgr4_capture_give_readonly, false, "PGR4/Enhancements",
                     "In-run A/B 520")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 inline bool GiveReadonlyOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsGiveReadonly);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(pgr4_capture_give_readonly);
-  return on && banjo::renut_gpu::g_ab_off_plain != 520;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsGiveReadonly, on && banjo::renut_gpu::g_ab_off_plain != 520);
 }
 class CapturePool {
 public:
@@ -868,8 +869,9 @@ REXCVAR_DEFINE_BOOL(pgr4_chunk_words_neon, true, "PGR4/Enhancements",
                     "The same mask. In-run A/B 517")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 [[gnu::always_inline]] inline bool ChunkWordsNeonOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsChunkWordsNeon);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(pgr4_chunk_words_neon);
-  return on && banjo::renut_gpu::g_ab_off_plain != 517;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChunkWordsNeon, on && banjo::renut_gpu::g_ab_off_plain != 517);
 }
 #if defined(__aarch64__)
 [[gnu::always_inline]] inline u32 ChunkWordsDiffer16(const u8 *old, const u8 *now) {
@@ -954,8 +956,9 @@ std::string WordCensusReport() {
   return out;
 }
 bool ChainWordFieldsOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsChainWordFields);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(pgr4_chain_word_fields);
-  return on && banjo::renut_gpu::g_ab_off_plain != 485;  // A/B 485
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainWordFields, on && banjo::renut_gpu::g_ab_off_plain != 485);  // A/B 485
 }
 
 // pgr4-nx (2026-12-07, the emulation plan's part 1; pgr4_immediate_packet_keys): the host packets' key for the delta
@@ -1758,8 +1761,9 @@ REXCVAR_DEFINE_BOOL(pgr4_chain_resume, false, "PGR4/Enhancements",
                     "chain's next draw its own and those, not every one. Exact. In-run A/B 541")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool ChainResumeOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsChainResume);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(pgr4_chain_resume);
-  return on && banjo::renut_gpu::g_ab_off_plain != 541;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainResume, on && banjo::renut_gpu::g_ab_off_plain != 541);
 }
 struct ChainResume {
   uint64_t last_seq = 0;   // the number of the last hint DeviceForDraw gave (0: none yet)

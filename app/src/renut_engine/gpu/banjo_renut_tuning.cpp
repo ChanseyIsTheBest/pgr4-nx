@@ -1098,6 +1098,16 @@ void NotePipelineBuilt() {
 std::atomic<int> g_ab_off{0};
 int g_ab_off_plain = 0;  // banjo-nx (2026-11-20, batch #3): see the header
 #endif
+// pgr4-nx (2026-12-09, pgr4_draw_switch_table, A/B 544): see the header.
+REXCVAR_DEFINE_BOOL(pgr4_draw_switch_table, true, "PGR4/Enhancements",
+                    "Renut's renderer: the draw path's fixed switches answered from one 128-byte table (a byte each, "
+                    "filled at their first call in an A/B half), not each from a static of its own. The same answers. "
+                    "In-run A/B 544")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+DrawSwitchTable g_draw_switches;
+void ResetDrawSwitches() {
+  std::memset(g_draw_switches.v, 0, kDsCount);  // (kDsTableOn stays)
+}
 
 namespace {
 
@@ -1409,6 +1419,8 @@ const char *AbName(int target) {
   case 540: return "the night's small exact skips together (533, 536, 537, 538)";
   case 541: return "the delta chain resumed after whole copies (pgr4_chain_resume)";
   case 543: return "Begin*Vertices draws as chain deltas (banjo_renut_deferred_chain)";
+  case 544: return "the draw path's switches from one table (pgr4_draw_switch_table)";
+  case 546: return "the switch table's second batch (59 more switches)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1475,6 +1487,7 @@ void AbApply(int target, bool on) {
   if (sasrt::gpu_round::g_latched_ready.load(std::memory_order_acquire))
     sasrt::gpu_round::RefreshEffective();
   sasrt::gpu_round::ApplyPlume();  // sasrt-nx (2026-11-08): the GPU round's plume items follow the half
+  ResetDrawSwitches();  // pgr4-nx (A/B 544): every switch asked again in this half
   if (target == 26)  // banjo-nx (2026-10-26): read by every setter, so a plain flag (d3d_native.h)
     renut::gpu::native::g_touch_compare = on && REXCVAR_GET(banjo_renut_touch_compare);
   if (target == 27)
@@ -3181,6 +3194,7 @@ void LatchTuning() {
     }
     g_latched.counts = logged && REXCVAR_GET(banjo_renut_draw_counts);
   }
+  g_draw_switches.v[kDsTableOn] = REXCVAR_GET(pgr4_draw_switch_table) ? 1 : 0;  // pgr4-nx (A/B 544)
   g_latched.ready = true;  // banjo-nx (2026-11-20, batch #3): Latch() reads this one
   g_latched_ready.store(true, std::memory_order_release);
   });

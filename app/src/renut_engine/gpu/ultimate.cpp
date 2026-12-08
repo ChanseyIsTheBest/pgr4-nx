@@ -541,8 +541,9 @@ bool XmaCacheGovernorOn() {
   return on;
 }
 bool IlomiloClipDisableOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsIlomiloClipDisable);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(ilomilo_renut_clip_disable);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsIlomiloClipDisable, on);
 }
 bool IlomiloRectDepthClampOn() {
   static const bool on = REXCVAR_GET(ilomilo_renut_rect_depth_clamp);
@@ -673,8 +674,9 @@ bool VertexReadableCheckOn() {
   return on;
 }
 bool Clamp7e3On() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsClamp7e3);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(dishonored_renut_clamp_7e3);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsClamp7e3, on);
 }
 bool DmcWideAlphaOnRead() {  // dmc_devil-nx: only with the bias on the colour too (constant 927 is pushed only then)
   static const bool on = REXCVAR_GET(dmc_renut_target_wide_alpha) && TargetBiasRgbOn();

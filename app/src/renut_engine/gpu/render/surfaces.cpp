@@ -1408,8 +1408,9 @@ inline bool StackVa(u32 va) { return va >= 0x70000000u && va < 0x80000000u; }
 // With the key on, every bound surface's header is kept as it was at its bind (NoteSurfaceHeader) and captured with each
 // operation (CaptureStackHeaders), not only the stack's (blur_renut_stack_surface_headers). Off: as before.
 bool AllSurfaceHeadersOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsAllSurfaceHeaders);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(banjo_renut_all_surface_headers);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsAllSurfaceHeaders, on);
 }
 inline bool CapturedHeaderVa(u32 va) { return AllSurfaceHeadersOn() || StackVa(va); }
 

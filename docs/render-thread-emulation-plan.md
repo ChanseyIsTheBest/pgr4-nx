@@ -1295,4 +1295,54 @@ draw with every chunk and field marked changed, and the chain draw after a run a
   mark named, which the marked delta (MarkedDelta / MarkedStage: the chunks the setters marked or the game's code
   tagged, the rest compared only at the periodic check) missed and the whole copy had taken. e79: a Begin*Vertices
   delta compares every read chunk with the shadow (the check's compare, forced: g_capture_full_check), the work the
-  whole copy's 2.7 KB copy did on the game thread.
+  whole copy's 2.7 KB copy did on the game thread. Ryujinx run e79v (every verify on): 8.45 M draws checked by the
+  deltas' verify, 0 differ, boot included; 0 whole copies left. On in pgr4_switch_defaults.toml from e80 (commit
+  2d15bdc4); the base's default stays off (its other games). The driven race's A/B (e80, 600 s, 127 halves, ab_fit at equal
+  draws): 0.00 ms (se 0.26 ms, ~0.9 %): too wide to see the line's -0.95 %, no loss.
+
+### The draw path's switches (2026-12-09)
+
+**What the profile says:** the line bench's e74 profile, every render-thread sample named by its innermost inlined
+function (scratchpad inner_all.py): **6.1 % of the thread's samples are on reads of fixed switches** (Latch 0.81 %, the
+GPU round's On 0.52 %, gpu_profile::Timed 0.32 %, the census scopes 0.39 %, then ~45 functions of the form `static const
+bool on = REXCVAR_GET(key); return on && g_ab_off_plain != N;` at 0.03-0.29 % each). Those functions' statics (value
+and guard) lie one to a line over ~11 MB of the data segment (e74: ChainWordFieldsOn at line 1874138, TileTwinsDiagOn
+1906148, StageSwapOn 2200807, RsKeyWordsOn 2224866, ...): a draw reads each once, and the draw's own footprint (the
+mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and often the L2 by the next draw.
+- **`pgr4_draw_switch_table` (A/B 544):** 37 of them (every one with samples, render-thread or key-only) answer from
+  one 128-byte table, a byte each (0 not asked in this A/B half, 1 off, 2 on), filled by the function's own body at its
+  first call in a half (DrawSwitchFill) and cleared at each A/B switch (AbApply, after the GPU round's answers): two
+  lines for all of them. The same answers; A/B 544's off half stores nothing (each read its own static, as before,
+  plus the table's byte). Latch() (already one struct), the GPU round's table and gpu_profile's flag stay as they are.
+  **The first A/B was no measurement** (e81, 41 pairs: on-off -4.17 ms = -11.5 %): the fill was a call out of the file,
+  so the off half paid a call at every switch read (36.3 ms a frame against the usual ~31.5) while the on half (11.21
+  us a draw at 2,867 draws) was no faster than e74. e82 makes the fill inline, its switch a byte of the table itself
+  (kDsTableOn, set in LatchTuning): the off half is then the old reads and one load of the table's line. Lesson: an
+  A/B's off half must cost what the code before it did, not more.
+  **Measured (e83, the hint gone, 39 static pairs): -4.34 % (-1.49 ms a frame, se 0.024 ms).** The off half still pays
+  the table's byte and the fill's check at each switch read on top of the old reads (~40 a draw: perhaps 1-2 % of it),
+  so the gain is ~2-4 %; the clean e82 run's profile agrees (the converted switches' samples 2.9 % -> 0.8 %). e83 as a
+  whole reads 11.57 us a draw in that run's on halves, e82 11.02 clean: the layout spread between the two builds. Kept.
+  Ryujinx run e83v (every verify on, 360 s): 3.29 M draws checked by the deltas' verify, 0 differ, no verify warning.
+- **The table's second batch (A/B 546, e84):** 59 more switch functions of draw.cpp of the same pure form (a key, the
+  A/B half, other pure switches; every caller of the two that take the half passes g_ab_off_plain) read from the hot
+  path (FastDrawLocked, DrawStateLockedInner, the stream, index and range lookups, BindTargets, the pushes) or seen in
+  e82's profile (ClipPlaneKeptOn, LiteralGroupsKeptOn, Fetch3DKeptOn, MeshTwoWayOn, FillFirstPassSkipOn,
+  TexSlotChunksOn, ConstEmptyExitOn, MeshReproveByObjectOn, SpecBoundOnlyOn, ...): 96 switches in the table, ids
+  37-95. The recording's (game-thread) switches are left out. A/B 546's off half stores none of the second batch.
+  **The line bench A/B (e84, 500 s, targets 544 and 546 in turn): 544 (the whole table off) -3.97 % (se 0.10 %), 546
+  (the second batch off) -1.12 % (se 0.08 %)**, both with the off half's own check at each read (so somewhat less in
+  truth). Kept.
+- **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
+  thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
+  g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:
+  every other use a declaration or a *Report function; none of a generation, sequence, epoch or stamp, none another file
+  reads, none of a verify) count only with Latch().counts (DiagCountsOn: PGR4_COUNT, PGR4_COUNT_ADD), as the base's
+  Count* helpers already did: the release (log_level "off") counts none of them. A/B 545's off half counts none (the
+  release's saving, measured with the logs on, which the 10 s lines need). The line bench A/B (e82, 21 pairs): counting costs **+0.17 % (se
+  0.07 %)**, but the gate's own checks (a Latch line and the A/B word at each of ~150 sites, in both halves) took 0.53 %
+  of the clean e82 run's samples (DiagCountsOn): more than the counts they skip. **Taken out in e83.** Counting is
+  cheap; the next form would be the counters in one block of lines, if 544's table shows that pays. In the same run 544 read -4.0 ms again with its off half 34.7 ms
+  against 545's 30.8: the switch functions' old path sits out of line ([[likely]] on the table's answer), so the off
+  half jumps to cold code at every switch read, which the old inline statics never did. 544 is judged instead by the
+  profile's share of samples on switch reads (e74: 6.1 %) in a clean e82 run.
