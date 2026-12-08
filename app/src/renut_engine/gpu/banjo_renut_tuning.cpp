@@ -1403,6 +1403,10 @@ const char *AbName(int target) {
   case 533: return "the kept targets' hand-over tests skipped while none is handed (pgr4_kept_targets_unhanded)";
   case 534: return "mesh objects proven again by their own interval (pgr4_mesh_reprove_by_object)";
   case 535: return "a float constants push with nothing to push returns at once (pgr4_const_push_empty_exit)";
+  case 536: return "fetch data uploads reused from an earlier one of their interval (pgr4_fetch_upload_memo)";
+  case 537: return "mesh parts' ranges proven this interval not proven again (pgr4_range_proof_memo)";
+  case 538: return "mesh hits bound by their objects' kept spans (pgr4_mesh_bind_words)";
+  case 540: return "the night's small exact skips together (533, 536, 537, 538)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

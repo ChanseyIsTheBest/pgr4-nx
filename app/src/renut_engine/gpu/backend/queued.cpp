@@ -3415,6 +3415,14 @@ std::string SnapshotDeltaReport() {
   if (::ssasr::host50::CensusOn()) {  // ssasr-nx (2026-11-27, the malloc census, N18's)
     line += GrowReport();
     line += N18Report();
+  } else {
+    // pgr4-nx (2026-12-08, the 20 ms goal): the pool's churn without the census (compiled out on the Switch): captures
+    // the game thread made and the pool deleted (the render thread's give-back frees them under the malloc lock; the
+    // e67 census run's sampled stacks put every render-thread free there).
+    line += fmt::format("; capture pool: {} made, {} deleted, {:.1f} MB held",
+                        g_pool_new.exchange(0, std::memory_order_relaxed),
+                        g_pool_deleted.exchange(0, std::memory_order_relaxed),
+                        double(g_capture_pool.HeldBytesNow()) / 1048576.0);
   }
   if (DeltasVerifyOn()) {
     line += fmt::format("; verify: {} draws checked, {} differ", g_delta_verified.exchange(0, std::memory_order_relaxed),

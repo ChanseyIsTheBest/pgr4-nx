@@ -228,5 +228,15 @@ banjo_xma_frame_cache = false
 sasrt_gpu_skip_inert_draws = false
 ultimate_renut_replay_inherit_same = false
 banjo_renut_tags_check = 256
+# pgr4-nx (2026-12-08, the 24.4 ms goal; docs/render-thread-turn-offs.md's rule): two more keys whose work runs at every
+# draw for a case PGR4 never has, read in all the console logs kept (out/console_logs: 135-142 logs of menus, loads,
+# races, the DLC and the user's own runs). sasrt_gpu_skip_cull_both: "0 cull-both draws skipped" in all 8,597 windows of
+# the "[renut] untested GPU rows" line; its test read the control packet and both shaders' records a draw
+# (SasrtCullBothLocked, 0.37 % of the render thread in e65). Off, such a draw is built culling both faces
+# (banjo_renut_cull_both) and draws nothing either way. renut_edram_stencil (port 550, FF XIII-2's stencil histogram):
+# no "[estencil]" line (stencils taken from a colour, or skipped) in any log; its notes of every draw's colour and stencil
+# writes (EsNoteColour, EdramStencilNoteDrawLocked: ~1.4 % in e65) serve only those passes. Both exact.
+sasrt_gpu_skip_cull_both = false
+renut_edram_stencil = false
 # The player's toml counts no calls (it feeds only the 10 s report's libnx line).
 switch_perf_count_calls = false

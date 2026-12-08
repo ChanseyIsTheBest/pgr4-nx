@@ -1132,8 +1132,60 @@ emulation (no inlining or layout work: PGO and LTO do that).
   whole-buffer verify now runs on the fast path's whole draws too. Ryujinx e64v (whole-buffer verify on the fast
   path): 0 differ, ~80k objects a 10 s by their interval. Console e64 (37 cycles): **-2.4 % a draw** (-0.28 us,
   spread 0.59: ~2.9 standard errors). Kept.
+- **Clean runs at the same load (scratchpad load_fit.py; 2026-12-08 ~21:40):** us a draw moves with the scene's
+  draw mix, not only its draw count. Each clean run's 10 s lines after the drive's start fitted as busy ms a frame
+  against draws a frame, the line read at 2,500 draws a frame (its standard error ~0.2 ms; two runs of one build agree
+  within ~0.3 ms): e2 34.9 / 34.7, e50 33.5 / 33.2, **e56 30.5 / 30.6**, e57 31.2, e62 31.3 / 31.4, **e63 30.3**, e65 30.7,
+  the PGO+LTO build 23.4. So e2 -> e56 -12 %, and e63's card groups -3 %, as their in-run A/Bs said; but e56 -> e62
+  **+2.5 %** where 527-531's in-run A/Bs added to ~-5 % (530 -4.3 %), and e65 (534, 535) not below e63 in one run. The
+  in-run A/B's us a draw can mislead: 534's on halves drew ~5 % more draws a frame than its off halves (their ms a frame
+  was higher while their us a draw was lower). From here a change is kept on a clean pair at the same load as well.
+  Clean runs of e65 with 530 off and with 534/535 off (cvars in the toml) to find what the clean runs lost.
 - **`pgr4_const_push_empty_exit` (A/B 535):** a stage's float constants push with nothing to push (no group its shader
   reads pending, its literals the buffer's: ~40 % of the 1.65 M calls a 10 s) keeps the state the push's tail leaves
   and returns at once (the literal-run lookup's result, the counters, the stats call, the flag reads after it). Exact
   (the same fields written with the same values). Console e65 (38 cycles): -0.3 % a draw, within the noise, with
   ~410-730k calls a 10 s returned at once; kept (exact, it only leaves out work).
+- **The clean runs with features off (e65, 2026-12-08 21:30-22:41, load_fit at 2,500 draws a frame):** compare toml
+  30.7 / 30.28 ms (mean 30.49); `pgr4_ring_draw_runs` off (530) 30.75 / 31.79 (mean 31.27, +2.6 %);
+  `pgr4_mesh_reprove_by_object` and `pgr4_const_push_empty_exit` off (534, 535) 30.37 / 31.39 (mean 30.88, +1.3 %).
+  Both kept on. The runs drifted slower through the evening (the second of each pair ~1 ms slower), so one run is not
+  enough to judge a 1-2 % change; e56 -> e65 is now level (30.55 against 30.49), not +2.5 %.
+- **Two exact turn-offs in pgr4_switch_defaults.toml (e68; docs/render-thread-turn-offs.md's rule):**
+  `sasrt_gpu_skip_cull_both` (0 cull-both draws skipped in all 8,597 windows of the 135 console logs kept: menus, loads,
+  races, the DLC, the user's runs; its test was SasrtCullBothLocked, 0.37 % of the render thread in e65, a control packet
+  read and both shaders' records a draw; off, such a draw is built culling both faces and draws nothing either way) and
+  `renut_edram_stencil` (port 550, FF XIII-2's stencil histogram: no "[estencil]" line, taken or skipped, in any of the
+  142 logs; its notes of every draw's colour and stencil writes, EsNoteColour and EdramStencilNoteDrawLocked, ~1.4 % in
+  e65, serve only those passes).
+- **The goal raised (the user, 2026-12-08 ~23:00):** a 20 ms render thread, then on to 15 ms, without PGO or LTO, working
+  through the week. At 2,500 draws a frame that is ~8 us a draw, then ~6 (e65 clean: ~12.2 us, 30.5 ms).
+- **In-run A/B read at equal load (scratchpad ab_fit.py):** each A/B line's two halves are points (ms a frame, draws a
+  frame, on/off); ms = a + b x draws + c x on over the race's halves gives the feature's effect at the same draw count
+  (the halves alternate every 5 s, so the evening's drift cancels). Read again: 530 -3.4 % (se 1.0), 532 -2.1 % (1.2),
+  534 -1.1 % (1.2), 535 -0.2 %, 533 -0.6 % and -1.4 % (1.3-1.8). Clean single runs spread ~+-0.7 ms with the clocks
+  fixed (CPU 1020, memory 1600 MHz, SoC 39-42 C), too wide for a 1-2 % change: the fit is the measure from here.
+- **e67's census (reuse census and steady census, run cmp_e67_census):** fetch data uploads ~95k a 10 s, 25-30 % the
+  same mask and words as one of the last 32 of their interval (pgr4_fetch_upload_memo, A/B 536, takes those); texture
+  fills ~190k, ~27 % a set seen in the last 32 of the frame (a set memo would still check each slot's header and epochs:
+  ~0.4 %, not built). Steady draws (75 %) 6.14 us, the others 18.73 us (their fill 4.67: ~10 % of the thread); the
+  texture refresh (the frame's content check, ~650 textures a frame) 2.44 us a slot by the census, ~1.4 % by the
+  profiler; mesh reproofs ~1,250 a frame, 0.9 us each (pgr4_range_proof_memo, A/B 537: submeshes share their buffers,
+  so a range proven clean this interval is not proven again for the next submesh).
+- **The render thread's frees:** the e67 census run's sampled stacks put every render-thread _free_r under
+  CapturePool::Give (captures the pool does not keep are deleted there; the game thread makes new ones). The pool's
+  made/deleted counts are now in the deltas' 10 s line without the census (compiled out on the Switch), to size it.
+- **`pgr4_range_proof_memo` (A/B 537):** a mesh object's reproof by its own interval (534) takes a part's range as
+  clean when the same range was proven clean this interval against an older interval: a mesh's submeshes are objects
+  of their own over the same vertex and index buffers, drawn one after another, and each object's first draw of an
+  interval proved the same pages again. Sixteen ranges, valid only for the interval they were proven in. Exact by the
+  interval rule (a copy proven in an interval is current for the rest of it: ProveCopyRange checks proven_flush once).
+  Built in e70 (e71 with the pool counters).
+- **`pgr4_mesh_bind_words` (A/B 538):** a mesh object keeps its parts' copies' spans (buffer, offset, bytes) in a fifth
+  line, and a hit binds those (the index view and BindWholeStreams' views) without reading the copies' records: one to
+  four dependent misses a mesh draw (the index record's at once, the streams' after). A span changes only with its
+  copy, whose drop raises g_mesh_gen (every object retired); under banjo_renut_whole_buffers_verify each hit's kept
+  spans are compared with the records'. The table is 2.5 MB (320-byte entries). Built in e72.
+- **Four series at once (12-08 ~23:30, runs void):** stopping a queued series with the tool's stop left its script
+  running (Git Bash on Windows), so the queued e68, e69, e70 and e71 series all drove the console together; their runs
+  are kept as *_void_2350. Cancelling a series now means killing its process tree by PID.

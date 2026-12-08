@@ -1995,7 +1995,10 @@ private:
 // proof read (the copy it binds, its size, the idle passes' frame, the interval it was proven in), the rest after: those
 // fields sat 72-144 bytes into the map's node, over two or three lines (MeshObjectHit's reproof loop, ~0.8 % of the
 // render thread in run e54, on its first line). A layout change, no switch.
-struct alignas(64) CachedStream {
+// pgr4-nx (2026-12-08 ~21:50): without the alignas(64) it had then (build e66): an over-aligned value makes every map
+// node an aligned allocation (newlib's memalign) padded to whole lines, in maps whose entries come and go every frame;
+// clean runs at equal load were ~2 % slower from e57 on. The fields keep their order.
+struct CachedStream {
   PoolSpan copy;
   u32 bytes = 0;
   uint64_t last_used = 0;               // g_stream_cache_frame
@@ -3694,17 +3697,21 @@ REXCVAR_DEFINE_BOOL(pgr4_rr_covered_skip, true, "PGR4/Enhancements",
 // 'handed' count (the two places it moves). A fast draw whose targets are the draw before's, which held no surface with
 // a hand-over left in it at this generation, skips the per-target 'handed' tests (the ping-pong test and
 // HandOverBeforeDrawLocked's loops: a miss on each target's surface line at nearly every draw); its depth-readonly answer
-// is made as before. Exact: no surface's count moved since they were all 0. Off by default for now: console e64 (36
-// cycles) +1.4 % a draw, within one standard error; measured again on its own.
+// is made as before. Exact: no surface's count moved since they were all 0. On by default from 2026-12-09: its in-run
+// A/B read at equal load (scratchpad ab_fit.py) was -0.6 %, -1.4 % and -1.9 % in three console runs (e64, e65, e71;
+// each within ~1-2 standard errors, all the same way).
 uint64_t g_handed_gen = 1;
-REXCVAR_DEFINE_BOOL(pgr4_kept_targets_unhanded, false, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(pgr4_kept_targets_unhanded, true, "PGR4/Enhancements",
                     "Renut's renderer: a fast draw with the draw before's targets skips their hand-over tests while no "
                     "surface's hand-over count changed since those targets were seen holding none. Exact. In-run A/B "
                     "533")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr4-nx (2026-12-09): A/B target 540 switches off together the night's small exact skips (533, 536, 537, 538), each
+// too small for a run's halves to measure alone (~1-2 % standard error a target with three in a run).
+[[gnu::always_inline]] inline bool NightBatchOff() { return banjo::renut_gpu::g_ab_off_plain == 540; }
 [[gnu::always_inline]] inline bool KeptTargetsUnhandedOn() {
   static const bool on = REXCVAR_GET(pgr4_kept_targets_unhanded);
-  return on && banjo::renut_gpu::g_ab_off_plain != 533;
+  return on && banjo::renut_gpu::g_ab_off_plain != 533 && !NightBatchOff();
 }
 uint64_t g_kept_unhanded = 0;  // the 10 s line's: draws that skipped the tests
 
@@ -7229,6 +7236,67 @@ REXCVAR_DEFINE_BOOL(pgr4_fill_first_pass_skip, true, "PGR4/Enhancements",
 #endif
 }
 
+// pgr4-nx (2026-12-08, pgr4_reuse_census, off; the 24.4 ms goal's next ideas): how often what a draw makes again was
+// made already, the bases of a memo each would be. [0] fetch data uploads (UploadVertexFetchData's, a mask with no
+// Draw*UP or tessellation data), [1] of them the same mask and fetch words as one of the last 32 in this kick interval,
+// [2] as the draw before's; [3] texture fills (FillTextures' main pass), [4] the same mask, slot addresses and fetch
+// words as one of the last 32 in this texture frame, [5] as the fill before's. Diagnostics only.
+REXCVAR_DEFINE_BOOL(pgr4_reuse_census, false, "PGR4/Diagnostics",
+                    "Renut's renderer: a 10 s census of how often a draw's fetch data upload and its texture fill repeat "
+                    "one made shortly before (the bases for memos of them). Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool ReuseCensusOn() {
+  static const bool on = REXCVAR_GET(pgr4_reuse_census);
+  return on;
+}
+uint64_t g_reuse_census[6];
+struct ReuseRing {
+  uint64_t hash[32] = {};
+  uint64_t tag[32] = {};
+  uint64_t last = 0, last_tag = ~0ull;
+  u32 at = 0;
+  // Counts into [seen], [same] and adds the hash.
+  void Note(uint64_t h, uint64_t t, u32 seen, u32 same) {
+    if (h == last && t == last_tag)
+      ++g_reuse_census[same];
+    for (u32 i = 0; i < 32; ++i) {
+      if (hash[i] == h && tag[i] == t) {
+        ++g_reuse_census[seen];
+        break;
+      }
+    }
+    hash[at & 31] = h;
+    tag[at & 31] = t;
+    ++at;
+    last = h;
+    last_tag = t;
+  }
+};
+ReuseRing g_reuse_fetch, g_reuse_textures;
+[[gnu::noinline, gnu::cold]] void ReuseCensusFetch(const GuestDevice &device, const DrawCall &call, u32 mask) {
+  if (call.up_vertices || call.tessellation)
+    return;
+  ++g_reuse_census[0];
+  uint64_t h = uint64_t(mask) * 0x9E3779B97F4A7C15ull;
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 index = 64 + u32(std::countr_zero(bits));
+    h = (h ^ device.VertexFetchWord(index, 0)) * 0xFF51AFD7ED558CCDull;
+    h = (h ^ device.VertexFetchWord(index, 1)) * 0xC4CEB9FE1A85EC53ull;
+  }
+  g_reuse_fetch.Note(h, g_flush_serial, 1, 2);
+}
+[[gnu::noinline, gnu::cold]] void ReuseCensusTextures(const GuestDevice &device, u32 mask, const TextureFetch *fetches) {
+  ++g_reuse_census[3];
+  uint64_t h = uint64_t(mask) * 0x9E3779B97F4A7C15ull;
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    h = (h ^ SlotTextureVa(device, r)) * 0xFF51AFD7ED558CCDull;
+    for (u32 k = 0; k < 6; ++k)
+      h = (h ^ fetches[r].dword[k]) * 0xC4CEB9FE1A85EC53ull;
+  }
+  g_reuse_textures.Note(h, TextureFrameLocked(), 4, 5);
+}
+
 // banjo-nx (2026-11-20, N&B's render thread against renut-nx 1.0.2 in Showdown Town): one copy (noclone): LTO's
 // constant propagation made three 18-20 KB copies of it, and both ran every draw (the instruction cache; 1.0.2 had one).
 [[gnu::noclone]] void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
@@ -7401,6 +7469,8 @@ REXCVAR_DEFINE_BOOL(pgr4_fill_first_pass_skip, true, "PGR4/Enhancements",
   // Port 544 (renut_fetch_by_base): the notes of bound headers are kept with the key, or for the census once it has
   // seen a draw that wanted them; 'watch' looks at the slots without a header (the key's lookup and the census). Key off
   // and census off (or nothing met yet): one test a slot, nothing else changes.
+  if (ReuseCensusOn() && fetch_mask) [[unlikely]]
+    ReuseCensusTextures(device, fetch_mask, fetches);  // pgr4-nx (pgr4_reuse_census)
   const bool by_base_keep = FetchByBaseKeeping(), by_base_on = FetchByBaseOn(),
              by_base_watch = by_base_on || FetchByBaseCensusOn();
   TextureFetch by_base_fetch;  // the slot's constant as type 2, when the lookup answered
@@ -8079,7 +8149,7 @@ struct IndexKeyHash {
   }
 };
 // pgr4-nx (2026-12-08): line 0 as CachedStream's (what a mesh object's hit and its interval proof read).
-struct alignas(64) CachedIndices {
+struct CachedIndices {  // (no alignas(64) from e66: see CachedStream)
   PoolSpan copy;
   u32 bytes = 0;
   uint64_t last_used = 0;               // g_stream_cache_frame
@@ -9571,7 +9641,8 @@ constexpr u32 kExportAnswerFetch = 0, kExportAnswerCopy = 32, kExportAnswerIndex
 // not used without banjo_renut_exact_streams (the verifier needs each key).
 // ---------------------------------------------------------------------------
 constexpr u32 kMeshStreams = 3;     // meshes of more streams take the old path
-// 2 MB. banjo-nx (2026-10-27): 8,192 (4,096 before): the console's city made about 340,000 objects per 10 s for about
+// 2.5 MB (320-byte entries from pgr4-nx's A/B 538; 2 MB before). banjo-nx (2026-10-27): 8,192 (4,096 before): the
+// console's city made about 340,000 objects per 10 s for about
 // 300,000 answers (each submesh is its own key: its base, count and first index).
 constexpr u32 kMeshEntries = 8192;
 // banjo-nx (2026-10-27, ARM pass): a hit within an interval reads lines 0-2 only (it read all four before: the streams,
@@ -9601,9 +9672,21 @@ struct alignas(64) MeshObject {
   const u8 *index_src = nullptr;
   u32 guest_bytes[kMeshStreams] = {};
   u32 index_bytes = 0;
+  // Line 4 (pgr4-nx, 2026-12-08, the 20 ms goal; pgr4_mesh_bind_words, A/B 538): what a hit binds, the parts' copies'
+  // spans as their records hold them (buffer, offset, bytes; a buffer of null: not kept, the records are read), so a hit
+  // reads no record line: each was a miss after the object's own lines (the index copy's at once, for the index view;
+  // the streams' in BindWholeStreams), one to four a draw at ~1,900 mesh draws a frame. A record's span changes only
+  // with its copy, whose drop raises g_mesh_gen (every object retired), so the kept words are the record's while the
+  // object is current.
+  alignas(64) plume::RenderBuffer *bind_buffer[kMeshStreams] = {};
+  u32 bind_offset[kMeshStreams] = {};
+  u32 bind_bytes[kMeshStreams] = {};
+  plume::RenderBuffer *index_buffer = nullptr;
+  u32 index_offset = 0;
+  u32 index_view_bytes = 0;
 };
-static_assert(sizeof(MeshObject) == 256 && offsetof(MeshObject, words) == 64 && offsetof(MeshObject, gen) == 128 &&
-              offsetof(MeshObject, guest) == 192);
+static_assert(sizeof(MeshObject) == 320 && offsetof(MeshObject, words) == 64 && offsetof(MeshObject, gen) == 128 &&
+              offsetof(MeshObject, guest) == 192 && offsetof(MeshObject, bind_buffer) == 256);
 // banjo-nx (2026-10-28, the heap): made at the first probe (2 MB that the geometry objects, on by default, never use).
 MeshObject *g_mesh_objects = nullptr;
 uint64_t g_mesh_hits = 0, g_mesh_reproved = 0, g_mesh_kept = 0, g_mesh_stale = 0, g_mesh_misses = 0;
@@ -9824,6 +9907,78 @@ bool MeshExportFree(const DrawCall &call, const MeshProbe &p) {
   return !call.indexed || !PendingExportSlotsMemo(kExportAnswerIndex, p.ib[1], p.ib[2]);
 }
 
+// pgr4-nx (2026-12-08, the 20 ms goal; pgr4_range_proof_memo, A/B 537): the mesh objects' reproofs by their own interval
+// (A/B 534) through the ranges already proven clean in this kick interval. A mesh's submeshes are objects of their own
+// (each its base, count and first index) over the same vertex and index buffers, drawn one after another: each object's
+// first draw of an interval proved the same buffers' pages again (~1,250 reproofs a frame in e67's census, 0.9 us each).
+// A range found clean this interval since an interval at or before the object's own is clean since the object's too
+// (the cards say no page was written since the older one), and a copy proven in an interval is current for the rest of
+// it (ProveCopyRange's rule: its proven_flush is not checked again until the next kick). Exact by that rule. Thirty-two
+// entries, direct-mapped by the range, valid only for the interval they were proven in.
+REXCVAR_DEFINE_BOOL(pgr4_range_proof_memo, true, "PGR4/Enhancements",
+                    "Renut's renderer: a mesh object's reproof for a new kick interval takes a part's range as clean when "
+                    "the same range was proven clean in this interval against an older interval (submeshes share their "
+                    "buffers). Exact (a copy proven in an interval holds for the rest of it). In-run A/B 537")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool RangeProofMemoOn() {
+  static const bool on = REXCVAR_GET(pgr4_range_proof_memo);
+  return on && banjo::renut_gpu::g_ab_off_plain != 537 && !NightBatchOff();
+}
+struct RangeProof {
+  uint64_t at = UINT64_MAX;  // the interval it was proven clean in
+  uint64_t since = 0;        // the interval it was proven clean since
+  const u8 *guest = nullptr;
+  u32 bytes = 0;
+};
+// 2026-12-09: direct-mapped by the range (one entry read; the first form scanned sixteen at every proof, its own
+// samples ~1.1 % of the render thread in e71's A/B run, about what it saved).
+RangeProof g_range_proofs[32];
+uint64_t g_range_proof_hits = 0, g_range_proof_checks = 0;  // the 10 s line's
+bool PartClean(const u8 *guest, u32 bytes, uint64_t proven) {
+  if (!RangeProofMemoOn())
+    return PagesClean(guest, bytes, proven);
+  const uint64_t now = g_flush_serial;
+  RangeProof &r = g_range_proofs[(u32(uintptr_t(guest) >> 6) ^ bytes) * 0x9E3779B1u >> 27];
+  if (r.at == now && r.guest == guest && r.bytes == bytes && r.since <= proven) {
+    ++g_range_proof_hits;
+    return true;
+  }
+  ++g_range_proof_checks;
+  if (!PagesClean(guest, bytes, proven))
+    return false;
+  r = {now, proven, guest, bytes};
+  return true;
+}
+
+// pgr4-nx (2026-12-08, the 20 ms goal; pgr4_mesh_bind_words, A/B 538): a mesh object's hit binds the spans its line 4
+// keeps (MeshObject::bind_*) instead of reading its parts' records. g_mesh_binds by stream, valid while
+// g_mesh_binds_valid (set by the hit; the fast path clears it before its geometry and passes the spans to
+// BindWholeStreams). Under banjo_renut_whole_buffers_verify each hit's kept spans are compared with the records'.
+REXCVAR_DEFINE_BOOL(pgr4_mesh_bind_words, true, "PGR4/Enhancements",
+                    "Renut's renderer: a mesh object keeps its parts' copies' spans (buffer, offset, bytes), and a hit "
+                    "binds those without reading the copies' records (a cache miss each). Exact (a span changes only "
+                    "with its copy, whose drop retires every object). In-run A/B 538")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool MeshBindWordsOn() {
+  static const bool on = REXCVAR_GET(pgr4_mesh_bind_words);
+  return on && banjo::renut_gpu::g_ab_off_plain != 538 && !NightBatchOff();
+}
+struct MeshBind {
+  plume::RenderBuffer *buffer = nullptr;
+  u32 offset = 0;
+  u32 bytes = 0;
+};
+MeshBind g_mesh_binds[kMaxVertexStreams];
+bool g_mesh_binds_valid = false;
+uint64_t g_mesh_bind_hits = 0, g_mesh_bind_verified = 0, g_mesh_bind_differ = 0;  // the 10 s line's
+// The span a record holds as line 4 keeps it (a null buffer: none, or an offset past 32 bits).
+inline void KeepSpan(const PoolSpan &copy, u32 bytes, plume::RenderBuffer *&buffer, u32 &offset, u32 &kept_bytes) {
+  const bool fits = copy.buffer && copy.offset <= UINT32_MAX;
+  buffer = fits ? copy.buffer : nullptr;
+  offset = fits ? u32(copy.offset) : 0u;
+  kept_bytes = fits ? bytes : 0u;
+}
+
 // The draw's geometry from its mesh object, when it has one of this generation whose copies hold.
 bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &layout, uint64_t layout_hash,
                    const ShaderRecord &vs, const u32 *shader_strides, u32 base, Geometry &g,
@@ -9877,9 +10032,9 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
       by_object = true;
       for (u32 i = 0; i < p.count && by_object; ++i)
         if (!SparseStreamsOn() || e.copies[i])
-          by_object = PagesClean(e.guest[i], e.guest_bytes[i], e.proven_flush);
+          by_object = PartClean(e.guest[i], e.guest_bytes[i], e.proven_flush);  // (A/B 537: or proven this interval)
       if (by_object && call.indexed)
-        by_object = PagesClean(e.index_src, e.index_bytes, e.proven_flush);
+        by_object = PartClean(e.index_src, e.index_bytes, e.proven_flush);
       if (by_object) {
         const uint64_t now = g_flush_serial, frame = g_stream_cache_frame;
         for (u32 i = 0; i < p.count; ++i) {
@@ -9933,19 +10088,54 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
       g_mesh_reprove_census_ticks += CardTicks() - reprove_t0;
     }
   }
+  // pgr4-nx (A/B 538): the spans line 4 keeps, when it keeps every part's.
+  bool binds = MeshBindWordsOn();
+  for (u32 i = 0; i < p.count && binds; ++i)
+    binds = !e.copies[i] || e.bind_buffer[i];
+  if (binds && call.indexed)
+    binds = e.index_buffer != nullptr;
   for (u32 i = 0; i < p.count; ++i) {
     copies[e.streams[i]] = e.copies[i];
-    if (!SparseStreamsOn() || e.copies[i])
+    if (binds)
+      g_mesh_binds[e.streams[i]] = {e.bind_buffer[i], e.bind_offset[i], e.bind_bytes[i]};
+    else if (!SparseStreamsOn() || e.copies[i])
       __builtin_prefetch(e.copies[i]);  // BindWholeStreams reads the copy's span
   }
+  g_mesh_binds_valid = binds;
+  if (binds) {
+    ++g_mesh_bind_hits;
+    static const bool whole_verify = REXCVAR_GET(banjo_renut_whole_buffers_verify);
+    if (whole_verify) [[unlikely]] {
+      ++g_mesh_bind_verified;
+      bool same = true;
+      for (u32 i = 0; i < p.count; ++i)
+        if (const CachedStream *c = e.copies[i])
+          same &= c->copy.buffer == e.bind_buffer[i] && c->copy.offset == e.bind_offset[i] && c->bytes == e.bind_bytes[i];
+      if (call.indexed)
+        same &= e.indices->copy.buffer == e.index_buffer && e.indices->copy.offset == e.index_offset &&
+                e.indices->bytes == e.index_view_bytes;
+      if (!same) {
+        ++g_mesh_bind_differ;
+        static uint32_t logged = 0;
+        if (logged++ < 16)
+          RGPU_WARN("[renut] pgr4_mesh_bind_words: a mesh object's kept spans are not its copies' (VS {:016X})",
+                    vs.hash);
+      }
+    }
+  }
   if (call.indexed) {
-    const CachedIndices &ci = *e.indices;
     g.indexed = true;
     g.index_count = call.count;
     g.first_index = call.start_index;
     g.base_vertex = call.base_vertex;
-    g.index_view = plume::RenderIndexBufferView(ci.copy.Ref(), ci.bytes,
-                                                e.is32 ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
+    const plume::RenderFormat index_format = e.is32 ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT;
+    if (binds) {
+      g.index_view = plume::RenderIndexBufferView(plume::RenderBufferReference(e.index_buffer, e.index_offset),
+                                                  e.index_view_bytes, index_format);
+    } else {
+      const CachedIndices &ci = *e.indices;
+      g.index_view = plume::RenderIndexBufferView(ci.copy.Ref(), ci.bytes, index_format);
+    }
   } else {
     g.vertex_count = call.count;
     g.first_vertex = call.start_vertex;
@@ -9987,11 +10177,22 @@ void MeshObjectKeep(const DrawCall &call, const MeshProbe &p, const HostVertexLa
     e.copies[i] = copies[p.streams[i]];
     e.guest[i] = keys[i].guest;
     e.guest_bytes[i] = keys[i].count * keys[i].stride;
+    // pgr4-nx (A/B 538): the span a hit binds (none for a part without a copy).
+    if (const CachedStream *c = e.copies[i])
+      KeepSpan(c->copy, c->bytes, e.bind_buffer[i], e.bind_offset[i], e.bind_bytes[i]);
+    else
+      e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
   }
+  for (u32 i = p.count; i < kMeshStreams; ++i)
+    e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
   e.indices = call.indexed ? indices : nullptr;
   e.is32 = index_key.is32;
   e.index_src = index_key.src;
   e.index_bytes = index_key.count * (index_key.is32 ? 4u : 2u);
+  if (call.indexed && indices)
+    KeepSpan(indices->copy, indices->bytes, e.index_buffer, e.index_offset, e.index_view_bytes);
+  else
+    e.index_buffer = nullptr, e.index_offset = 0, e.index_view_bytes = 0;
   ++g_mesh_kept;
   if (MeshNextOn())
     MeshNextStep(e);  // pgr4-nx (A/B 507)
@@ -10624,9 +10825,15 @@ uint64_t g_chunk_stream_draws = 0;  // the 10 s line's
 // streams' places in vertices differ, [2] the place past 2^30; and [3] the draws looked at, [4] their used streams.
 uint64_t g_chunk_stream_why[5];
 bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies[kMaxVertexStreams], u32 base,
-                      u32 zero_stride_mask, int32_t *vertex_offset = nullptr) {
+                      u32 zero_stride_mask, int32_t *vertex_offset = nullptr, const MeshBind *binds = nullptr) {
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
+  // pgr4-nx (A/B 538): a stream's copy's span, from the mesh object's kept words when the caller has them (the record
+  // not read), else from the record.
+  const auto span_ref = [&](u32 stream) {
+    return binds ? plume::RenderBufferReference(binds[stream].buffer, binds[stream].offset) : copies[stream]->copy.Ref();
+  };
+  const auto span_bytes = [&](u32 stream) { return binds ? binds[stream].bytes : copies[stream]->bytes; };
   // pgr4-nx (A/B 527): the copies' common place in vertices, or -1 (each copy bound at its own start, as before).
   int64_t place = -1;
   if (vertex_offset) {
@@ -10695,17 +10902,17 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
         continue;
       }
       if ((zero_stride_mask >> stream) & 1) {
-        const plume::RenderVertexBufferView view(copies[stream]->copy.Ref(), copies[stream]->bytes);
+        const plume::RenderVertexBufferView view(span_ref(stream), span_bytes(stream));
         const plume::RenderInputSlot slot(stream, 0, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
         BindHashed(cmd, view, slot);
         continue;
       }
     }
     // From the draw's base vertex (Geometry::whole_base; WholeGeometryLocked checked it is inside the copy).
-    plume::RenderBufferReference ref = copies[stream]->copy.Ref();
+    plume::RenderBufferReference ref = span_ref(stream);
     const u32 skip = base * hs.host_stride;
     ref.offset += skip;
-    const plume::RenderVertexBufferView view(ref, copies[stream]->bytes - skip);
+    const plume::RenderVertexBufferView view(ref, span_bytes(stream) - skip);
     const plume::RenderInputSlot slot(stream, hs.host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
     BindHashed(cmd, view, slot);
   }
@@ -11529,6 +11736,117 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   alloc.ref = plume::RenderBufferReference(dest, region);
   alloc.gpu_address = UsesVulkanBindings() ? dest->getDeviceAddress() + region : 0;  // banjo-nx: and deko3d
   sc.vertex_fetch_data = alloc.gpu_address;
+  return alloc;
+}
+
+// pgr4-nx (2026-12-08, the 24.4 ms goal; pgr4_fetch_upload_memo, A/B 536): the fetch data uploads of a kick interval
+// kept by their fetch mask and words, so a draw whose words are those of one made earlier in the interval binds what
+// that upload made (its slots, its data's address and size, the fetch record). The fast path's kept fetch data (A/B 36)
+// takes only the draw before's, and only when no fetch field changed; PGR4's race alternates objects whose shaders read
+// the same few buffers by address (bone palettes, instance data), each such draw an upload: ~70-100k a 10 s at ~1.6 us
+// in UploadVertexFetchData alone (e60's steady census). Valid under the kept fetch data's own conditions: the same kick
+// interval, upload ring resets, command list, export generation, and the upload chunk still current (a copy queued there
+// is read from it, made at the kick from guest memory as every draw of the interval reads it) or the fetch cache's pool
+// (proven for the interval, as A/B 36 keeps it). Not for Draw*UP data, tessellation, exports in the windows (the record's
+// unusable) or masks of more than four fetches. Exact: the same guest ranges bound at the same places. The verify makes
+// the upload every time and compares its record with the kept one.
+REXCVAR_DEFINE_BOOL(pgr4_fetch_upload_memo, true, "PGR4/Enhancements",
+                    "Renut's renderer: a draw's fetch data upload (the buffers its shaders read by address) reused from "
+                    "an earlier draw of the same kick interval with the same fetch mask and words. Exact. In-run A/B 536")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_fetch_upload_memo_verify, false, "PGR4/Diagnostics",
+                    "pgr4_fetch_upload_memo: every upload made all the same and its guest ranges compared with the kept "
+                    "upload's (the 10 s line's differ count). Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool FetchUploadMemoOn() {
+  static const bool on = REXCVAR_GET(pgr4_fetch_upload_memo);
+  return on && banjo::renut_gpu::g_ab_off_plain != 536 && !NightBatchOff();
+}
+constexpr u32 kFetchMemoSlots = 4;
+constexpr u32 kFetchMemoEntries = 32;
+struct FetchUploadMemo {
+  uint64_t flush = ~0ull, resets = ~0ull, list = ~0ull, export_gen = ~0ull;
+  const plume::RenderBuffer *chunk = nullptr;
+  UploadAllocation alloc;
+  uint64_t data = 0;
+  u32 mask = 0;
+  u32 bytes = 0;
+  bool pool = false;
+  u32 words[kFetchMemoSlots][2] = {};
+  u32 slots[kFetchMemoSlots] = {};
+  FetchRecordCopy copies[kFetchMemoSlots];
+};
+FetchUploadMemo g_fetch_upload_memo[kFetchMemoEntries];
+uint64_t g_fetch_memo_hits = 0, g_fetch_memo_made = 0, g_fetch_memo_verified = 0, g_fetch_memo_differ = 0;  // 10 s line
+UploadAllocation UploadVertexFetchDataMemo(const GuestDevice &device, const DrawCall &call, u32 mask,
+                                           SharedConstants &sc, uint64_t list_generation,
+                                           uint64_t export_generation) {
+  const u32 n = u32(std::popcount(mask));
+  if (call.up_vertices || call.tessellation || n > kFetchMemoSlots)
+    return UploadVertexFetchData(device, call, mask, sc);
+  u32 words[kFetchMemoSlots][2] = {};
+  uint64_t h = uint64_t(mask) * 0x9E3779B97F4A7C15ull;
+  u32 k = 0;
+  for (u32 bits = mask; bits; bits &= bits - 1, ++k) {
+    const u32 index = 64 + u32(std::countr_zero(bits));
+    words[k][0] = device.VertexFetchWord(index, 0);
+    words[k][1] = device.VertexFetchWord(index, 1);
+    h = (h ^ words[k][0]) * 0xFF51AFD7ED558CCDull;
+    h = (h ^ words[k][1]) * 0xC4CEB9FE1A85EC53ull;
+  }
+  static_assert(kFetchMemoEntries == 32);
+  FetchUploadMemo &m = g_fetch_upload_memo[h >> 59];
+  const plume::RenderBuffer *const chunk_now = Video::UploadsLocked().CurrentBuffer();
+  const bool held = m.mask == mask && m.flush == g_flush_serial && m.resets == UploadRing::Resets() &&
+                    m.list == list_generation && m.export_gen == export_generation &&
+                    (m.pool || m.chunk == chunk_now) && std::memcmp(m.words, words, sizeof(words)) == 0;
+  static const bool verify = REXCVAR_GET(pgr4_fetch_upload_memo_verify);
+  if (held && !verify) {
+    k = 0;
+    for (u32 bits = mask; bits; bits &= bits - 1, ++k)
+      sc.vertex_fetch_slots[64 + std::countr_zero(bits)] = m.slots[k];
+    sc.vertex_fetch_data = m.data;
+    sc.vertex_fetch_bytes = m.bytes;
+    g_fetch_record.count = n;
+    g_fetch_record.unusable = false;
+    for (u32 i = 0; i < n; ++i)
+      g_fetch_record.copies[i] = m.copies[i];
+    g_fetch_from_pool = m.pool;
+    ++g_fetch_memo_hits;
+    return m.alloc;
+  }
+  const UploadAllocation alloc = UploadVertexFetchData(device, call, mask, sc);
+  if (held) [[unlikely]] {  // the verify: the same guest ranges as the kept upload's
+    ++g_fetch_memo_verified;
+    bool same = g_fetch_record.count == n && !g_fetch_record.unusable && g_fetch_from_pool == m.pool;
+    for (u32 i = 0; i < n && same; ++i)
+      same = g_fetch_record.copies[i] == m.copies[i];
+    if (!same) {
+      ++g_fetch_memo_differ;
+      static uint32_t logged = 0;
+      if (logged++ < 16)
+        RGPU_WARN("[renut] pgr4_fetch_upload_memo_verify: mask {:08X}: the upload's ranges are not the kept one's", mask);
+    }
+  }
+  if (!alloc || g_fetch_record.unusable || g_fetch_record.count != n)
+    return alloc;
+  m.flush = g_flush_serial;
+  m.resets = UploadRing::Resets();
+  m.list = list_generation;
+  m.export_gen = export_generation;
+  m.chunk = alloc.ref.ref;  // (the chunk the upload went to: a later draw takes it while it is still the current one)
+  m.alloc = alloc;
+  m.data = sc.vertex_fetch_data;
+  m.bytes = sc.vertex_fetch_bytes;
+  m.mask = mask;
+  m.pool = g_fetch_from_pool;
+  std::memcpy(m.words, words, sizeof(words));
+  k = 0;
+  for (u32 bits = mask; bits; bits &= bits - 1, ++k)
+    m.slots[k] = sc.vertex_fetch_slots[64 + std::countr_zero(bits)];
+  for (u32 i = 0; i < n; ++i)
+    m.copies[i] = g_fetch_record.copies[i];
+  ++g_fetch_memo_made;
   return alloc;
 }
 
@@ -17053,8 +17371,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   CachedStream *whole_copies[kMaxVertexStreams] = {};
   const uint64_t steady_g0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (pgr4_steady_census)
   steady_st[1] = steady_g0;
+  g_mesh_binds_valid = false;  // pgr4-nx (A/B 538): set by a mesh object's hit below
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
                                          declaration->layout_hash, geometry, whole_copies);
+  const bool mesh_binds = whole && g_mesh_binds_valid;
   if (!whole && !PrepareGeometry(device, call, geometry))
     return FastMiss(kFastGeometry);
   // pgr4-nx (2026-12-08): the whole-buffer verify for the fast path's whole draws too (the mesh objects' answers, A/B
@@ -17811,7 +18131,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     const u32 old_bytes = sc.vertex_fetch_bytes;
     if (FetchCensusOn()) [[unlikely]]
       g_fetch_census_vs = vs->hash;  // pgr4-nx (pgr4_fetch_copy_census)
-    const UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
+    if (ReuseCensusOn()) [[unlikely]]
+      ReuseCensusFetch(device, call, fetch_mask);  // pgr4-nx (pgr4_reuse_census)
+    // pgr4-nx (pgr4_fetch_upload_memo, A/B 536): or an earlier upload of this kick interval with the same words.
+    const UploadAllocation fetch_alloc = FetchUploadMemoOn()
+                                             ? UploadVertexFetchDataMemo(device, call, fetch_mask, sc, s.list_generation,
+                                                                         g_export_generation)
+                                             : UploadVertexFetchData(device, call, fetch_mask, sc);
     if (!fetch_alloc)
       return -1;
     f.fetch_kept = !g_fetch_record.unusable;  // not through an export window or with Draw*UP data
@@ -18458,7 +18784,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   uint64_t steady_sub_t14 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: streams
   int32_t whole_place = 0;  // pgr4-nx (A/B 527): the copies' place in vertices, added to the base vertex
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, base_draw ? 0u : geometry.whole_base,
-                                geometry.zero_stride_mask, base_draw ? &whole_place : nullptr)
+                                geometry.zero_stride_mask, base_draw ? &whole_place : nullptr,
+                                mesh_binds ? g_mesh_binds : nullptr)  // pgr4-nx (A/B 538)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, export_gpu_streams, nullptr)
                              : !BindStreams(device, call, *vs, shader_strides, declaration->layout,
@@ -23649,6 +23976,23 @@ std::string WholeBuffersReport() {
                      std::exchange(g_card_group_ranges, 0), std::exchange(g_card_group_sets, 0),
                      std::exchange(g_card_group_written, 0), std::exchange(g_card_group_left, 0),
                      std::exchange(g_kept_unhanded, 0), std::exchange(g_mesh_reproved_by_object, 0)) +
+         fmt::format("; fetch uploads from an earlier one of their interval {} ({} kept; pgr4_fetch_upload_memo, A/B "
+                     "536; verify: {} checked, {} differ)",
+                     std::exchange(g_fetch_memo_hits, 0), std::exchange(g_fetch_memo_made, 0),
+                     std::exchange(g_fetch_memo_verified, 0), g_fetch_memo_differ) +
+         fmt::format("; mesh parts' ranges proven clean this interval already {} ({} proven; pgr4_range_proof_memo, "
+                     "A/B 537); mesh hits bound by their kept spans {} (pgr4_mesh_bind_words, A/B 538; verify: {} "
+                     "checked, {} differ)",
+                     std::exchange(g_range_proof_hits, 0), std::exchange(g_range_proof_checks, 0),
+                     std::exchange(g_mesh_bind_hits, 0), std::exchange(g_mesh_bind_verified, 0), g_mesh_bind_differ) +
+         (ReuseCensusOn()
+              ? fmt::format("; reuse census (pgr4_reuse_census): fetch data uploads {}, {} as one of the last 32 this "
+                            "kick interval, {} as the draw before's; texture fills {}, {} as one of the last 32 this "
+                            "texture frame, {} as the fill before's",
+                            std::exchange(g_reuse_census[0], 0), std::exchange(g_reuse_census[1], 0),
+                            std::exchange(g_reuse_census[2], 0), std::exchange(g_reuse_census[3], 0),
+                            std::exchange(g_reuse_census[4], 0), std::exchange(g_reuse_census[5], 0))
+              : std::string()) +
          SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
 }
 
