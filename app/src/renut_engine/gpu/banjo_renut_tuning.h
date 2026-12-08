@@ -282,6 +282,13 @@ enum DrawSwitchId : uint8_t {
   kDsExactStreams,
   kDsDepthHandOverSampled,
   kDsBoolSpec,
+  // The sixth batch (A/B 555): the draw's last fixed reads: whether any per-draw diagnostic that FastDrawLocked's entry
+  // test reads (the resolve trace, the S4 frame capture, the stream dump) is configured, the workload counters' switch
+  // (deadpool_switch_profiler_counters) and pgr4_rr_covered_skip (RrNoteDraw).
+  kDsBatch6First,
+  kDsFdlDiagAny = kDsBatch6First,
+  kDsWorkload,
+  kDsRrCoveredSkip,
   kDsCount,
   // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
   // the table's last byte (192 bytes now: 127 entries filled its first two lines).
@@ -297,13 +304,14 @@ void ResetDrawSwitches();  // AbApply: every switch asked again in the new half
 // with one load of the table's own line more (the first form called out here at every read: an off half 4 ms slower
 // than the code before it, so that half was no baseline).
 // Whether this half may keep answer 'id' in the table: the table on, not A/B 544's off half, nor 546's for the second
-// batch, nor 547's for the third, nor 548's for the fourth, nor 554's for the fifth.
+// batch, nor 547's for the third, nor 548's for the fourth, nor 554's for the fifth, nor 555's for the sixth.
 [[gnu::always_inline]] inline bool DrawSwitchAllowed(unsigned id) {
   return g_draw_switches.v[kDsTableOn] && g_ab_off_plain != 544 &&
          (g_ab_off_plain != 546 || id < kDsAsuraShadowDirtyRectOn || id >= kDsBatch3First) &&
          (g_ab_off_plain != 547 || id < kDsBatch3First || id >= kDsBatch4First) &&
          (g_ab_off_plain != 548 || id < kDsBatch4First || id >= kDsBatch5First) &&
-         (g_ab_off_plain != 554 || id < kDsBatch5First);
+         (g_ab_off_plain != 554 || id < kDsBatch5First || id >= kDsBatch6First) &&
+         (g_ab_off_plain != 555 || id < kDsBatch6First);
 }
 [[gnu::always_inline]] inline bool DrawSwitchFill(unsigned id, bool value) {
   if (DrawSwitchAllowed(id))
@@ -803,23 +811,23 @@ struct WorkloadFrame {
 extern WorkloadFrame g_workload_frame;
 extern bool g_workload_on;  // deadpool_switch_profiler_counters, latched once (BeforeDeviceCreated)
 [[gnu::always_inline]] inline void NoteWorkloadDraw() {
-  if (g_workload_on)
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; }))  // pgr4-nx (A/B 555)
     ++g_workload_frame.draws;
 }
 [[gnu::always_inline]] inline void NoteWorkloadStreamConvert(uint64_t bytes) {
-  if (g_workload_on)
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; }))  // pgr4-nx (A/B 555)
     g_workload_frame.upload_bytes += bytes;
 }
 [[gnu::always_inline]] inline void NoteWorkloadSubmit() {
-  if (g_workload_on)
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; }))  // pgr4-nx (A/B 555)
     ++g_workload_frame.submits;
 }
 [[gnu::always_inline]] inline void NoteWorkloadResolve() {
-  if (g_workload_on)
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; }))  // pgr4-nx (A/B 555)
     ++g_workload_frame.resolves;
 }
 [[gnu::always_inline]] inline void NoteWorkloadTexUpload(uint64_t bytes) {
-  if (g_workload_on) {
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; })) {  // pgr4-nx (A/B 555)
     ++g_workload_frame.tex_uploads;
     g_workload_frame.upload_bytes += bytes;
   }

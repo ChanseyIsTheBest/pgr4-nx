@@ -647,6 +647,7 @@ REXCVAR_DEFINE_BOOL(banjo_renut_diag_edram_carry_always, false, "Banjo/Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DECLARE(bool, banjo_renut_neon_compare);  // banjo-nx (2026-10-20, from sa2-nx): backend/queued.cpp
+REXCVAR_DECLARE(bool, banjo_renut_diag_resolve_trace);  // pgr4-nx (A/B 555): banjo_renut_tuning.cpp
 
 namespace renut::gpu {
 
@@ -665,6 +666,7 @@ namespace renut::gpu {
   return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsDepthHandOverSampled,
                                              [] { return ::banjo::renut_gpu::DepthHandOverSampledOn(); });
 }
+bool S4CaptureOn();  // pgr4-nx (A/B 555): below
 [[gnu::always_inline]] static inline bool BoolSpecSw() {
   return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsBoolSpec,
                                              [] { return ::banjo::renut_gpu::BoolSpecOn(); });
@@ -3722,11 +3724,14 @@ REXCVAR_DEFINE_BOOL(pgr4_rr_covered_skip, true, "PGR4/Enhancements",
     RGPU_INFO("[renut] verify (pgr4_rr_covered_skip): target {:08X} mask {:X} open {:X}, destinations {:X}, {}x{}",
               c->guest_va, c->rr_live, c->rr_open, live, w, h);
 }
+inline bool FastDrawVerifyOn();
 [[gnu::always_inline]] inline void RrNoteDraw(HostSurface *c) {
+  // pgr4-nx (A/B 555): the switch from the table and the verify from FastDrawLocked's config byte (two statics before,
+  // read for every target of every fast draw).
   static const bool on = REXCVAR_GET(pgr4_rr_covered_skip);
-  static const bool verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
-  if (on && banjo::renut_gpu::g_ab_off_plain != 509) {
-    if (verify) [[unlikely]]
+  if (::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsRrCoveredSkip,
+                                          [] { return on && banjo::renut_gpu::g_ab_off_plain != 509; })) {
+    if (FastDrawVerifyOn()) [[unlikely]]
       RrNoteVerify(c);
     if (c->rr_live) {
       ++c->rr_notes;
@@ -6956,8 +6961,10 @@ inline bool SlotLastEpochHolds(SlotLast &l, const TextureFetch &fetch, u32 va) {
 // epoch is the global count), with bit 63 set so that no depth epoch (a count from 0) can be taken for one. The entry
 // line is the one the hit test reads anyway. Called only once the entry's fetch words are the draw's (the same base page
 // and address as the stamp's). Exact: a stamp is set only when the buckets were compared at that generation.
-REXCVAR_DEFINE_BOOL(pgr4_memo_bind_gen, true, "PGR4/Enhancements",
-                    "Renut's renderer: a texture memo entry's binding epoch taken as holding while the binding "
+REXCVAR_DEFINE_BOOL(pgr4_memo_bind_gen, false, "PGR4/Enhancements",
+                    "OFF by default: slower on the console (line bench e88: +0.12 %, se 0.04 %, with ~207k epochs a "
+                    "10 s answered by the stamp: its store into each entry costs more than the two bucket loads it "
+                    "saves). Renut's renderer: a texture memo entry's binding epoch taken as holding while the binding "
                     "generation is the one it was last found holding at (no bucket reads). Exact. In-run A/B 552")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 inline bool MemoBindGenOn() {
@@ -12409,9 +12416,10 @@ uint64_t g_spec_held = 0, g_spec_held_differ = 0;  // the 10 s line's (A/B 549)
 // bench's render thread in e84, misses mostly); with the 2D words and the heights word as they were then, the step words
 // are the same (the 3D words and the slots' sizes are compared already). Exact; under the fast-draw verify they are made
 // again and compared.
-REXCVAR_DEFINE_BOOL(pgr4_step_inputs_kept, true, "PGR4/Enhancements",
-                    "Renut's renderer: the kept spec answers' texel step words made again only when the 2D texture words "
-                    "or the heights word they read changed. Exact. In-run A/B 551")
+REXCVAR_DEFINE_BOOL(pgr4_step_inputs_kept, false, "PGR4/Enhancements",
+                    "OFF by default: no gain on the console (line bench e88: +0.17 %, se 0.05 %; ~9.5k step words "
+                    "kept a 10 s, too few). Renut's renderer: the kept spec answers' texel step words made again only "
+                    "when the 2D texture words or the heights word they read changed. Exact. In-run A/B 551")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 inline bool StepMemoOn() {
   PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsStepMemo);
@@ -16823,6 +16831,17 @@ u32 FastForceFields() {
   return mask;
 }
 
+// pgr4-nx (2026-12-09, A/B 555): whether any per-draw diagnostic FastDrawLocked's entry test reads can be set at all:
+// the resolve trace's frames (banjo_renut_diag_resolve_trace, or an S4 frame capture: ResolveTraceFrameStart) or a
+// stream dump (banjo_renut_diag_stream_dump_vs, g_dump_fetch's only source). Without any, the traced frame's flag and
+// g_dump_fetch stay false and g_trace_draws is never read. A/B 555's off half reads them at every draw, as before.
+inline bool FdlDiagAnySw() {
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsFdlDiagAny, [] {
+    static const bool any = REXCVAR_GET(banjo_renut_diag_resolve_trace) || S4CaptureOn() ||
+                            !REXCVAR_GET(banjo_renut_diag_stream_dump_vs).empty();
+    return any || banjo::renut_gpu::g_ab_off_plain == 555;
+  });
+}
 // pgr4-nx (2026-12-09, A/B 553): whether banjo_renut_diag_fast_force (a diagnostic, empty by default) names anything,
 // from the switch table: FastForceFields read its window list's guard and bounds (two lines) at every fast draw to find
 // it empty. A/B 553's off half asks FastForceFields at every draw, as before.
@@ -17473,7 +17492,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                 (fields & kFieldViewPackets) &&
                                 (u32(reinterpret_cast<const d3d::Device *>(device_state)->m_ControlPacket.DepthControl) &
                                  3u) == 0u);  // deadpool-nx (deadpool_drop_unused_depth): see GatherTargets' drop below
-  if (cfg.draw_log || cfg.census || banjo::renut_gpu::ResolveTraceOn() || g_dump_fetch)
+  // pgr4-nx (A/B 555): the traced frame's flag and the stream dump's only when one of them can be set at all.
+  if (cfg.draw_log || cfg.census || (FdlDiagAnySw() && (banjo::renut_gpu::ResolveTraceOn() || g_dump_fetch)))
     return FastMiss(kFastDiag);
   const bool verify = cfg.verify;
   auto &s = State();
@@ -17721,7 +17741,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     return FastMiss(kFastSpecial);
   // sasrt-nx (2026-10-29): the EDRAM depth restore (GatherTargets does it for gathered targets) for kept ones too, when another
   // writer (a clear, a resolve, a draw of DrawStateLocked) moved the write sequence since.
-  if (!targets_changed && targets.depth && g_surface_write_seq != f.sasrt_write_seq && DepthRestoreSw()) {
+  // pgr4-nx (A/B 555): the switch first (off for PGR4), then the write sequence's global.
+  if (!targets_changed && targets.depth &&
+      (ab == 555 ? g_surface_write_seq != f.sasrt_write_seq && DepthRestoreSw()
+                 : DepthRestoreSw() && g_surface_write_seq != f.sasrt_write_seq)) {
     if (HostSurface *color = DepthRestoreSourceLocked(targets.depth))
       RestoreDepthFromColorLocked(targets.depth, color);
   }
@@ -17943,7 +17966,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt4ExportReadsFast);
   }
   // From here the draw is the fast path's: the state below is this draw's.
-  ++g_trace_draws;
+  if (FdlDiagAnySw())  // pgr4-nx (A/B 555): read only by the resolve trace's lines
+    ++g_trace_draws;
   if (::renut::gpu::host_batch::CensusOn()) {  // blur-nx (2026-11-18, the census's #19): the draws with no field changed
     ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kFastDraws);
     if (!fields)

@@ -1362,6 +1362,19 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   (0.47 % of e84's thread). **Line bench: -1.10 % (se 0.09 %).** Kept. (More than the call's samples: an out-of-line
   call in the middle of the draw's bookkeeping also costs the registers it clobbers.)
 - e86 as a whole: 33.42 ms a frame on the line at 2,832 draws (11.80 us a draw), its halves mixed.
+- **e88's three (line bench, 600 s, three targets in turn):** **553** (FastForceFields, which read its window list's
+  guard and bounds at every fast draw to find it empty, asked only when banjo_renut_diag_fast_force names a window):
+  **-0.52 % (se 0.05 %), kept.** **551** (`pgr4_step_inputs_kept`: the kept spec answers' texel step words made again
+  only when their 2D words or heights moved): +0.17 % (se 0.05 %), only ~9.5k kept a 10 s: **off by default.** **552**
+  (`pgr4_memo_bind_gen`: a texture memo entry's binding epoch by a generation stamp in its depth_epoch, no bucket
+  reads): +0.12 % (se 0.04 %) although ~207k epochs a 10 s were answered by the stamp: the stamp's store into each
+  entry (a line dirtied, written back later) costs more than the two bucket loads: **off by default.** Both exact
+  (Ryujinx e87v: 0 draws differ, 552's verify 0 differ in 478k). e88 as a whole read 34.5-35.0 ms on the line: the
+  layout spread again (e86: 33.4).
+- **The sixth batch (A/B 555, e90):** FastDrawLocked's entry test reads the traced frame's flag and g_dump_fetch only
+  when a resolve trace, an S4 frame capture or a stream dump is configured (FdlDiagAnySw), its trace count likewise;
+  the depth restore's switch before the write sequence's global (off for PGR4); the workload counters' switch
+  (deadpool_switch_profiler_counters) and RrNoteDraw's two statics through the table.
 - **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
   thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
   g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:
