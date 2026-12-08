@@ -1019,3 +1019,30 @@ emulation (no inlining or layout work: PGO and LTO do that).
   five standard errors on the fps): the render thread was no faster without its copies (the helper's ~2 MB a frame
   went through the same shared L2 and memory while it worked) and the kicks' submits waited for the helper. Off by
   default. Lesson: on these cores, memory-bound work moved to another core costs the same in the shared L2.
+- **The census of run e56_steady (525 and 523 on):** the kicks queue no big fetch copy any more (the families' copies
+  answer the rewritten buffer's ranges); the kick's memcpy (~2.6 % of the thread in e54) is ~57k small copies a 10 s
+  (~9 KB, ~500 MB: dynamic buffers the game rewrites every frame). A fetch data upload 3.7 us (6.0 in e51; the fetch
+  cache's try 0.13-0.18 us), a kept one 0.17 us (1.0 before 523).
+- **Today's defaults, a clean run (cmp_e56_a, the compare toml, no A/B):** **12.08 us a draw, 28.35 fps, render thread
+  31.3 ms**, 2,587 draws a frame (e50 this morning 13.2 us, 27.6 fps; e2 13.7 us, 26.4 fps).
+- **The cache records' hot line (e57, a layout change):** CachedStream's and CachedIndices' fields a mesh object's hit
+  and interval proof read (the copy, its size, the idle passes' frame, the proven interval) first in a 64-byte aligned
+  record (they sat 72-144 bytes into the map's node). Clean run cmp_e57_a: 12.24 us a draw, 28.33 fps at 2,645 draws a
+  frame: no change beyond run-to-run noise. Kept (exact, no cost).
+- **`pgr4_chunk_vertex_streams` (A/B 527), off:** A/B 38's rule for vertex streams: a base-vertex draw's whole copies
+  bound at their pool chunk (at the copy's phase of its stride) with the copy's place in vertices added to the base
+  vertex, so draws of copies in one chunk keep one binding. Ryujinx e58v: 0 differ. Console e58 (74 cycles): +0.5 % a
+  draw, -0.3 fps, within the noise; it took only ~28k draws a 10 s (most base-vertex draws have streams whose copies'
+  places differ). Off by default.
+- **Moving render-thread work to the GPU (the user, 2026-12-08 ~14:20: "move some work to the gpu if you can"),
+  sized by run e59_steady:** the render thread's work is nearly all per-draw decisions (cache lookups, card proofs,
+  state tracking), which the GPU cannot take. Its data-parallel part is the kicks' range conversions: 17-50k fills
+  a 10 s, ~200 MB guest into ~240 MB host, **82-229 ms a 10 s converting (~1.7 % of the thread)** plus 10-35 ms of
+  the stream cache's tracking. The renderer already has a GPU form of ConvertVertices (stream_convert_cs.hlsl, for
+  memexported streams), but a GPU form here still needs the CPU to copy the raw guest bytes (~200 MB a 10 s), the
+  conversion in a compute list submitted before the kick's list (the kick's draws are recorded before its fills),
+  and the shader's decode made exact (it divides; the CPU reads tables). Its saving, the conversion less a raw copy,
+  is ~1 % at most: not built. GPU-read guest memory (no copy at all) stays out: the game rewrites its buffers once
+  the render thread, not the GPU, passes its fences.
+- **527's census (e59_steady):** 220-250k base-vertex whole draws a 10 s looked at, ~92k bound by their chunk, the
+  rest with several streams whose copies' places differ: with ~37 % of them, still no gain: the binds are cheap.

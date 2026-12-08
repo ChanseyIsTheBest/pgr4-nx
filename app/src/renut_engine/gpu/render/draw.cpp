@@ -1266,6 +1266,11 @@ std::vector<PendingStreamFill> g_stream_fills;
 std::vector<HostVertexElement> g_fill_elements;  // banjo-nx (2026-10-23, batch 6): the fills' elements, emptied with them
 std::vector<PendingCopy> g_copy_fills;
 uint64_t g_kick_copies_off_jobs = 0, g_kick_copies_off_bytes = 0;  // pgr4-nx (A/B 526): the 10 s line's
+// pgr4-nx (2026-12-08, the census): the kicks' big fetch copies: [0] copies, [1] pages, [2] pages written (cards), [3] bytes.
+uint64_t g_kick_written_census[4];
+// pgr4-nx (2026-12-08, the census): the kicks' range conversions: [0] fills, [1] guest bytes, [2] host bytes, [3] ticks
+// converting, [4] ticks tracking (TrackConvertedStream / RedeemQuietStream).
+uint64_t g_kick_convert_census[5];
 
 // banjo-nx (2026-10-17): FlushVertexFillsLocked's calls (every kick, and the end of every command list): the points
 // after which the game may learn the GPU is done with what the draws before read, and write those buffers again.
@@ -1986,18 +1991,22 @@ private:
   Slot slots_[1u << kBits];
 };
 
-struct CachedStream {
+// pgr4-nx (2026-12-08, the 16.5 ms goal): line 0 of the record is what a mesh object's hit and its kick interval's
+// proof read (the copy it binds, its size, the idle passes' frame, the interval it was proven in), the rest after: those
+// fields sat 72-144 bytes into the map's node, over two or three lines (MeshObjectHit's reproof loop, ~0.8 % of the
+// render thread in run e54, on its first line). A layout change, no switch.
+struct alignas(64) CachedStream {
+  PoolSpan copy;
+  u32 bytes = 0;
+  uint64_t last_used = 0;               // g_stream_cache_frame
+  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t whole_seen = UINT64_MAX;  // banjo-nx (2026-10-26, stage 2): g_flush_serial its whole range was clean from
   uint64_t hash = 0;  // guest bytes at the last conversion, or of the copy
   u32 stable = 0;     // flushes in a row that converted the same bytes
   u32 drops = 0;      // copies dropped because the guest bytes changed
   bool dynamic = false;
   bool whole = false;  // banjo-nx (2026-10-28): a whole buffer's entry (WholeStreamCopy): objects and memos may hold it
-  PoolSpan copy;
-  u32 bytes = 0;
-  uint64_t last_used = 0;               // g_stream_cache_frame
   uint64_t checked_frame = UINT64_MAX;  // g_stream_cache_frame the copy was last checked in
-  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
   // bangaio-nx (2026-10-29, v5): kicks in a row at which its bytes differed from the kick before (ForgetChangingRanges),
   // and whether they were hashed yet.
@@ -2021,6 +2030,7 @@ struct CachedStream {
   u32 volatile_seen = 0;
   u8 volatile_changes = 0;
 };
+static_assert(offsetof(CachedStream, proven_flush) + sizeof(uint64_t) <= 64, "the hit's fields on line 0");
 using StreamCache = std::unordered_map<StreamKey, CachedStream, StreamKeyHash>;
 StreamCache g_stream_cache;
 EntryMemo<StreamCache, StreamKeyHash, 14> g_stream_memo;  // banjo-nx: 16,384 slots (2026-10-23; 4,096 before)
@@ -7884,21 +7894,24 @@ struct IndexKeyHash {
     return size_t(h);
   }
 };
-struct CachedIndices {
+// pgr4-nx (2026-12-08): line 0 as CachedStream's (what a mesh object's hit and its interval proof read).
+struct alignas(64) CachedIndices {
+  PoolSpan copy;
+  u32 bytes = 0;
+  uint64_t last_used = 0;               // g_stream_cache_frame
+  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t whole_seen = UINT64_MAX;  // banjo-nx (2026-10-26, stage 2): as CachedStream's
   uint64_t hash = 0;
   u32 stable = 0;  // frames in a row the range hashed the same
   u32 drops = 0;   // copies dropped because the guest range changed
   bool dynamic = false;
-  PoolSpan copy;
-  u32 bytes = 0, index_count = 0, lo = 0, max_index = 0;
+  u32 index_count = 0, lo = 0, max_index = 0;
   bool wide = false;
   bool whole = false;  // blur-nx (2026-11-18, #36): a whole buffer's entry (WholeIndexCopy), as CachedStream's
-  uint64_t last_used = 0;               // g_stream_cache_frame
   uint64_t checked_frame = UINT64_MAX;  // frame the range was last hashed or checked in
-  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
 };
+static_assert(offsetof(CachedIndices, proven_flush) + sizeof(uint64_t) <= 64, "the hit's fields on line 0");
 using IndexCache = std::unordered_map<IndexKey, CachedIndices, IndexKeyHash>;
 IndexCache g_index_cache;
 EntryMemo<IndexCache, IndexKeyHash, 14> g_index_memo;  // banjo-nx: 16,384 slots (2026-10-23; 2,048 before)
@@ -10361,15 +10374,85 @@ static void FillMissingInputDefaults(void *cpu) {
   std::memcpy(cpu, values, sizeof(values));
 }
 
+// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_chunk_vertex_streams, A/B 527): A/B 38's rule for the vertex streams. A
+// base-vertex draw's whole copies were each bound at their own start: another binding at nearly every draw (each mesh its
+// own copy; the e28 op census: SetVertexBuffers ~1 a draw). Now each stream is bound at its copy's pool chunk, at the
+// copy's phase of its stride (its offset mod the stride: the chunk's copies are 256-byte aligned, so a few phases a
+// stride), and the copy's place in vertices is added to the draw's base vertex: the draws of every copy in a chunk with
+// the same stride and phase keep one binding. Only for a draw whose used streams all have copies, none at stride 0, and
+// whose copies' places in vertices are the same (one base vertex for all). The same vertices read: the chunk + phase +
+// (place + base + i) x stride is the copy + (base + i) x stride. Exact.
+// Off by default: console e58 (74 cycles) +0.5 % a draw, -0.3 fps (within the noise); it took only ~28k draws a 10 s
+// (~4 %): most base-vertex draws have streams whose copies' places differ.
+REXCVAR_DEFINE_BOOL(pgr4_chunk_vertex_streams, false, "PGR4/Enhancements",
+                    "Renut's renderer: a base-vertex draw's whole vertex copies bound at their pool chunk (at the copy's "
+                    "phase of its stride) with the copy's place added to the base vertex, so draws of copies in one "
+                    "chunk keep one binding. Exact. In-run A/B 527")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool ChunkStreamsOn() {
+  static const bool on = REXCVAR_GET(pgr4_chunk_vertex_streams);
+  return on && banjo::renut_gpu::g_ab_off_plain != 527;
+}
+uint64_t g_chunk_stream_draws = 0;  // the 10 s line's
+// (A/B 527) why a base-vertex draw was not bound by its chunk: [0] a stream without a copy or at stride 0, [1] the
+// streams' places in vertices differ, [2] the place past 2^30; and [3] the draws looked at, [4] their used streams.
+uint64_t g_chunk_stream_why[5];
 bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies[kMaxVertexStreams], u32 base,
-                      u32 zero_stride_mask) {
+                      u32 zero_stride_mask, int32_t *vertex_offset = nullptr) {
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
+  // pgr4-nx (A/B 527): the copies' common place in vertices, or -1 (each copy bound at its own start, as before).
+  int64_t place = -1;
+  if (vertex_offset) {
+    *vertex_offset = 0;
+    if (base == 0 && ChunkStreamsOn()) {
+      bool ok = true;
+      u32 why = 3;
+      ++g_chunk_stream_why[3];
+      for (u32 left = layout.used_mask; left && ok; left &= left - 1) {
+        const u32 stream = u32(std::countr_zero(left));
+        const HostVertexStream &hs = layout.streams[stream];
+        if (!hs.used)
+          continue;
+        ++g_chunk_stream_why[4];
+        const CachedStream *c = copies[stream];
+        if (!c || !c->copy || ((zero_stride_mask >> stream) & 1) || hs.host_stride == 0) {
+          ok = false;
+          why = 0;
+          break;
+        }
+        const int64_t q = int64_t(c->copy.offset / hs.host_stride);
+        if (place < 0) {
+          place = q;
+        } else if (q != place) {
+          ok = false;
+          why = 1;
+        }
+      }
+      if (ok && place >= (int64_t(1) << 30)) {
+        ok = false;
+        why = 2;
+      }
+      if (!ok) {
+        place = -1;
+        ++g_chunk_stream_why[why];
+      }
+    }
+  }
   for (u32 left = layout.used_mask; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
     if (!hs.used)
       continue;
+    if (place >= 0) {
+      const CachedStream &c = *copies[stream];
+      const uint64_t phase = c.copy.offset - uint64_t(place) * hs.host_stride;
+      const plume::RenderVertexBufferView view(plume::RenderBufferReference(c.copy.buffer, phase),
+                                               u32(g_copy_pool.ChunkBytes(c.copy.chunk) - phase));
+      const plume::RenderInputSlot slot(stream, hs.host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
+      BindHashed(cmd, view, slot);
+      continue;
+    }
     if (SparseStreamsOn()) {
       // deadpool-nx (deadpool_whole_sparse_streams): a stream WholeGeometryTry left without a copy is zeros at stride 0
       // (as BindStreams' unfilled buffer), a stride-0 one its single vertex at stride 0 (BindStreams' 'constant').
@@ -10409,6 +10492,10 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
   const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
   const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
   SetVertexBuffer(cmd, zero_view, zero_slot);
+  if (place >= 0) {
+    *vertex_offset = int32_t(place);
+    ++g_chunk_stream_draws;
+  }
   return true;
 }
 
@@ -14647,6 +14734,9 @@ void SasrtKickCopiesFrame() {
   g_kick_late_streams = g_kick_late_fetch = 0;
 }
 
+namespace {
+bool SteadyCensusOn();
+}
 void FlushVertexFillsLocked() {
   ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
   banjo::renut_gpu::CountKick();
@@ -14704,12 +14794,24 @@ void FlushVertexFillsLocked() {
     }
     if (::renut::gpu::host_batch::CensusOn())  // blur-nx (2026-11-18, the census's #12): the range fills at the kick
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kConvertRangeBytes, uint64_t(f.count) * f.host_stride);
+    // pgr4-nx (2026-12-08, the census, to size a GPU form of these conversions): their time and bytes at the kick, and
+    // the stream cache's tracking after them.
+    const bool convert_census = SteadyCensusOn();
+    const uint64_t convert_t0 = convert_census ? CardTicks() : 0;
     ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, f.guest, f.stride,
                     f.count, f.endian, f.host);
+    const uint64_t convert_t1 = convert_census ? CardTicks() : 0;
     if (f.cacheable)
       TrackConvertedStream(f);
     else if (redeem && f.stride)
       RedeemQuietStream(f);
+    if (convert_census) [[unlikely]] {
+      ++g_kick_convert_census[0];
+      g_kick_convert_census[1] += uint64_t(f.count) * f.stride;
+      g_kick_convert_census[2] += uint64_t(f.count) * f.host_stride;
+      g_kick_convert_census[3] += convert_t1 - convert_t0;
+      g_kick_convert_census[4] += CardTicks() - convert_t1;
+    }
   }
   g_stream_fills.clear();
   g_fill_elements.clear();
@@ -14791,6 +14893,30 @@ void FlushVertexFillsLocked() {
                   double(top[i].second.bytes) / 1048576.0, top[i].second.vs);
       g_fetch_census.clear();
       g_fetch_census_kicks = g_fetch_census_kicks_all = 0;
+    }
+  }
+  if (SteadyCensusOn()) [[unlikely]] {
+    // pgr4-nx (2026-12-08, the census): the big copies' pages whose store cards show a write since they were last read
+    // (the cards only read: none is cleared here), to size a copy of only what was written.
+    if (u8 *cards = StoreCards()) {
+      for (const PendingCopy &c : g_copy_fills) {
+        if (c.size <= kFetchCacheMaxBytes)
+          continue;
+        const u32 offset = PhysicalOf(c.src);
+        if (offset == UINT32_MAX)
+          continue;
+        const u32 first = offset >> 12, last = u32((uint64_t(offset) + c.size - 1) >> 12);
+        u32 written = 0;
+        for (u32 page = first; page <= last && page < 0x20000u; ++page) {
+          const bool w = !cards[0xA0000u + page] || !cards[0xC0000u + page] ||
+                         (page && !cards[0xE0000u + page - 1]) || (page < 0x1000u && !cards[0x7F000u + page]);
+          written += w;
+        }
+        ++g_kick_written_census[0];
+        g_kick_written_census[1] += last - first + 1;
+        g_kick_written_census[2] += written;
+        g_kick_written_census[3] += c.size;
+      }
     }
   }
   g_copy_fills.clear();
@@ -18046,8 +18172,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // constant empty streams (one call with the runtime value left LTO no specialised copy of BindStreams for the fast
   // path: one 14 KB copy at every draw).
   uint64_t steady_sub_t14 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: streams
+  int32_t whole_place = 0;  // pgr4-nx (A/B 527): the copies' place in vertices, added to the base vertex
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, base_draw ? 0u : geometry.whole_base,
-                                geometry.zero_stride_mask)
+                                geometry.zero_stride_mask, base_draw ? &whole_place : nullptr)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, export_gpu_streams, nullptr)
                              : !BindStreams(device, call, *vs, shader_strides, declaration->layout,
@@ -18121,10 +18248,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     SetIndexBuffer(cmd, index_view);
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
     cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, first_index,
-                              base_draw ? int32_t(geometry.whole_base) : 0, 0);
+                              base_draw ? int32_t(geometry.whole_base) + whole_place : 0, 0);
   } else {
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
-    cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, base_draw ? geometry.whole_base : 0u, 0);
+    cmd->drawInstanced(geometry.vertex_count, geometry.instance_count,
+                       base_draw ? geometry.whole_base + u32(whole_place) : 0u, 0);
   }
   if (steady_on) [[unlikely]]
     steady_sub[15] += SteadyTicks() - steady_sub_t15;
@@ -18292,6 +18420,21 @@ std::string SteadyCaseReport(const SteadyCensus &c, double per_us) {
       cp[k] = std::exchange(g_fetch_census_copies[k], 0);
     const double n = double(cp[7]);
     const auto us = [&](u32 k) { return n ? double(pt[k]) / per_us / n : 0.0; };
+    {
+      uint64_t kw[4];
+      for (u32 k = 0; k < 4; ++k)
+        kw[k] = std::exchange(g_kick_written_census[k], 0);
+      uint64_t kc[5];
+      for (u32 k = 0; k < 5; ++k)
+        kc[k] = std::exchange(g_kick_convert_census[k], 0);
+      out += fmt::format("; the kicks' range conversions {} ({:.1f} MB guest, {:.1f} MB host; {:.1f} ms converting, "
+                         "{:.1f} ms tracking)",
+                         kc[0], double(kc[1]) / 1048576.0, double(kc[2]) / 1048576.0, double(kc[3]) / per_us / 1000.0,
+                         double(kc[4]) / per_us / 1000.0);
+      out += fmt::format("; the kicks' big fetch copies {} ({:.1f} MB, {} pages, {} of them written since last read: "
+                         "{:.1f} %)",
+                         kw[0], double(kw[3]) / 1048576.0, kw[1], kw[2], kw[1] ? 100.0 * double(kw[2]) / double(kw[1]) : 0.0);
+    }
     out += fmt::format("; fetch data uploads {} (us a call: gathered {:.2f}, contained lookups {:.2f}, fetch cache "
                        "{:.2f}, copies' table {:.2f}, allocation {:.2f}, placed {:.2f}); copies {}: contained first {}, "
                        "fetch cache {}, held {}, contained after the table {}, queued {} ({:.1f} MB)",
@@ -23188,6 +23331,8 @@ std::string WholeBuffersReport() {
                      "EDRAM stencil colour notes by the kept entry {} (A/B 524); "
                      "fetch ranges read in their family's kept copy {} ({} widest noted; A/B 525); "
                      "kick copies made off the render thread {} jobs, {:.1f} MB ({} taken over; A/B 526); "
+                     "whole draws bound by their copies' chunk {} (A/B 527; of {} looked at, {} streams; not: {} a "
+                     "stream without a copy or at stride 0, {} places differ, {} too far); "
                      "texture slots kept at a "
                      "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ)",
                      std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
@@ -23204,6 +23349,9 @@ std::string WholeBuffersReport() {
                      std::exchange(g_kick_copies_off_jobs, 0),
                      double(std::exchange(g_kick_copies_off_bytes, 0)) / 1048576.0,
                      render_thread::KickCopiesTakenOver(),
+                     std::exchange(g_chunk_stream_draws, 0), std::exchange(g_chunk_stream_why[3], 0),
+                     std::exchange(g_chunk_stream_why[4], 0), std::exchange(g_chunk_stream_why[0], 0),
+                     std::exchange(g_chunk_stream_why[1], 0), std::exchange(g_chunk_stream_why[2], 0),
                      std::exchange(g_tex_slots_kept, 0),
                      std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ) +
          SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
