@@ -15,3 +15,8 @@
 82912960 XAudio's ramped channel mix (hand native n_82912960)
 826A4B88 XMemCpy (hand native n_826A4B88)
 82818178 the mixer's int16 to float (hand native n_82818178)
+# pgr4-nx (2026-12-08, round 3): the new audio natives of hand.txt, a copy and hook each (sub_82816A40 and
+# sub_82805FC0 were on the bulk list; sub_828057D0, reached through a virtual call, had no copy).
+82816A40 a stream buffer's 1 KB copies out and 5 KB clear (hand native n_82816A40)
+82805FC0 a voice's play position step (hand native n_82805FC0)
+828057D0 a voice's pitch clamp (hand native n_828057D0)

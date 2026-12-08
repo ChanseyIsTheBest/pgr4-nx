@@ -135,7 +135,11 @@ enum : uint32_t {
   kP4RampMix = 55,    // XAudio's ramped channel mix (banjo-nx's native of the same routine)
   kP4XMemCpy = 56,    // XMCORE's XMemCpy
   kP4Pcm16 = 57,      // int16 PCM to float (blur-nx's native of the same routine)
-  kNatives = 58
+  // pgr4-nx (2026-12-08, round 3 of the audio natives): app/src/cpu/hot/pgr4_hand_audio3.h.
+  kP4Clear5K = 58,    // a stream buffer's 1 KB copies out and its 5 KB clear
+  kP4VoicePos = 59,   // a voice's play position step
+  kP4PitchClamp = 60, // a voice's pitch clamp
+  kNatives = 61
 };
 extern uint8_t g_state[kNatives];
 uint8_t Init(uint32_t which);
@@ -5050,6 +5054,8 @@ template <class S>
 // pgr4-nx (2026-12-08, round 2): XAudio's reverb.
 #include "cpu/hot/pgr4_hand_reverb.h"
 #include "cpu/hot/pgr4_hand_audio2.h"
+// pgr4-nx (2026-12-08, round 3).
+#include "cpu/hot/pgr4_hand_audio3.h"
 
 // PGR4_NATIVES_NEXT
 

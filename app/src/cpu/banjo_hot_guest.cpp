@@ -405,6 +405,16 @@ REXCVAR_DEFINE_BOOL(pgr4_hand_xmemcpy, true, "PGR4/Enhancements",
 REXCVAR_DEFINE_BOOL(pgr4_hand_pcm16, true, "PGR4/Enhancements",
                     "Hand-written native of the mixer's int16 to float conversion (blur-nx's native of the same routine)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr4-nx (2026-12-08, round 3 of the audio natives; the code names no address here, see cpu/hot).
+REXCVAR_DEFINE_BOOL(pgr4_hand_clear_5k, true, "PGR4/Enhancements",
+                    "Hand-written native of the mixer's stream buffer move: its 1 KB copies out and its 5 KB clear")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_voice_pos, true, "PGR4/Enhancements",
+                    "Hand-written native of the mixer's voice play position step")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_hand_pitch_clamp, true, "PGR4/Enhancements",
+                    "Hand-written native of the mixer's voice pitch clamp")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(pgr4_hand_word_copy, true, "PGR4/Enhancements",
                     "Hand-written native of the small C runtime memcpy (Blur's native of the same routine)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -456,7 +466,9 @@ constexpr const char* kNames[kNatives] = {"memcpy", "memset", "constant writers"
                                           // pgr4-nx (2026-12-08): the audio threads' natives
                                           "audio biquad", "channel block clear", "channel gain ramp", "XAudio submix upmix", "channel block check", "finite test",
                                           // pgr4-nx (2026-12-08): round 2
-                                          "XAudio reverb", "XAudio ramped mix", "XMemCpy", "int16 to float"};
+                                          "XAudio reverb", "XAudio ramped mix", "XMemCpy", "int16 to float",
+                                          // pgr4-nx (2026-12-08): round 3
+                                          "stream buffer move", "voice position step", "voice pitch clamp"};
 constexpr const char* kKeys[kNatives] = {"banjo_hand_memcpy", "banjo_hand_memset", "banjo_hand_constants",
                                          "banjo_hand_state_flush", "banjo_hand_audio_filter",
                                          "banjo_hand_xaudio_mix", "katamari_hand_matrix_copy",
@@ -471,7 +483,8 @@ constexpr const char* kKeys[kNatives] = {"banjo_hand_memcpy", "banjo_hand_memset
                                          "pgr4_hand_constraints", "pgr4_hand_vector_madd_1k", "pgr4_hand_constants",
                                          "pgr4_hand_transpose", "pgr4_hand_audio_filter", "pgr4_hand_tree_next", "pgr4_hand_matrix_convert", "pgr4_hand_sampler", "pgr4_hand_memset", "pgr4_hand_project", "pgr4_hand_frustum_build", "pgr4_hand_word_copy",
                                          "pgr4_hand_biquad", "pgr4_hand_zero_kblocks", "pgr4_hand_gain_ramp", "pgr4_hand_xaudio_upmix", "pgr4_hand_block_check", "pgr4_hand_finite",
-                                         "pgr4_hand_reverb", "pgr4_hand_ramp_mix", "pgr4_hand_xmemcpy", "pgr4_hand_pcm16"};
+                                         "pgr4_hand_reverb", "pgr4_hand_ramp_mix", "pgr4_hand_xmemcpy", "pgr4_hand_pcm16",
+                                         "pgr4_hand_clear_5k", "pgr4_hand_voice_pos", "pgr4_hand_pitch_clamp"};
 bool Own(uint32_t which) {
   return which == kMemcpy           ? bool(REXCVAR_GET(banjo_hand_memcpy))
          : which == kMemset         ? bool(REXCVAR_GET(banjo_hand_memset))
@@ -530,6 +543,9 @@ bool Own(uint32_t which) {
          : which == kP4RampMix     ? bool(REXCVAR_GET(pgr4_hand_ramp_mix))
          : which == kP4XMemCpy     ? bool(REXCVAR_GET(pgr4_hand_xmemcpy))
          : which == kP4Pcm16       ? bool(REXCVAR_GET(pgr4_hand_pcm16))
+         : which == kP4Clear5K     ? bool(REXCVAR_GET(pgr4_hand_clear_5k))
+         : which == kP4VoicePos    ? bool(REXCVAR_GET(pgr4_hand_voice_pos))
+         : which == kP4PitchClamp  ? bool(REXCVAR_GET(pgr4_hand_pitch_clamp))
                                     : bool(REXCVAR_GET(katamari_hand_vec4_update));
 }
 // banjo_hot_count: calls by size, bucket 0 = size 0, bucket k = sizes [2^(k-1), 2^k).
