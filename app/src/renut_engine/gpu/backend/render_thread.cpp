@@ -357,6 +357,49 @@ inline bool RingReadyHint(uint64_t pos) {
 inline bool RingReadySc(uint64_t pos) {
   return g_ring[pos & (kRingSlots - 1)].seq.load(std::memory_order_seq_cst) == pos + 1;
 }
+
+// ---------------------------------------------------------------------------
+// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_ring_draw_runs, A/B 530): the drawing thread's plain draws in runs of up to
+// kRingRunDraws in one render ring slot, the render thread running them as one item. Each item cost the render thread
+// its slot's line from the game thread's core, its readiness tests, the next slot's prefetch and its sequence's store
+// (RunRing ~3.5 % of the render thread in run e54, its hottest lines on those), and the game thread a claim and a publish
+// each. A run's slot is claimed at its first draw (its place in the order is that draw's), and the draws go into a run
+// buffer beside the ring (one per slot), each counted into the run's state word by a compare-and-swap. A run is closed
+// by one compare-and-swap, and whoever closes it publishes its slot: the drawing thread when it is full or before any
+// other push of its own; any other thread before it pushes (so that nothing it pushes is overtaken by a later draw of
+// the run); the render thread as soon as it has caught up with it (it never waits on an open run). A draw whose count
+// lost to a close goes into a new run. The same items in the same order.
+// ---------------------------------------------------------------------------
+REXCVAR_DEFINE_BOOL(pgr4_ring_draw_runs, true, "PGR4/Enhancements",
+                    "Renut's renderer: the drawing thread's draws go to the render ring in runs of up to six a slot, "
+                    "run as one item by the render thread (claimed at the run's first draw: the same order). In-run "
+                    "A/B 530")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr uint32_t kRingRunDraws = 6;
+constexpr uint64_t kRunClosed = 1u << 7, kRunCount = 0x7Fu;
+struct alignas(64) RingDrawRun {
+  std::atomic<uint64_t> state{0};  // (position + 1) << 8 | closed (bit 7) | the draws counted (bits 0-6)
+  void (*fn)(void *) = nullptr;
+  struct {
+    void *arg;
+    const void *prefetch1;
+  } draw[kRingRunDraws] = {};
+};
+static_assert(sizeof(RingDrawRun) == 128, "a ring draw run is two lines");
+RingDrawRun *g_ring_runs = nullptr;          // one a ring slot (made by Start with the ring), or null: off
+std::atomic<uint64_t> g_open_run{0};         // the drawing thread's open run's position + 1, 0: none
+std::atomic<uintptr_t> g_ring_run_owner{0};  // the drawing thread (the first to push a plain draw)
+thread_local bool t_ring_run_owner = false;  // (off the Switch)
+uint64_t g_run_open_pos = UINT64_MAX;        // the drawing thread's own: its open run's position, UINT64_MAX: none
+uint32_t g_run_open_count = 0;
+// The 10 s line's: runs published, their draws, and who closed them (full, the drawing thread before another push of
+// its own, another thread before its push, the render thread having caught up).
+std::atomic<uint64_t> g_ring_runs_done{0}, g_ring_run_draws{0}, g_ring_run_closes[4];
+inline bool RingDrawRunsOn() {
+  static const bool on = REXCVAR_GET(pgr4_ring_draw_runs);
+  return on && banjo::renut_gpu::g_ab_off_plain != 530;
+}
+bool CloseRingRun(uint64_t pos, int who, bool wake);  // below
 std::once_flag g_start_once;
 // bangaio-nx (2026-10-29, v6): set once Start's call_once has run (relaxed: Push then takes g_mutex, under which Start
 // set g_running). Push checks it first: std::call_once was a pthread_once call at every queued draw on the game thread
@@ -445,6 +488,9 @@ void RunRing() {
   static const int spin_us = REXCVAR_GET(banjo_renut_ring_spin_us);
   uint64_t pos = g_dequeue.load(std::memory_order_relaxed);
   for (;;) {
+    // pgr4-nx (A/B 530): caught up with the drawing thread's open run: closed and taken now.
+    if (g_ring_runs && !RingReady(pos))
+      CloseRingRun(pos, 3, false);
     if (spin_us > 0 && !RingReady(pos)) {
       const Clock::time_point until = Clock::now() + std::chrono::microseconds(spin_us);
       while (!RingReady(pos) && Clock::now() < until) {
@@ -462,6 +508,8 @@ void RunRing() {
         const int64_t slice_ns = WakeBatch() > 1 ? 2'000'000 : 100'000'000;
         for (;;) {
           const uint32_t word = g_wake_word.load(std::memory_order_seq_cst);
+          if (g_ring_runs)
+            CloseRingRun(pos, 3, false);  // pgr4-nx (A/B 530): a run opened since the last look
           if (RingReadySc(pos) || g_stop_flag.load(std::memory_order_acquire))
             break;
 #if defined(__SWITCH__)
@@ -475,10 +523,14 @@ void RunRing() {
       } else if (!RingReadySc(pos)) {
         std::unique_lock lock(g_mutex);
         g_render_waiting = true;
-        if (WakeBatch() > 1) {
+        if (WakeBatch() > 1 || g_ring_runs) {
           // banjo-nx (from sa2-nx) (banjo_renut_wake_batch): draws queued without a wake are taken within 2 ms at the latest.
-          while (!RingReady(pos) && !g_stopping)
+          // pgr4-nx (A/B 530): and a run opened since the last look closed (no wake: its sequence alone).
+          while (!RingReady(pos) && !g_stopping) {
             g_work_cv.wait_for(lock, std::chrono::milliseconds(2));
+            if (g_ring_runs)
+              CloseRingRun(pos, 3, false);
+          }
         } else {
           g_work_cv.wait(lock, [pos] { return RingReady(pos) || g_stopping; });
         }
@@ -691,6 +743,8 @@ void Start() {
       g_ring = new RingSlot[kRingSlots];
       for (uint64_t i = 0; i < kRingSlots; ++i)
         g_ring[i].seq.store(i, std::memory_order_relaxed);
+      if (REXCVAR_GET(pgr4_ring_draw_runs))
+        g_ring_runs = new RingDrawRun[kRingSlots];  // pgr4-nx (A/B 530)
       StartSubmitWorker();  // ssasr-nx (2026-11-27, the thread batch T1): before anything is accepted
       g_accepting.store(true, std::memory_order_release);
     }
@@ -957,12 +1011,11 @@ template <typename Fill>
     WakeSubmit();
 }
 
-template <typename Fill>
-[[gnu::hot]] bool PushRingWith(Fill &&fill, bool draw) {
-  // ssasr-nx (2026-11-27, the thread batch T1): the submit ring first, while it is on (the worker pushes here itself).
-  if (SubmitRouted())
-    return SubmitPushWith(fill, draw, nullptr);
-  uint64_t pos = g_enqueue.load(std::memory_order_relaxed);
+// pgr4-nx (2026-12-08, A/B 530): PushRingWith's claim and publish apart (the same code), so that a draw run's slot can
+// be claimed at its first draw and published when it is closed.
+// A slot claimed for position 'pos' (not yet published), or null: the ring full and this the render thread.
+[[gnu::hot]] RingSlot *ClaimRingSlot(uint64_t &pos) {
+  pos = g_enqueue.load(std::memory_order_relaxed);
   RingSlot *slot;
   for (;;) {
     slot = &g_ring[pos & (kRingSlots - 1)];
@@ -978,7 +1031,7 @@ template <typename Fill>
         if (!logged.exchange(true))
           RGPU_WARN("Render thread queue full ({} items): the render thread's own item ran at once "
                     "(dishonored_renut_lockfree_queue)", kRingSlots);
-        return false;
+        return nullptr;
       }
       if (g_waiting.load(std::memory_order_seq_cst)) {  // (a signal is a kernel call on the Switch: only to a sleeper)
         if (AddressWakeOn()) {
@@ -1004,7 +1057,10 @@ template <typename Fill>
   // publish, which waits for the fill's stores, the second line's a miss on the line the render thread wrote last.
   if (sizeof(RingSlot) > 64 && ::ssasr::host50::On(::ssasr::host50::N(5)))  // (L123: a slot is one line now)
     __builtin_prefetch(reinterpret_cast<const char *>(&g_ring[(pos + kRingAhead) & (kRingSlots - 1)]) + 64, 1);
-  fill(slot->item);
+  return slot;
+}
+// The slot at 'pos', filled, published, and the render thread woken as a push wakes it.
+[[gnu::hot]] void PublishRingSlot(RingSlot *slot, uint64_t pos, bool draw) {
   // Published, then g_waiting read: a sequentially consistent store and load (stlr, ldar: no dmb), RunRing's order.
   // ssasr-nx (2026-11-27, batch 5 N20): on AArch64 the publish as a store barrier and a plain store (dmb ishst; str):
   // the console's A57 holds every load after an stlr until the stores before it have drained (5E: 37 samples on the
@@ -1077,6 +1133,142 @@ template <typename Fill>
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kWakeTicks, ::renut::gpu::host_batch::Ticks() - t0);
     }
   }
+}
+
+// pgr4-nx (2026-12-08, A/B 530): see pgr4_ring_draw_runs.
+inline bool RingRunOwnerIsMe() {
+#if defined(__SWITCH__) && defined(__aarch64__)
+  return g_ring_run_owner.load(std::memory_order_relaxed) == ThreadRegion();
+#else
+  return t_ring_run_owner;
+#endif
+}
+// A run's draws, run as one item (the first one's lines were asked for by PrefetchItem; each next one's here).
+void RunRingDraws(void *arg) {
+  const RingDrawRun &run = *static_cast<const RingDrawRun *>(arg);
+  const uint32_t n = uint32_t(run.state.load(std::memory_order_relaxed) & kRunCount);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (i + 1 < n) {
+      if (const auto *a = static_cast<const char *>(run.draw[i + 1].arg)) {
+        __builtin_prefetch(a);
+        __builtin_prefetch(a + 64);
+        __builtin_prefetch(a + 128);
+      }
+      if (const auto *b = static_cast<const char *>(run.draw[i + 1].prefetch1)) {
+        __builtin_prefetch(b);
+        __builtin_prefetch(b + 64);
+        __builtin_prefetch(b + 128);
+        __builtin_prefetch(b + 192);
+      }
+    }
+    run.fn(run.draw[i].arg);
+  }
+}
+void RunRingNothing(void *) {}  // a run closed before its first draw was counted
+// The closed run at 'pos' (its 'count' draws) into its slot, published: as a push (with its wake) or, by the render
+// thread, the sequence alone (it takes it next; a wake would be its own, under g_mutex in the sleeping path).
+void PublishRingRun(uint64_t pos, uint32_t count, bool wake) {
+  RingSlot *slot = &g_ring[pos & (kRingSlots - 1)];
+  RingDrawRun &run = g_ring_runs[pos & (kRingSlots - 1)];
+  Item &item = slot->item;
+  item.locked = true;
+  item.prefetch1_lines = 0;
+  item.plain = count ? &RunRingDraws : &RunRingNothing;
+  item.arg = &run;
+  item.prefetch[0] = count ? run.draw[0].arg : nullptr;
+  item.prefetch[1] = count ? run.draw[0].prefetch1 : nullptr;
+  g_ring_runs_done.fetch_add(1, std::memory_order_relaxed);
+  g_ring_run_draws.fetch_add(count, std::memory_order_relaxed);
+  if (wake)
+    PublishRingSlot(slot, pos, true);
+  else
+    slot->seq.store(pos + 1, std::memory_order_release);
+}
+// The run at 'pos' closed and published by this thread, if it is open (false: not a run's slot, or closed already).
+bool CloseRingRun(uint64_t pos, int who, bool wake) {
+  RingDrawRun &run = g_ring_runs[pos & (kRingSlots - 1)];
+  uint64_t s = run.state.load(std::memory_order_acquire);
+  for (;;) {
+    if ((s >> 8) != pos + 1 || (s & kRunClosed))
+      return false;
+    if (run.state.compare_exchange_weak(s, s | kRunClosed, std::memory_order_acq_rel, std::memory_order_acquire))
+      break;
+  }
+  uint64_t open = pos + 1;
+  g_open_run.compare_exchange_strong(open, 0, std::memory_order_acq_rel);
+  g_ring_run_closes[who].fetch_add(1, std::memory_order_relaxed);
+  PublishRingRun(pos, uint32_t(s & kRunCount), wake);
+  return true;
+}
+// Before any push to the render ring: the drawing thread's open run closed and published first, so that nothing pushed
+// now is overtaken by a draw the run takes later.
+[[gnu::always_inline]] inline void CloseOpenRunBeforePush() {
+  if (!g_ring_runs) [[likely]]
+    return;
+  if (const uint64_t open = g_open_run.load(std::memory_order_acquire))
+    CloseRingRun(open - 1, RingRunOwnerIsMe() ? 1 : 2, true);
+}
+// The drawing thread's draw into its run (a new one claimed when none is open): false when this thread is not the
+// drawing thread or no slot could be claimed (the caller pushes the draw as before).
+bool RingRunAppend(void (*fn)(void *), void *arg, const void *prefetch1) {
+  if (!RingRunOwnerIsMe()) {
+    uintptr_t none = 0;
+#if defined(__SWITCH__) && defined(__aarch64__)
+    if (!g_ring_run_owner.compare_exchange_strong(none, ThreadRegion(), std::memory_order_relaxed))
+      return false;
+#else
+    if (!g_ring_run_owner.compare_exchange_strong(none, 1, std::memory_order_relaxed))
+      return false;
+    t_ring_run_owner = true;
+#endif
+  }
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (g_run_open_pos == UINT64_MAX) {
+      uint64_t pos;
+      RingSlot *slot = ClaimRingSlot(pos);
+      if (!slot)
+        return false;
+      RingDrawRun &fresh = g_ring_runs[pos & (kRingSlots - 1)];
+      fresh.fn = fn;
+      fresh.state.store((pos + 1) << 8, std::memory_order_release);
+      g_open_run.store(pos + 1, std::memory_order_release);
+      g_run_open_pos = pos;
+      g_run_open_count = 0;
+    }
+    RingDrawRun &run = g_ring_runs[g_run_open_pos & (kRingSlots - 1)];
+    if (run.fn != fn) {
+      CloseRingRun(g_run_open_pos, 1, true);
+      g_run_open_pos = UINT64_MAX;
+      continue;
+    }
+    const uint32_t k = g_run_open_count;
+    run.draw[k].arg = arg;
+    run.draw[k].prefetch1 = prefetch1;
+    uint64_t expect = ((g_run_open_pos + 1) << 8) | k;
+    if (run.state.compare_exchange_strong(expect, expect + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+      if (++g_run_open_count == kRingRunDraws) {
+        CloseRingRun(g_run_open_pos, 0, true);
+        g_run_open_pos = UINT64_MAX;
+      }
+      return true;
+    }
+    g_run_open_pos = UINT64_MAX;  // closed by another thread or the render thread: a new run
+  }
+  return false;
+}
+
+template <typename Fill>
+[[gnu::hot]] bool PushRingWith(Fill &&fill, bool draw) {
+  // ssasr-nx (2026-11-27, the thread batch T1): the submit ring first, while it is on (the worker pushes here itself).
+  if (SubmitRouted())
+    return SubmitPushWith(fill, draw, nullptr);
+  CloseOpenRunBeforePush();  // pgr4-nx (A/B 530)
+  uint64_t pos;
+  RingSlot *const slot = ClaimRingSlot(pos);
+  if (!slot)
+    return false;
+  fill(slot->item);
+  PublishRingSlot(slot, pos, draw);
   return true;
 }
 
@@ -1383,6 +1575,10 @@ void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function
   BeforePush();
   if (!g_started.load(std::memory_order_acquire)) [[unlikely]]
     Start();
+  // pgr4-nx (2026-12-08, A/B 530): into the drawing thread's run (prefetch0 is the capture: 'arg').
+  if (g_ring_runs && prefetch0 == arg && g_accepting.load(std::memory_order_acquire) && !SubmitRouted() &&
+      RingDrawRunsOn() && RingRunAppend(fn, arg, prefetch1))
+    return;
   if (h50::On(h50::H(12)) && g_accepting.load(std::memory_order_acquire)) {
     // ssasr-nx (2026-11-27, batch 5 H12): straight into the slot (its std::function is empty: the render thread
     // empties it after running a std::function item, and a plain one never fills it).
@@ -1696,11 +1892,23 @@ std::string LateInputReport() {
                                           "the game threads waited for it {} times, {:.1f} ms in all (A/B 518)",
                                           runs ? double(sum) / double(runs) : 0.0, most, runs, waits,
                                           double(wait_us) / 1000.0);
+  // pgr4-nx (2026-12-08, A/B 530): the ring's draw runs.
+  std::string runs_line;
+  if (g_ring_runs) {
+    const uint64_t done = g_ring_runs_done.exchange(0, std::memory_order_relaxed),
+                   draws = g_ring_run_draws.exchange(0, std::memory_order_relaxed);
+    uint64_t by[4];
+    for (int i = 0; i < 4; ++i)
+      by[i] = g_ring_run_closes[i].exchange(0, std::memory_order_relaxed);
+    runs_line = fmt::format("; ring draw runs (A/B 530): {} runs of {} draws ({:.2f} a run), closed full {}, by the "
+                            "drawing thread before a push {}, by another thread {}, by the render thread {}",
+                            done, draws, done ? double(draws) / double(done) : 0.0, by[0], by[1], by[2], by[3]);
+  }
   return (frames ? fmt::format("late input: the first controller read of a frame delayed {:.1f} ms on average ({} "
                                "frames)",
                                double(total) / 1000.0 / double(frames), frames)
                  : std::string("late input: no delay")) +
-         backlog;
+         backlog + runs_line;
 }
 
 uint64_t QueueFrame(std::function<void()> work) {

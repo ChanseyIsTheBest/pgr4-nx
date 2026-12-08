@@ -6917,6 +6917,16 @@ void VerifyFetchOnlyAnswer(const TextureFetch &fetch, u32 dim, u32 index, u32 sa
 // slot, whereas the GPU samples whatever the fetch constant describes. Marked stacked, the texture takes the 3D table's
 // stacked path (tfetchStacked), there on deko3d too, with no change to any shader.
 u32 g_fetch_3d_mask = 0;
+// pgr4-nx (2026-12-08, A/B 529): see FastDrawLocked.
+REXCVAR_DEFINE_BOOL(pgr4_fetch3d_mask_kept, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path keeps the shaders' tfetch3D slot mask from the draw before when "
+                    "the shaders and the depth-only answer are the same. Exact. In-run A/B 529")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool Fetch3DKeptOn() {
+  static const bool on = REXCVAR_GET(pgr4_fetch3d_mask_kept);
+  return on && banjo::renut_gpu::g_ab_off_plain != 529;
+}
+uint64_t g_fetch3d_kept_differ = 0;  // (A/B 529) the fast-draw verify's finds
 
 inline u32 Fetch3DMaskOf(const ShaderRecord *vs, const ShaderRecord *ps) {
   if (!banjo::renut_gpu::Fetch3DOn2DOn())
@@ -10656,15 +10666,30 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
 
 // banjo-nx (2026-10-23, render-thread round): the stream cache keys BindStreams will look up for this draw (its strided
 // streams read from guest memory), as it makes them, for prefetching. Returns how many.
+// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_range_source_memo, A/B 528): a range draw's stream sources from the last
+// source of their stream slot when made of the same fetch words, buffer object, stride byte, shader and strides (the A/B
+// 37 / 471 rule, StreamSourceMemo), not from the buffer object's guest header read again for every stream of every
+// range draw (GetStreamSource ~0.8 % of the render thread in run e54). Exact as StreamSourceMemo is.
+REXCVAR_DEFINE_BOOL(pgr4_range_source_memo, true, "PGR4/Enhancements",
+                    "Renut's renderer: a range draw's vertex stream sources from the stream slot's last source when "
+                    "its fetch words, buffer object, stride, shader and strides are the same (as the whole draws' and "
+                    "the bound fetches'). Exact. In-run A/B 528")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool RangeSourceMemoOn() {
+  static const bool on = REXCVAR_GET(pgr4_range_source_memo);
+  return on && banjo::renut_gpu::g_ab_off_plain != 528;
+}
 u32 DrawStreamKeys(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const u32 *shader_strides,
                    const HostVertexLayout &layout, uint64_t layout_hash, const Geometry &g,
                    StreamKey keys[kMaxVertexStreams], StreamSource sources[kMaxVertexStreams]) {
   u32 n = 0;
+  const bool memo = RangeSourceMemoOn();
   for (u32 left = layout.used_mask; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     if (!layout.streams[stream].used)
       continue;
-    const StreamSource src = sources[stream] = GetStreamSource(device, call, vs, shader_strides, stream);
+    const StreamSource src = sources[stream] = memo ? StreamSourceMemo(device, call, vs, shader_strides, stream)
+                                                    : GetStreamSource(device, call, vs, shader_strides, stream);
     if (!src.stride)
       continue;
     const u32 first = g.first_vertex;
@@ -16905,7 +16930,21 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       : pk && depth_only == pk->depth_only
           ? pk->texture_mask
           : (vs->entry ? vs->entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
-  g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);  // kameo-nx (2026-11-03)
+  // pgr4-nx (2026-12-08, pgr4_fetch3d_mask_kept, A/B 529): the shaders' tfetch3D slots kept from the draw before when
+  // the shaders and the depth-only answer are its (the two records' lines were read for them at every draw); checked
+  // under the fast-draw verify.
+  if (shaders_changed || depth_only != f.depth_only || !Fetch3DKeptOn()) {
+    g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);  // kameo-nx (2026-11-03)
+  } else if (verify) [[unlikely]] {
+    if (g_fetch_3d_mask != Fetch3DMaskOf(vs, ps)) {
+      ++g_fetch3d_kept_differ;
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        RGPU_WARN("[renut] pgr4_fetch3d_mask_kept: the kept mask {:08X}, the shaders' {:08X}", g_fetch_3d_mask,
+                  Fetch3DMaskOf(vs, ps));
+      g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);
+    }
+  }
 
   // The texture fetches the draw binds, converted when something they come from changed (storage only: the mask's
   // slots are written).
@@ -23331,6 +23370,7 @@ std::string WholeBuffersReport() {
                      "EDRAM stencil colour notes by the kept entry {} (A/B 524); "
                      "fetch ranges read in their family's kept copy {} ({} widest noted; A/B 525); "
                      "kick copies made off the render thread {} jobs, {:.1f} MB ({} taken over; A/B 526); "
+                     "fetch3D masks kept: verify {} differ (A/B 529); "
                      "whole draws bound by their copies' chunk {} (A/B 527; of {} looked at, {} streams; not: {} a "
                      "stream without a copy or at stride 0, {} places differ, {} too far); "
                      "texture slots kept at a "
@@ -23349,7 +23389,7 @@ std::string WholeBuffersReport() {
                      std::exchange(g_kick_copies_off_jobs, 0),
                      double(std::exchange(g_kick_copies_off_bytes, 0)) / 1048576.0,
                      render_thread::KickCopiesTakenOver(),
-                     std::exchange(g_chunk_stream_draws, 0), std::exchange(g_chunk_stream_why[3], 0),
+                     g_fetch3d_kept_differ, std::exchange(g_chunk_stream_draws, 0), std::exchange(g_chunk_stream_why[3], 0),
                      std::exchange(g_chunk_stream_why[4], 0), std::exchange(g_chunk_stream_why[0], 0),
                      std::exchange(g_chunk_stream_why[1], 0), std::exchange(g_chunk_stream_why[2], 0),
                      std::exchange(g_tex_slots_kept, 0),

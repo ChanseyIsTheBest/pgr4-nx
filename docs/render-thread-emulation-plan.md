@@ -1046,3 +1046,22 @@ emulation (no inlining or layout work: PGO and LTO do that).
   the render thread, not the GPU, passes its fences.
 - **527's census (e59_steady):** 220-250k base-vertex whole draws a 10 s looked at, ~92k bound by their chunk, the
   rest with several streams whose copies' places differ: with ~37 % of them, still no gain: the binds are cheap.
+- **`pgr4_range_source_memo` (A/B 528) and `pgr4_fetch3d_mask_kept` (A/B 529):** a range draw's stream sources from
+  the stream slot's last source (StreamSourceMemo's rule, as the whole draws and the bound fetches already did:
+  GetStreamSource read each stream's buffer object header in guest memory at every range draw, ~0.7 % of the thread);
+  and the shaders' tfetch3D mask kept from the draw before when the shaders and the depth-only answer are its
+  (checked under the fast-draw verify). Ryujinx e60v: 0 differ. Console e60 (36-37 cycles each): -0.3 % and 0.0 %,
+  within the noise; kept (exact, they only leave out repeated reads).
+- **`pgr4_ring_draw_runs` (A/B 530), the hand-over's items:** the drawing thread's plain draws go to the render ring
+  in runs of up to six a slot, run by the render thread as one item (RunRing ~3.5 % of the thread in e54, its hottest
+  lines the next slot's line from the game thread's core, the readiness tests and the sequence's store; and a claim
+  and a publish each on the game thread). A run's slot is claimed at its first draw (the order is that draw's); its
+  draws go into a run buffer beside the ring (one a slot), each counted into the run's state word (position, closed,
+  count) by a compare-and-swap. Whoever closes a run publishes it: the drawing thread when it is full or before any
+  other push of its own; any other thread before it pushes (nothing it pushes is overtaken by a later draw of the
+  run); the render thread as soon as it has caught up with it, also in its sleeping loops (it never waits on an open
+  run). A draw whose count lost to a close goes into a new run. The same items in the same order.
+  Ryujinx e61v (every verify on): 259-319k draws a 10 s in runs of 5.55-5.75, 0 differ. Console e61 (73 cycles):
+  **-4.3 % a draw** (-0.50 us, spread 0.91: ~4.7 standard errors), render thread 28.3 against 28.8 ms a frame, fps
+  the same; ~65k runs a 10 s of 5.6 draws, ~92 % closed full, ~8 % before another push of the drawing thread, ~100 by
+  the render thread. Kept.

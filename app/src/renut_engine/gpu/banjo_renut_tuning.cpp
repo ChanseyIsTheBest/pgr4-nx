@@ -1395,6 +1395,9 @@ const char *AbName(int target) {
   case 525: return "a big fetch range read in its family's widest kept copy (pgr4_fetch_pool_family)";
   case 526: return "a kick's fetch copies made by a helper on the stage's core (pgr4_kick_copies_off_thread)";
   case 527: return "a base-vertex draw's whole copies bound at their chunk, their place in the base vertex (pgr4_chunk_vertex_streams)";
+  case 528: return "a range draw's stream sources from the slot's last source (pgr4_range_source_memo)";
+  case 529: return "the shaders' tfetch3D mask kept from the draw before (pgr4_fetch3d_mask_kept)";
+  case 530: return "the drawing thread's draws in runs of up to six a ring slot (pgr4_ring_draw_runs)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
