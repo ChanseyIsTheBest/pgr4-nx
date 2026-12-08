@@ -1400,6 +1400,9 @@ const char *AbName(int target) {
   case 530: return "the drawing thread's draws in runs of up to six a ring slot (pgr4_ring_draw_runs)";
   case 531: return "the ring's draw runs up to twelve draws, not six (pgr4_ring_draw_runs_12)";
   case 532: return "the store cards checked by their 64-card groups (pgr4_card_groups)";
+  case 533: return "the kept targets' hand-over tests skipped while none is handed (pgr4_kept_targets_unhanded)";
+  case 534: return "mesh objects proven again by their own interval (pgr4_mesh_reprove_by_object)";
+  case 535: return "a float constants push with nothing to push returns at once (pgr4_const_push_empty_exit)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

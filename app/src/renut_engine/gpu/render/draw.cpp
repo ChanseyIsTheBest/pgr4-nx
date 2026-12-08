@@ -3690,6 +3690,24 @@ REXCVAR_DEFINE_BOOL(pgr4_rr_covered_skip, true, "PGR4/Enhancements",
   }
 }
 
+// pgr4-nx (2026-12-08, the 24.4 ms goal; pgr4_kept_targets_unhanded, A/B 533): raised at every change of a surface's
+// 'handed' count (the two places it moves). A fast draw whose targets are the draw before's, which held no surface with
+// a hand-over left in it at this generation, skips the per-target 'handed' tests (the ping-pong test and
+// HandOverBeforeDrawLocked's loops: a miss on each target's surface line at nearly every draw); its depth-readonly answer
+// is made as before. Exact: no surface's count moved since they were all 0. Off by default for now: console e64 (36
+// cycles) +1.4 % a draw, within one standard error; measured again on its own.
+uint64_t g_handed_gen = 1;
+REXCVAR_DEFINE_BOOL(pgr4_kept_targets_unhanded, false, "PGR4/Enhancements",
+                    "Renut's renderer: a fast draw with the draw before's targets skips their hand-over tests while no "
+                    "surface's hand-over count changed since those targets were seen holding none. Exact. In-run A/B "
+                    "533")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool KeptTargetsUnhandedOn() {
+  static const bool on = REXCVAR_GET(pgr4_kept_targets_unhanded);
+  return on && banjo::renut_gpu::g_ab_off_plain != 533;
+}
+uint64_t g_kept_unhanded = 0;  // the 10 s line's: draws that skipped the tests
+
 // kameo-nx (2026-11-03, banjo_deko3d_color_handover, banjo_deko3d_depth_handover_sampled): before a draw looks at its
 // textures. A colour target holding a resolve left in its image, or a depth target when the draw writes depth or stencil,
 // gets that resolve drawn now, so the texture is its own by the time the draw binds it and no answer kept from an earlier
@@ -5682,6 +5700,17 @@ inline bool ConstGroupsOn() {
   last.model = model;
 }
 uint64_t g_const_group_pushes = 0, g_const_group_literal_pushes = 0, g_const_group_draws = 0;  // the 10 s line's
+uint64_t g_const_empty_exits = 0;  // pgr4-nx (A/B 535): the 10 s line's
+// pgr4-nx (2026-12-08): see PushFloatConstantsGroups' empty push.
+REXCVAR_DEFINE_BOOL(pgr4_const_push_empty_exit, true, "PGR4/Enhancements",
+                    "Renut's renderer, deko3d: a stage's float constants push with nothing to push (no group its shader "
+                    "reads written since, its literals the buffer's) keeps its state and returns at once. Exact. In-run "
+                    "A/B 535")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool ConstEmptyExitOn() {
+  static const bool on = REXCVAR_GET(pgr4_const_push_empty_exit);
+  return on && banjo::renut_gpu::g_ab_off_plain != 535;
+}
 REXCVAR_DEFINE_BOOL(pgr4_literal_groups_kept, true, "PGR4/Enhancements",
                     "Renut's renderer, deko3d: a shader's literal registers' groups made once with its literal runs, "
                     "not at every push of its float constants. Exact. false: made at every push, as before")
@@ -5708,6 +5737,23 @@ inline bool LiteralGroupsKeptOn() {
   const uint64_t lit_groups = !lr ? 0 : LiteralGroupsKeptOn() ? lr->groups : RegisterGroups(lr->mask);
   const uint64_t push = pending & used_groups;
   const bool verify = banjo::renut_gpu::PushConstantsVerifyOn();
+  // pgr4-nx (2026-12-08, the 24.4 ms goal; pgr4_const_push_empty_exit, A/B 535): nothing to push (no group the shader
+  // reads is pending, and its literals are the buffer's): the state the tail below leaves, and no more (~40 % of the
+  // stages' calls in the race push nothing: 1.65 M calls, 1.01 M groups a 10 s). Not under the push verify.
+  if (push == 0 && (!lr || last.literals == literals) && !verify && ConstEmptyExitOn()) {
+    last.literals = literals;
+    last.literal_groups = lit_groups;
+    last.pending = pending;
+    if (constants.replay) {
+      last.replay = constants.replay;
+      *constants.dirty = 0;
+    } else {
+      last.replay = 0;
+    }
+    ++g_const_group_draws;
+    ++g_const_empty_exits;
+    return;
+  }
   uint64_t pushed_bytes = 0;
   for (uint64_t remaining = push; remaining;) {
     const u32 first = u32(std::countl_zero(remaining));  // the lowest group left (group g is bit 63 - g)
@@ -9597,6 +9643,16 @@ REXCVAR_DEFINE_BOOL(pgr4_mesh_reprove_prefetch, true, "PGR4/Enhancements",
   static const bool on = REXCVAR_GET(pgr4_mesh_reprove_prefetch);
   return on && banjo::renut_gpu::g_ab_off_plain != 463;  // A/B 463
 }
+// pgr4-nx (2026-12-08): see MeshObjectHit's reproof.
+REXCVAR_DEFINE_BOOL(pgr4_mesh_reprove_by_object, true, "PGR4/Enhancements",
+                    "Renut's renderer: a mesh object proven again after a kick proves its parts' ranges by the store "
+                    "cards against its own interval, without reading the copies' records first. Exact. In-run A/B 534")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool MeshReproveByObjectOn() {
+  static const bool on = REXCVAR_GET(pgr4_mesh_reprove_by_object);
+  return on && banjo::renut_gpu::g_ab_off_plain != 534;
+}
+uint64_t g_mesh_reproved_by_object = 0;  // the 10 s line's
 inline bool MeshObjectsOn(int ab) {
   static const bool on = REXCVAR_GET(banjo_renut_mesh_objects);
   return on && ab != 42 && banjo::renut_gpu::ExactStreamsOn();
@@ -9809,10 +9865,40 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
   }
   if (e.proven_flush != g_flush_serial) {
     const uint64_t reprove_t0 = g_cards_census ? CardTicks() : 0;  // pgr4-nx (pgr4_steady_census)
+    // pgr4-nx (2026-12-08, the 24.4 ms goal; pgr4_mesh_reprove_by_object, A/B 534): the parts' ranges proven by the
+    // cards against the object's own interval, without reading the copies' records first (a miss each, ~0.9 % of the
+    // render thread in e62): an object of this generation names copies that all still exist (a drop raises g_mesh_gen),
+    // each proven in or after the object's interval, so clean cards since then prove them all. The records then take
+    // this interval and the frame (stores, no load waited for). Anything not clean goes the way below (each copy by its
+    // own interval, or hashed). Not under the cards' verify, which hashes every copy the cards prove (CardsProve).
+    bool by_object = false;
+    if (MeshReproveByObjectOn() && e.proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsOn() &&
+        !banjo::renut_gpu::StoreCardsVerifyOn()) {
+      by_object = true;
+      for (u32 i = 0; i < p.count && by_object; ++i)
+        if (!SparseStreamsOn() || e.copies[i])
+          by_object = PagesClean(e.guest[i], e.guest_bytes[i], e.proven_flush);
+      if (by_object && call.indexed)
+        by_object = PagesClean(e.index_src, e.index_bytes, e.proven_flush);
+      if (by_object) {
+        const uint64_t now = g_flush_serial, frame = g_stream_cache_frame;
+        for (u32 i = 0; i < p.count; ++i) {
+          if (CachedStream *c = e.copies[i]) {
+            c->last_used = frame;
+            c->proven_flush = now;
+          }
+        }
+        if (call.indexed) {
+          e.indices->last_used = frame;
+          e.indices->proven_flush = now;
+        }
+        ++g_mesh_reproved_by_object;
+      }
+    }
     // pgr4-nx (2026-12-05, pgr4_mesh_reprove_prefetch): every part's copy and its first card lines fetched before the
     // proofs below, so their misses overlap (each part's copy, then its cards, waited in turn: ~1,200 such reproofs a
     // frame in PGR4's race; PagesClean 4.6 % of the render thread, 68 % of it on those loads).
-    if (MeshReprovePrefetchOn()) {
+    if (!by_object && MeshReprovePrefetchOn()) {
       for (u32 i = 0; i < p.count; ++i) {
         if (e.copies[i])
           __builtin_prefetch(e.copies[i]);
@@ -9824,19 +9910,21 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
       }
     }
     // The interval's proof of every part (and their use for the idle passes), as WholeStreamCopy / WholeIndexCopy do.
-    for (u32 i = 0; i < p.count; ++i) {
-      if (SparseStreamsOn() && !e.copies[i])
-        continue;  // deadpool-nx: none is kept without one (MeshObjectKeep), checked all the same
-      CachedStream &c = *e.copies[i];
-      c.last_used = g_stream_cache_frame;
-      if (!ProveCopyRange(e.guest[i], e.guest_bytes[i], c))
-        return false;  // (dropped: g_mesh_gen is raised; the old path decides)
-    }
-    if (call.indexed) {
-      CachedIndices &ci = *e.indices;
-      ci.last_used = g_stream_cache_frame;
-      if (!ProveCopyRange(e.index_src, e.index_bytes, ci))
-        return false;
+    if (!by_object) {
+      for (u32 i = 0; i < p.count; ++i) {
+        if (SparseStreamsOn() && !e.copies[i])
+          continue;  // deadpool-nx: none is kept without one (MeshObjectKeep), checked all the same
+        CachedStream &c = *e.copies[i];
+        c.last_used = g_stream_cache_frame;
+        if (!ProveCopyRange(e.guest[i], e.guest_bytes[i], c))
+          return false;  // (dropped: g_mesh_gen is raised; the old path decides)
+      }
+      if (call.indexed) {
+        CachedIndices &ci = *e.indices;
+        ci.last_used = g_stream_cache_frame;
+        if (!ProveCopyRange(e.index_src, e.index_bytes, ci))
+          return false;
+      }
     }
     e.proven_flush = g_flush_serial;
     ++g_mesh_reproved;
@@ -15769,6 +15857,7 @@ struct FastState {
   u32 tex_bytes_mask = 0;
   bool tex_bytes_valid = false;
   uint64_t sasrt_write_seq = 0;  // sasrt-nx (2026-10-29): g_surface_write_seq after the last draw (the EDRAM depth restore)
+  uint64_t handed_none_gen = 0;  // pgr4-nx (A/B 533): g_handed_gen when the kept targets were seen holding no hand-over
   ViewportState viewport;
   size_t viewport_tiles = 0;
   u32 viewport_predication = 0;
@@ -16968,6 +17057,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                          declaration->layout_hash, geometry, whole_copies);
   if (!whole && !PrepareGeometry(device, call, geometry))
     return FastMiss(kFastGeometry);
+  // pgr4-nx (2026-12-08): the whole-buffer verify for the fast path's whole draws too (the mesh objects' answers, A/B
+  // 534), as DrawStateLocked's.
+  static const bool whole_verify = REXCVAR_GET(banjo_renut_whole_buffers_verify);
+  if (whole && whole_verify) [[unlikely]]
+    VerifyWholeGeometry(device, call, *vs, shader_strides, declaration->layout, geometry, whole_copies);
   const uint64_t steady_g1 = steady_on ? SteadyTicks() : 0;
   steady_st[2] = steady_g1;
   // banjo-nx (2026-10-27, render thread night, A/B 30): a whole-buffer draw whose vertex shader never reads the vertex
@@ -17016,9 +17110,14 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
   }
   const Targets &targets = targets_changed ? gathered : f.targets;
+  // pgr4-nx (2026-12-08, pgr4_kept_targets_unhanded, A/B 533): the draw before's targets, seen holding no hand-over at
+  // this generation: none of the tests below that read their 'handed' counts can find one.
+  const bool unhanded = !targets_changed && f.handed_none_gen == g_handed_gen && KeptTargetsUnhandedOn();
+  uint64_t handed_none_gen = f.handed_none_gen;
   // ssasr-nx (2026-11-28, ssasr_handover_pingpong): a colour target holding a resolve left in its image goes the full way,
   // whose HandOverBeforeDrawLocked may take the image at a covering draw (here BindTargets would draw the resolve).
-  if (targets.color_count && targets.colors[0] && targets.colors[0]->handed && SsasrPingPongOn()) [[unlikely]]
+  if (!unhanded && targets.color_count && targets.colors[0] && targets.colors[0]->handed && SsasrPingPongOn())
+      [[unlikely]]
     return FastMiss(kFastSpecial);
   // sasrt-nx (2026-10-29): the EDRAM depth restore (GatherTargets does it for gathered targets) for kept ones too, when another
   // writer (a clear, a resolve, a draw of DrawStateLocked) moved the write sequence since.
@@ -17026,10 +17125,28 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     if (HostSurface *color = DepthRestoreSourceLocked(targets.depth))
       RestoreDepthFromColorLocked(targets.depth, color);
   }
-  DmcFullscreenTakeLocked(device, targets, device_ps, call, u32(device.dev().m_ValuesPacket.ColorMask));  // dmc_devil-nx
-  HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
-                           u32(device.dev().m_ValuesPacket.StencilRefMask),
-                           u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu);  // dmc_devil-nx: MakeKey's mask
+  if (unhanded) {
+    // pgr4-nx (A/B 533): HandOverBeforeDrawLocked's depth-readonly answer (its loops find no target handed, and
+    // DmcFullscreenTakeLocked takes nothing without one).
+    const u32 depth_control = u32(device.dev().m_ControlPacket.DepthControl);
+    const bool writes = ((depth_control & 2) && (depth_control & 4)) ||
+                        DmcStencilWrites(depth_control, u32(device.dev().m_ValuesPacket.StencilRefMask));
+    g_handover_depth_readonly = banjo::renut_gpu::DepthHandOverSampledOn() && !writes;
+    ++g_kept_unhanded;
+  } else {
+    DmcFullscreenTakeLocked(device, targets, device_ps, call, u32(device.dev().m_ValuesPacket.ColorMask));  // dmc_devil-nx
+    HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
+                             u32(device.dev().m_ValuesPacket.StencilRefMask),
+                             u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu);  // dmc_devil-nx: MakeKey's mask
+    // pgr4-nx (A/B 533): whether the targets now hold no hand-over, at the generation after the tests (which may have
+    // drawn one out); kept with the targets at the draw's end.
+    bool none = true;
+    for (u32 i = 0; i < targets.color_count; ++i)
+      none &= !targets.colors[i] || !targets.colors[i]->handed;
+    if (targets.depth)
+      none &= !targets.depth->handed;
+    handed_none_gen = none ? g_handed_gen : 0;
+  }
   if (steady_on) [[unlikely]]
     steady_sub[0] += SteadyTicks() - steady_sub_t0;
   // banjo-nx (2026-10-28, cache-miss audit 2): the targets' write counters the draw bumps at its end (a miss there).
@@ -18424,6 +18541,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (steady_on) [[unlikely]]
     steady_sub[15] += SteadyTicks() - steady_sub_t15;
   f.seq = chain.seq;
+  f.handed_none_gen = handed_none_gen;  // pgr4-nx (A/B 533): with the targets kept below
   if (targets_changed) {
     f.targets = targets;
     f.surface_epoch = SurfaceEpochLocked();
@@ -18720,6 +18838,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
     f.draw_texture_mask = texture_mask;  // the draw's own (after its depth-only answer)
   }
   f.targets = targets;
+  f.handed_none_gen = 0;  // pgr4-nx (A/B 533): seen again at the next fast draw
   f.target_words_valid = false;  // pgr4-nx (A/B 484): taken again at the next fast draw's gather
   f.surface_epoch = SurfaceEpochLocked();
   f.sasrt_write_seq = g_surface_write_seq;  // sasrt-nx (2026-10-29): the EDRAM depth restore (FastDrawLocked)
@@ -19094,9 +19213,10 @@ std::string FastDrawReport() {
                        compared, 100.0 * double(same) / double(compared), std::exchange(g_const_skipped, 0));
   }
   if (g_const_group_draws)  // pgr4-nx (2026-12-07, A/B 486)
-    out += fmt::format(" constants by group (pgr4_constants_by_group): {} pushes, {} groups pushed, {} literal pushes,",
+    out += fmt::format(" constants by group (pgr4_constants_by_group): {} pushes, {} groups pushed, {} literal pushes, "
+                       "{} with nothing to push returned at once (A/B 535),",
                        std::exchange(g_const_group_draws, 0), std::exchange(g_const_group_pushes, 0),
-                       std::exchange(g_const_group_literal_pushes, 0));
+                       std::exchange(g_const_group_literal_pushes, 0), std::exchange(g_const_empty_exits, 0));
 #endif
   if (HostPacketsOn())  // banjo-nx (2026-10-28, host packets)
     out += fmt::format(" host packets (banjo_renut_host_packets): {} found, {} not, {} stale, {} made{},",
@@ -23504,7 +23624,9 @@ std::string WholeBuffersReport() {
                      "texture slots kept at a "
                      "fill {} in {} fills (pgr4_texture_slots_kept, A/B 492; verify: {} differ); "
                      "card checks by their groups {} ({} groups set, {} written cards found setting them, {} ranges "
-                     "left to the cards; pgr4_card_groups, A/B 532)",
+                     "left to the cards; pgr4_card_groups, A/B 532); "
+                     "fast draws with kept targets' hand-over tests skipped {} (A/B 533); "
+                     "mesh objects proven again by their own interval {} (A/B 534)",
                      std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
                      std::exchange(g_written_backoff_skipped, 0), std::exchange(g_written_backoff_pages, 0),
                      std::exchange(g_written_backoff_started, 0), std::exchange(g_changing_first, 0),
@@ -23525,7 +23647,8 @@ std::string WholeBuffersReport() {
                      std::exchange(g_tex_slots_kept, 0),
                      std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ,
                      std::exchange(g_card_group_ranges, 0), std::exchange(g_card_group_sets, 0),
-                     std::exchange(g_card_group_written, 0), std::exchange(g_card_group_left, 0)) +
+                     std::exchange(g_card_group_written, 0), std::exchange(g_card_group_left, 0),
+                     std::exchange(g_kept_unhanded, 0), std::exchange(g_mesh_reproved_by_object, 0)) +
          SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
 }
 
@@ -24947,8 +25070,10 @@ void UnhandLocked(HostTexture &d) {
   if (!d.handed_from)
     return;
   BumpTextureBindings(d);  // banjo-nx (2026-10-27): its bindings' answer changes
-  if (d.handed_from->handed)
+  if (d.handed_from->handed) {
     --d.handed_from->handed;
+    ++g_handed_gen;  // pgr4-nx (A/B 533)
+  }
   d.handed_from = nullptr;
   std::erase(g_handed, &d);
 }
@@ -25251,6 +25376,7 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   d->handed_writes = s->writes;
   d->handed_color = !s->depth;
   ++s->handed;
+  ++g_handed_gen;  // pgr4-nx (A/B 533)
   g_handed.push_back(d);
   ++g_texture_epoch;
   BumpTextureBindings(*d);  // banjo-nx (2026-10-27)

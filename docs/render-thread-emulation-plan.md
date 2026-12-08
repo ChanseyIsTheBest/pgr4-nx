@@ -1115,3 +1115,25 @@ emulation (no inlining or layout work: PGO and LTO do that).
   by groups, 16-50 groups set and 1-3k ranges left to the cards (under 1 %). Kept. The NRO grew 6 MB: the generated
   code's 213,794 card sites each hold the group's store and barrier inline (five instructions in the block a
   card's first write takes), on the game threads: a clean run (cmp_e63_a) against e62's for their time.
+  Clean run cmp_e63_a: 12.17 us a draw, **28.81 fps** (the best clean run so far), render thread 30.05 ms at 2,470 draws
+  a frame; the main game thread's CPU per draw 1.79e-3 % against e62's 1.88e-3 / 1.94e-3 and e56's 1.92e-3: no cost
+  seen on the game threads. Kept as built. With the groups, PagesCleanImpl 3.15 -> 2.50 % and PrefetchCards 0.99 ->
+  0.51 %; what is left is mostly the groups' bytes, one line a view (three views' groups of a region 2 KB apart): their
+  bytes interleaved by region would make it one line (a change to the generated code's marks again).
+- **`pgr4_kept_targets_unhanded` (A/B 533):** a fast draw with the draw before's targets skips their 'handed' tests
+  (the ping-pong test, HandOverBeforeDrawLocked's loops: a miss on each target's surface line) while no surface's
+  hand-over count moved (g_handed_gen, raised at the two places it changes) since they were seen holding none. Exact.
+  Console e64 (36 cycles): +1.4 % a draw, under one standard error; again in e65 (36 cycles): -1.5 %, about one: no
+  effect either way. Off by default.
+- **`pgr4_mesh_reprove_by_object` (A/B 534):** a mesh object proven again after a kick proves its parts' ranges by
+  the cards against its own interval, without reading the copies' records first (a miss each): a current object's
+  copies all exist (a drop raises g_mesh_gen) and were proven in or after its interval. The records then take the
+  interval and the frame by plain stores. Not under the cards' verify (which hashes every copy CardsProve proves); the
+  whole-buffer verify now runs on the fast path's whole draws too. Ryujinx e64v (whole-buffer verify on the fast
+  path): 0 differ, ~80k objects a 10 s by their interval. Console e64 (37 cycles): **-2.4 % a draw** (-0.28 us,
+  spread 0.59: ~2.9 standard errors). Kept.
+- **`pgr4_const_push_empty_exit` (A/B 535):** a stage's float constants push with nothing to push (no group its shader
+  reads pending, its literals the buffer's: ~40 % of the 1.65 M calls a 10 s) keeps the state the push's tail leaves
+  and returns at once (the literal-run lookup's result, the counters, the stats call, the flag reads after it). Exact
+  (the same fields written with the same values). Console e65 (38 cycles): -0.3 % a draw, within the noise, with
+  ~410-730k calls a 10 s returned at once; kept (exact, it only leaves out work).
