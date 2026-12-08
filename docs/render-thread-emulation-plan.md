@@ -1344,6 +1344,24 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   111 table entries. **The line bench A/B (e85, 440 s, 41 static pairs at 2,864 draws): -0.91 % (-0.305 ms a frame, se
   0.021 ms)**, the off half's check at each read included. Kept. e85's run as a whole: 33.53 ms a frame, 11.71 us a draw
   (e84's: 33.48, 11.66: the same within the layout spread).
+- **The fourth batch (A/B 548, e86):** the latched structs' switches still read at every draw, found by naming each
+  Latch, Ult, atomic-load and ActiveBackend sample's caller (scratchpad inner_up.py on e84): IsDeko3D at draw.cpp's 50
+  sites (IsDeko3DSw), the GPU round's kRt3DepthBiasFields and the host batch's kWholeRepeat and kPipelineTwoWay at their
+  hot sites, six Latch() accessors (cpu_memos, store_cards and its verify, diag_gpu_shaders, push_constants and its
+  verify), two Ult() ones (const_nan_flush, dmc_wide_alpha) and queued.cpp's deltas_verify, capture binding reset and
+  chain constants, through DrawSwitchValue (the table's byte, else the value as before). Each was its own line, most
+  behind a GOT entry. **Line bench (e86, 600 s, three targets in turn): -1.63 % (se 0.07 %).** Kept.
+- **`pgr4_spec_held` (A/B 549, e86):** the spec keep the draw before found holding (or made) taken as holding without
+  its test (sk_holds: ten compares and the targets' colour words, an out-of-line lambda at every fast draw, 0.75 % of
+  e84's thread) when none of its inputs changed: the same keep and spec generation (ForgetSpecKeepLocked now moves it),
+  shaders' entries, depth-only answer, targets, instancing, bound-fetch flag, A/B word, colour mask and dims epoch. The
+  words the answers read keep their own test. Ryujinx e86v (every verify, 360 s): ~140k of ~150k fast draws a 10 s
+  held, 0 failed the test, 0 draws differ. **Line bench: -0.93 % (se 0.05 %).** Kept.
+- **The aliased-colour guard (A/B 550, e86):** SsasrAliasedColorWinsLocked (out of line) called only with the depth
+  restore on, its own first test; PGR4 runs without it, so the call returned at once at every depth-writing fast draw
+  (0.47 % of e84's thread). **Line bench: -1.10 % (se 0.09 %).** Kept. (More than the call's samples: an out-of-line
+  call in the middle of the draw's bookkeeping also costs the registers it clobbers.)
+- e86 as a whole: 33.42 ms a frame on the line at 2,832 draws (11.80 us a draw), its halves mixed.
 - **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
   thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
   g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:

@@ -16809,6 +16809,16 @@ u32 FastForceFields() {
   return mask;
 }
 
+// pgr4-nx (2026-12-09, A/B 553): whether banjo_renut_diag_fast_force (a diagnostic, empty by default) names anything,
+// from the switch table: FastForceFields read its window list's guard and bounds (two lines) at every fast draw to find
+// it empty. A/B 553's off half asks FastForceFields at every draw, as before.
+inline bool FastForceAnySw() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsFastForceAny);
+  static const bool any = !REXCVAR_GET(banjo_renut_diag_fast_force).empty();
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFastForceAny,
+                                            any || banjo::renut_gpu::g_ab_off_plain == 553);
+}
+
 // The reasons a draw went to DrawStateLocked, by the first met (the 10 s line).
 enum FastWhy : u32 {
   kFastNoState, kFastBreak, kFastCall, kFastFields, kFastSurfaces, kFastDiag, kFastShaders, kFastDecl, kFastExports,
@@ -17412,7 +17422,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool point = call.primitive == kPointList;
   if (call.tessellation || (point && !PointFastDrawOn()))
     return FastMiss(kFastCall);
-  const u32 forced_fields = FastForceFields();  // (pgr4-nx: kept apart, so 483 and 484 narrow no forced field)
+  // (pgr4-nx: kept apart, so 483 and 484 narrow no forced field; A/B 553: asked only when a window was given)
+  const u32 forced_fields = FastForceAnySw() ? FastForceFields() : 0u;
   const u32 fields = chain.fields | forced_fields;  // culdcept-nx: banjo_renut_diag_fast_force
   // banjo-nx (2026-10-28, per-draw night): the predication is one of the viewport's inputs below (the viewport is all
   // that reads it); A/B 61's off half sends the draw the full way as before.
