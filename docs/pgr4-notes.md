@@ -641,6 +641,15 @@ vivapinata-nx; matched by instruction shape, constants and callees:
 
 That leaves 4 natives of the 15 asked for: past these, no audio function's samples show a cost a rewrite removes.
 
+**The build.** The generated tree was made again in the worktree (codegen 57 s; post_codegen: 54 files changed, the
+natives placed in front of their copies: the reverb's, the mix's in `n_82912960` and `n_82912A88`, XMemCpy's in 35
+copies, the converter's). The Switch build itself did not run to the end: the worktree's build folder no longer held
+the SDK libraries' precompiled headers (removed after round 1 to save disk), so ninja wanted all 261 steps, and the
+space guard stopped it at step 5 when D: fell to 1.84 GB free (the six headers it had made, 1.1 GB, were removed again:
+D: back to 2.9 GB). A build of the branch needs about 1.5 GB more than D: has. Compile-checked instead with the build's
+own flags (objects written to another drive): `banjo_hot_guest.cpp` (the four copies of localized.txt with their
+natives, the keys) and hot shards 5, 8 and 11 (the copies holding XMemCpy and the router's mix as members): all exit 0.
+
 **For the main session.** A console race of this branch's build against e50 (or the same scene): XT@8291DA20's CPU
 (32.7 % of a core at e50) should fall by most of the reverb's 20 % (`pgr4_hand_reverb` off for the A/B), and
 `n_82912A88`'s samples by the mix's store tests; XMemCpy's and the int16 converter's share on XT@827FF688 by their
