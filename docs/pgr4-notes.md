@@ -442,7 +442,7 @@ Together 107 % of a core, 4567 samples: "the audio core" is that core's worth of
 **Naming the samples inside the copies.** The ELF has no line tables for the hot shards, and a copy inlines its
 callees, so a copy's symbol hides which guest function its samples are in. The shards were compiled again (in the
 scratchpad, one at a time) with the build's own flags plus `-g1` (`-g` does not change the code: every copy checked
-had the same instructions, 3,476 to 13,954 of them, as the e50 ELF's), and each sampled pc was named by the innermost
+had the same instructions, 641 to 13,954 of them, as the e50 ELF's), and each sampled pc was named by the innermost
 `n_<ADDR>.h` line of `addr2line -i` and the guest function and label that line belongs to. Shards 2, 3, 4, 5, 6, 9 and
 10 were done (8290FFA8's copy alone).
 
