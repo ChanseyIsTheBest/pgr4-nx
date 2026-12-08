@@ -122,7 +122,15 @@ enum : uint32_t {
   kP4Project = 45,       // sub_822BFEA8: world to screen
   kP4FrustumBuild = 46,  // sub_822C18E0: six frustum planes of a matrix
   kP4WordCopy = 47,      // sub_828D8238: the small C runtime memcpy (blur-nx's n_82954218)
-  kNatives = 48
+  // pgr4-nx (2026-12-08, the user: "15 hand-written natives for the CPU core that is busiest with audio work"):
+  // app/src/cpu/hot/pgr4_hand_audio.h.
+  kP4Biquad = 48,        // sub_8280B878: the mixer's biquad
+  kP4ZeroKBlocks = 49, // sub_827E35D0: r4 kilobytes cleared
+  kP4Ramp = 50,       // sub_827E3D10: a 1 KB gain ramp
+  kP4Upmix = 51,      // sub_8280DBD8: an XAudio submix effect
+  kP4BlockCheck = 52, // sub_8280C500: a 1 KB block finite and in range
+  kP4Finite = 53,     // sub_828D8C78: _finite of f1
+  kNatives = 54
 };
 extern uint8_t g_state[kNatives];
 uint8_t Init(uint32_t which);
@@ -5031,6 +5039,9 @@ template <class S>
 }
 
 }  // namespace n_828DB5F0
+
+// pgr4-nx (2026-12-08): the audio threads' natives.
+#include "cpu/hot/pgr4_hand_audio.h"
 
 // PGR4_NATIVES_NEXT
 

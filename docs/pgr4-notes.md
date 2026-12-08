@@ -422,3 +422,106 @@ tomls with pgr4.toml the play settings; the DKSH cache of the Ryujinx runs, 18.6
   .xexp as they are, 391 files under 64 KB as they are, `Welcome_Career.bik` (kept Bink) plain, every other file
   LZ4-packed (HC 9, 256 KB blocks) whether it saves or not: 512 files 5,049.9 -> 4,908.1 MB. **The folder: 6.19 GB ->
   5.49 GB** (700 MB smaller). The web installer packs the same way (game.json's lz4 `.*`, the banks' `min_saving` 0).
+
+## The audio threads' hand natives (2026-12-08, the user: "15 hand-written natives for the CPU core that is busiest with audio work")
+
+Branch `natives-audio`. The evidence is the console race of build e50 (`out/console_logs/bench/cmp_e50_b`, reports
+26-52: 270 s of racing, stock clocks, handheld; `out/elf/renut_e50.elf`, `out/elf/renut_e50.map`).
+
+**Where the audio runs.** Core 3 is the system core: its audio is host code only (the XMA decoder with Opus,
+`XMA Decoder` 26.6 % of a core; the audio out thread 2.3 %; `Audio Worker c0` 2.2 %, 82 % host). The game's own audio
+is two guest threads that float over cores 0-2 (mask 0x7, no preferred core):
+
+| Thread | CPU | Busy samples | What |
+|---|---|---|---|
+| XT@827FF688 | 74.6 % of a core | 2873 | the game's software mixer: voices, the effect stage, the buses |
+| XT@8291DA20 | 32.7 % of a core | 1694 | XAudio's render thread: the submix callbacks, XAudio's reverb |
+
+Together 107 % of a core, 4567 samples: "the audio core" is that core's worth of time, spread over 0-2.
+
+**Naming the samples inside the copies.** The ELF has no line tables for the hot shards, and a copy inlines its
+callees, so a copy's symbol hides which guest function its samples are in. The shards were compiled again (in the
+scratchpad, one at a time) with the build's own flags plus `-g1` (`-g` does not change the code: every copy checked
+had the same instructions, 3,476 to 13,954 of them, as the e50 ELF's), and each sampled pc was named by the innermost
+`n_<ADDR>.h` line of `addr2line -i` and the guest function and label that line belongs to. Shards 2, 3, 4, 5, 6, 9 and
+10 were done (8290FFA8's copy alone).
+
+**The natives** (`app/src/cpu/hot/pgr4_hand_audio.h`; hand.txt lines with the evidence; a localized.txt line for each
+that was on the bulk list, so it keeps a hook and copy of its own). Samples are the function's own, in the race window:
+
+| Guest function | What | Samples (of its thread; of the audio threads' 4567) | The cost removed | From |
+|---|---|---|---|---|
+| `sub_8280B878` | the mixer's biquad (effect type 9 of the effect stage `sub_827E45A8`) | 476 (16.6 % of XT@827FF688; 10.4 %) | the two clamps' fsel tests as integer tests of the double's bits on the recurrence's critical path; a float compare (the flush mode is proven off there) | new |
+| `sub_8280DBD8` | an XAudio submix effect: front gains, side differences, four mean-square rings, a width ramp | 113 (6.7 % of XT@8291DA20; 2.5 %) | the accumulators read back from guest memory right after each store, the ring slot and gains read again per sample | new (the cost of pgr3-nx's level meter `sub_8239AA98`, written exact) |
+| `sub_827E35D0` | clears r4 KB of channel blocks | 61 (2.1 % of XT@827FF688; 1.3 %) | the block address and number stored to and reloaded from the stack around each pair of DC ZVA | the 2026-12-04 native `n_8280F230`'s loop |
+| `sub_827E3D10` | a 1 KB gain ramp | 18 (0.6 %; 0.4 %) | eight index doublewords stored to the stack every pass | blur-nx's `n_822E48F8` (the same ramp, another build) |
+| `sub_8280C500` | a 1 KB block's finite / range check | 13 (0.5 %; 0.3 %; 322 in the profiles of the bulk list) | each sample converted, stored as a doubleword, read back as a halfword, loaded again | new |
+| `sub_828D8C78` | the C runtime's `_finite` of a double (a member of eight copies) | 7 in `n_8280E918` | the halfword read of the doubleword just stored | new |
+
+Together 688 samples, 15 % of the audio threads' time. Keys (`PGR4/Enhancements`, on by default, read once):
+`pgr4_hand_biquad`, `pgr4_hand_xaudio_upmix`, `pgr4_hand_zero_kblocks`, `pgr4_hand_gain_ramp`, `pgr4_hand_block_check`,
+`pgr4_hand_finite`. The copies' own keys `banjo_cpu_native_sub_<ADDR>` are not read in the in-place NRO; the
+`pgr4_hand_*` keys are, so they are what an A/B flips. Also on the branch: localized.txt lines for two natives of
+2026-12-04 that the bulk list had dropped, `sub_82929768` (34 samples on XT@8291DA20) and `sub_8280F230` (27 on
+XT@827FF688), which ran as generated code in this race.
+
+**How each was checked.** Exact, as the guide asks: each native is the copy's statements with only the measured cost
+changed, writes back every register its copy writes back (hand.txt `exact=`), stores the same bytes (stack words and
+store cards included: the cards through a page-by-page form of the copies' rule, `pgr4a::CardV`, since
+`::banjo::hot::Card` clears every page's card for a range over two pages), and declines (before writing) every input it
+does not handle exactly. Not having the console or Ryujinx, each was compared on the PC host with the copy's own
+statements: a test file includes the copy header (`app/generated/hot/n_<ADDR>.h`, or the member form in a caller's
+header) and the natives, compiles them together for x86-64 (MSYS2 GCC 16, the copies' defines, `-ffp-contract=off`),
+puts random inputs in a 4 GB guest space with the image dump at 0x82000000 (ordinary values, denormals, infinities,
+NaNs, buffers in a viewed range so the cards matter, every card set), runs the copy, puts everything back, runs the
+native, and compares guest memory (cards included) and the registers:
+
+| Native | Random calls | Declined | Differences |
+|---|---|---|---|
+| `n_8280B878` | 15,000 | 2,977 (parameters changed, a NaN coefficient, 64+ channels) | 0 |
+| `n_8280DBD8` | 6,000 | 284 (a NaN gain, a slot outside its ring) | 0 |
+| `n_827E35D0` | 400 | 0 | 0 |
+| `n_827E3D10` | 3,000 | 0 | 0 |
+| `n_8280C500` | 4,000 | 0 | 0 |
+| `n_828D8C78` | 20,000 | 0 | 0 |
+
+And each compiles for the Switch with the shards' own flags (the branch's build); the biquad's loop there is fsub,
+fcmpe, fcsel where the copy has fcvt, fmov, cmp, ccmp, cset, cmp, fcsel.
+
+Two findings of that check went into the natives: `::banjo::hot::Card` clears non-view cards that the copies leave set
+(now `CardV`), and with a NaN gain or coefficient the copy and a native can keep different NaNs of two NaN operands
+(the compiler orders a commutative operation's operands as it likes), so those inputs decline. The NaN payload of two
+NaN *samples* meeting in one operation is the same open class as the copies' own against the Xenon.
+
+**Set aside**, by the guide's gate (condition 5, "a cost a rewrite removes"):
+
+| Function | Samples | Why not |
+|---|---|---|
+| `sub_8290FFA8`, XAudio's reverb (1,448 instructions) | 993 (58.6 % of XT@8291DA20) | flat over its delay lines' loads (cache misses: "hand code does not remove them") |
+| its members `8290F690` `8290F458` `8290F960` `8290F100` `8290F528` `8290E938` `8290EFD0` `8290F7F8` | 11-50 each | the same delay-line loads and stores |
+| `sub_826A4970`, a fill by 128-byte lines | about 166 inside six voice copies | the time is the DC ZVA pairs themselves (the samples sit right after them); a native's memset clears the same way |
+| the voice and node bodies `827FC828` `827FD768` `827EB728` `827EC6E0` `827F8E10` `827E87F8` `827E5CD0` `827E59D0` `827E45A8` | 17-212 own each | dispatch over node types, object fields (cache misses), indirect and real calls; their peak loops' fsel tests are the codegen's (below) |
+| `sub_827E3F30`, the crossfade (blur-nx's `n_8230CBB8`) | about 30 | the copy is already that native's form (one tbl a vector, fmla, cards by runs): flat |
+| `sub_82912960`, XAudio's ramped mix | 86 | memory: 17 of its 68 loop samples on one load, 16 on the dcbt prefetches |
+| `sub_827E3660` / `827E3770`, vector scales | 13 / 1 | straight-line arithmetic and memory |
+| the effects `8280AA48` `8280ADD8` `8280CA88` | 41 / 54 / 34 | flat over their arithmetic |
+| `sub_8280E918`, `8291C1A0`, `8291D180` | 52 / 40 / 29 | indirect and kernel calls; 8280E918's own loop is the fmadds chain its result needs |
+| `sub_826A4B88`, XMemCpy | about 45 | a candidate (a dcbzl loop with two counters in the stack), left for its size: 17 registers written back over five paths |
+| `sub_82818178`, int16 to float (blur-nx's `n_822D92D8`) | 30 | the copy already merges the lvlx / lvrx pairs; its shard was not mapped to show a removable cost |
+| `sub_82816A40`, a 5 KB clear | 31 | the stack reloads of 827E35D0, but it calls `sub_8280F1C8` (a 1 KB copy loop) first: a native would need that call |
+| `828000F8`, `8280D3D0` and the voices' bus mixes | 47 / 59 | their samples are in the 2026-12-04 natives (1 KB add, multiply-add, copy) already |
+
+**For the main session.**
+- The fsel test (`rex::ppc::GeZeroAnyMode`: fcvt, fmov to a general register, two compares, cset) is 1,867 sites in
+  the generated tree. Wherever the codegen already proves the flush mode off (`REX_FLUSH_KNOWN_OFF`) a float compare
+  (`x >= 0.0`) has the same truth table; a codegen pass doing that would take the biquad native's gain to every voice's
+  peak loop (827EB728, 827EC6E0, 827F8E10, 827E87F8: 10-12 sites each) without hand natives.
+- The 28 earlier hand natives (2026-12-04) have no localized.txt line, so the bulk list dropped their copies
+  (localize_native.py's warning): `sub_82929768` (34 samples on XT@8291DA20) and `sub_8280F230` (27 on XT@827FF688)
+  ran as generated code in this race. A localized.txt line each would give them back a copy and a hook.
+- The branch changes hand.txt and localized.txt: the generated tree has to be made again (`tools/codegen.ps1`, then
+  `tools/post_codegen.py` once: 1 and 31 minutes here) before a build of it.
+- A trap met on the way: a guest address anywhere in a source outside `app/src/cpu/hot`, a string included (the first
+  key descriptions said "(sub_827E35D0)"), makes `localize_native.py` and `direct_calls.py` take the function for an
+  app hook: its copies then call it as a real call ("an app hook may replace it") and its native is placed nowhere.
+  The key descriptions name no address now.

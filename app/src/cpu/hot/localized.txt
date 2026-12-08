@@ -1,2 +1,8 @@
 # pgr4-nx: the localized native copies (tools/localize_native.py --list; banjo-nx's method, docs/optimising-functions.md).
 # Katamari's list taken out; this game's come from its own profiles.
+# pgr4-nx (2026-12-08): the audio natives of hand.txt that were on the bulk list keep a copy and hook of their own here
+# (hand.txt functions leave the bulk list: localize_native.py's warning).
+8280B878 the mixer's biquad (hand native n_8280B878)
+827E3D10 the mixer's 1 KB gain ramp (hand native n_827E3D10)
+8280DBD8 the XAudio submix upmix and level meter (hand native n_8280DBD8)
+8280C500 the effect stage's block check (hand native n_8280C500)
