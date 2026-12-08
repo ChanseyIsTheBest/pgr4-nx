@@ -954,9 +954,68 @@ emulation (no inlining or layout work: PGO and LTO do that).
   own data now.
 - **Run to run (the overlay on, driven Tokyo, run_stats.py from the drive's start):** e9 14.65 us a draw (37.2 ms a
   frame), e11 14.01 (36.1), e12b 13.88 (38.4), e17 14.26 (35.9), e22 14.36 (37.1), e23 13.84 (34.9), e25 13.13 (34.6),
-  e26 12.88 (32.4), e27 13.23 (33.8), e28 13.29 (35.2); before the overlay e2 12.5 (32.6). The overlay itself costs ~12 %.
+  e26 12.88 (32.4), e27 13.23 (33.8), e28 13.29 (35.2); before the overlay e2 12.5 (32.6). (Not the overlay: the
+  console's memory clock was 2,733 MHz up to e5 and 1,600 MHz from e6 on, a system setting; e2 again at 1,600 MHz,
+  12-08: 13.7 us a draw.)
 - **Where it stands (2026-12-08 ~03:30):** the in-run A/B steps kept since the evening add up to ~10 % (498 -0.5,
   499 -2.6, 500 -2.4, 501 -1.6, 502 -0.7, 503 -0.5, 504 -0.9; 494/496 the binds from ~34k to ~6-8k a 10 s), the runs
   from ~14.3 to ~13.0 us a draw with the overlay on. 16.5 ms a frame is ~6.3 us a draw at ~2,600 draws: still about
   twice away. What is left is mostly memory latency (the lookups' and proofs' cache misses, the hand-over's cross-core
   lines), not work that is done twice; the exact skips left are 0.5-2.5 % each.
+- **e2 against e50, back to back (2026-12-08 morning, the same toml with no A/B, the overlay off, memory at 1,600 MHz,
+  driven Tokyo, run_stats.py from the drive's start; runs cmp_e2_a, cmp_e50_a, cmp_e2_b, cmp_e50_b):** e2 13.72 and
+  13.69 us a draw, 26.2 and 26.6 fps, render thread 36.1 and 35.5 ms a frame; e50 13.20 and 13.18 us a draw, 27.3 and
+  27.9 fps, 34.4 and 32.7 ms. **-3.8 % a draw, +1.2 fps** (the second e50 run drew ~4 % fewer draws a frame). The
+  profiles (cmp_funcs.py): FillTextures 5.2-5.6 -> 3.7-4.3 %, DeviceForDraw 5.5-6.2 -> 4.2-5.1 %, the float
+  constants' groups 5.4-5.5 -> 4.2-5.0 %, RrNoteDrawWrite and SpecInputsSame gone; WholeGeometryTry the same in the
+  second pair (7.2 %; the first pair's difference was the scene).
+- **The PGO+LTO build of 12-06 (a769b263) the same way (run cmp_pgo_a):** 9.20 us a draw, 29.5 fps, render thread 24.4
+  ms a frame, GPU 25.4 ms, 1 % low 19.5 fps. Its frames (~34 ms) are longer than its render thread or its GPU: the game
+  threads and PGR4's own 30 fps make the frame there. Without PGO or LTO, e50's render thread (32.7-34.4 ms) is still
+  most of its ~36 ms frame.
+- **The fetch data uploads timed (run e51_steady, e50 with the census's parts in UploadVertexFetchData):** 50-140k
+  uploads a 10 s at 4.3-6.0 us each (9.2 in e41, before 505/515); a call: the copies gathered 0.66 us, the contained
+  lookups 0.43, **the fetch cache's try 1.0-2.4**, the copies' table 0.25, the allocation 0.2, the copies placed 0.2, the
+  rest (DescribeBoundFetches, marks, the bind) ~1.3. The copies (~1.9 a call): ~50 % read inside a queued one first,
+  ~20 % held from an earlier flush, ~25 % queued (~10 KB each, 340-550 MB a 10 s), 3-10 % from the fetch cache. The
+  fetch cache's entries were the rewritten buffer's ranges (each ~2.4 MB, one per draw offset: 220-300 MB held, 50-190
+  MB copied and hashed into it a 10 s, a ~600-page card proof per entry and flush) for 6-12k draws a 10 s. "Fetch data
+  kept" 165k draws a 10 s at ~1.0 us (the section described the same entries again to find them the same).
+- **`pgr4_fetch_cache_small_only` (A/B 522), off:** ranges over 512 KB left out of the fetch cache (read inside the
+  kick's queued copy instead). Ryujinx e52v: 0 differ. Console e53 (36 cycles; a first run, e52, was void: a stray
+  second drive steered the car too): **+5.6 % a draw, -0.4 fps** (about four standard errors). The big copies pay:
+  draws bound to them spare their kick the ~2.4 MB copy of the range. What costs is one entry per draw offset.
+- **`pgr4_fetch_same_kept` (A/B 523):** the fast path's fetch data section skipped for a draw whose fetch inputs
+  (shader entries, declaration record, shader strides, the fetch, vertex fetch, stream and declaration fields) are
+  the draw before's, which kept its fetch data (the same conditions as the section's own keep, before describing the
+  bound entries again). Under the fast-draw verify the section runs and its words are compared with the kept ones:
+  Ryujinx e53v 2.6-36.8k sections a 10 s, 0 differ. Console e53 (38 cycles): -0.6 % a draw, under one standard
+  error; kept (exact, it removes work).
+- **`pgr4_es_last_entry` (A/B 524):** renut_edram_stencil's note of a colour target drawn into again after another
+  EDRAM write (PGR4 interleaves stencil-writing draws) updates the target's map entry through a kept pointer instead
+  of a hash lookup (EdramStencilNoteDrawLocked ~0.7 % of the thread in cmp_e50_b). The map is never erased; the same
+  element gets the same values.
+  Console e54 (36 cycles): +2.8 % a draw (under two standard errors) and only ~2k notes a 10 s took the kept entry:
+  the lookup was not the function's cost. Off by default.
+- **`pgr4_fetch_pool_family` (A/B 525), from 522:** each family of big ranges (the same end, the same 16-byte phase
+  of the start) remembers its widest fetch cache entry, and a big range inside it reads that copy at its offset: no
+  entry, ~2.4 MB copy and hash or ~600-page card proof of its own. The family's entry is proven by the cache's own
+  rule once a kick interval. Checked by banjo_renut_fetch_cache_verify (each bound copy against guest memory).
+  Console e54 (38 cycles): **-4.3 % a draw** (-0.53 us, spread 1.14: ~2.9 standard errors), **+0.6 fps**; 2-12k
+  draws a 10 s read in a family's copy, the fetch cache held 14-155 MB (220-300 before). Kept. Ryujinx e54v (with
+  banjo_renut_fetch_cache_verify): ~4k family reads a 10 s where it fired, 0 differ.
+- **`pgr4_kick_copies_off_thread` (A/B 526), a step of the hand-over redesign:** the kick's vertex fetch copies
+  (FlushVertexFillsLocked's memcpy of PGR4's rewritten buffer, ~2 MB a frame, ~2.8 % of the render thread in
+  cmp_e50_b) are made by a helper thread on the command stage's core (~55 % idle in the race), one priority step
+  below the stage, while the render thread goes on with the next draws. The job copies the readable bytes (zeros
+  past them, as before) and cleans the lines for the GPU after writing them (the ring cleaner may have cleaned them
+  first). The kick's submit waits for the job's ticket (StageKickCall, StageSubmitCall, PublishAll and the render
+  thread's own submits). Guest memory is read a little after the kick: the bytes the kick's draws read can change only
+  once the game knows those draws are done, and every job is made first (a waiting thread makes the queued ones
+  itself) before the render thread writes a fence word, reaches a callback marker, counts a frame done, or a drain
+  returns. Exact. Ryujinx e55v (every verify on): up to 98 jobs (212 MB) a 10 s made off the render thread, none taken
+  over by a waiter, 275 verify lines 0 differ, the race drawn as before.
+  Console e55 (74 cycles; ~110-130 jobs, 140-210 MB a 10 s, none taken over): **+0.7 % a draw, -1.1 fps** (about
+  five standard errors on the fps): the render thread was no faster without its copies (the helper's ~2 MB a frame
+  went through the same shared L2 and memory while it worked) and the kicks' submits waited for the helper. Off by
+  default. Lesson: on these cores, memory-bound work moved to another core costs the same in the shared L2.

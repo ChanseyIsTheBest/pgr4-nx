@@ -1186,11 +1186,13 @@ struct StageSubmitArgs {
   plume::RenderCommandSemaphore *wait, *signal;
   plume::RenderCommandFence *fence;
   uint64_t ticket;  // the ring cleaner's, for the frame's ranges
+  uint64_t copy_ticket;  // pgr4-nx (A/B 526): the kick copier's, for the frame's last fetch copies
 };
 void StageSubmitCall(const void *a) {
   StageSubmitArgs args;
   std::memcpy(&args, a, sizeof(args));
   RingCleaner::Instance().Wait(args.ticket);
+  render_thread::KickCopiesWait(args.copy_ticket);  // pgr4-nx (A/B 526): made and cleaned before the GPU reads them
   const_cast<plume::RenderCommandList *>(args.lists[args.count - 1])->end();
   plume::RenderCommandSemaphore *waits[] = {args.wait};
   plume::RenderCommandSemaphore *signals[] = {args.signal};
@@ -1228,11 +1230,13 @@ struct StageKickArgs {
   plume::RenderCommandQueue *queue;
   plume::RenderCommandList *list;
   uint64_t ticket;  // the ring cleaner's, for the ranges written up to the kick
+  uint64_t copy_ticket;  // pgr4-nx (A/B 526): the kick copier's, for the kick's fetch copies
 };
 void StageKickCall(const void *a) {
   StageKickArgs args;
   std::memcpy(&args, a, sizeof(args));
   RingCleaner::Instance().Wait(args.ticket);
+  render_thread::KickCopiesWait(args.copy_ticket);  // pgr4-nx (A/B 526): made and cleaned before the GPU reads them
   args.list->end();
   const plume::RenderCommandList *lists[] = {args.list};
   args.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, nullptr);
@@ -1248,6 +1252,7 @@ REXCVAR_DEFINE_BOOL(deadpool_publish_all_direct, true, "Banjo/Enhancements",
 // Every range written so far is clean (handed to the cleaner and waited for, the rest by Publish).
 void PublishAll(VideoState &s, uint32_t slot) {
   static const bool direct = REXCVAR_GET(deadpool_publish_all_direct);
+  render_thread::KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): every fetch copy made before the submit
   if (UseRingCleaner() && direct) {
     RingCleaner::Instance().Wait(UINT64_MAX);  // deadpool-nx: the handed-off ones; Publish cleans the rest here
   } else if (UseRingCleaner()) {
@@ -1531,6 +1536,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
     args.signal = signal;
     args.fence = s.fences[cur].get();
     args.ticket = RingCleaner::Instance().Enqueue(std::move(ranges));
+    args.copy_ticket = render_thread::KickCopiesLastTicket();  // pgr4-nx (A/B 526)
     s.pending_list = nullptr;
     g_stage_submit[cur] = banjo::renut_gpu::record::StageCall(&StageSubmitCall, &args, sizeof(args));
     banjo::renut_gpu::record::Hand();
@@ -1811,6 +1817,7 @@ void Video::KickLocked() {
       detail::RingCleaner::Instance().Wait(s.pending_ticket);
     else
       s.uploads[cur].Publish();
+    render_thread::KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): its fetch copies made and cleaned
     const plume::RenderCommandList *lists[] = {s.pending_list};
     // banjo-nx (2026-10-20, banjo_deko3d_latency_trim): a fence for each kick submission, how far the GPU has got.
     plume::RenderCommandFence *fence = nullptr;
@@ -1856,7 +1863,7 @@ void Video::KickLocked() {
   // pgr4-nx (2026-12-05, A/B 472): the eager kick's end and submit to the command stage (detail::StageKickCall).
   if (eager && !s.pending_list && detail::StageKickSubmitOn(s)) {
     plume::RenderCommandList *current = detail::SlotList(s, cur);
-    detail::StageKickArgs args{s.queue.get(), current, ticket};
+    detail::StageKickArgs args{s.queue.get(), current, ticket, render_thread::KickCopiesLastTicket()};
     detail::g_last_kick_call = banjo::renut_gpu::record::StageCall(&detail::StageKickCall, &args, sizeof(args));
     banjo::renut_gpu::record::Hand();  // (its chunk goes out for 'current': the next commands are the next list's)
     ++s.kick_lists_used[cur];
@@ -1895,6 +1902,7 @@ void Video::KickLocked() {
       detail::RingCleaner::Instance().Wait(s.pending_ticket);
     else
       s.uploads[cur].Publish();
+    render_thread::KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): its fetch copies made and cleaned
     detail::LatencyTrim &t = detail::g_trim;
     plume::RenderCommandFence *fence = nullptr;
     if (t.kick_submits[cur] < VideoState::kKickLists) {

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include <rex/types.h>
 
@@ -100,6 +101,24 @@ void NoteBacklogWait(uint64_t us);
 
 // Waits until everything queued so far has run.
 void Drain();
+
+// pgr4-nx (2026-12-08, pgr4_kick_copies_off_thread, A/B 526): a kick's vertex fetch copies made on a helper thread on
+// the command stage's core instead of the render thread. 'readable' bytes of 'src' are copied, the rest of 'size' zeroed,
+// and the lines cleaned for the GPU. Enqueue returns the job's ticket (0 for none); Wait(ticket) returns once every job
+// up to it is made (UINT64_MAX: every job so far), making the queued ones on the calling thread. The kick's submit waits
+// for its ticket; the render thread waits for every job before anything that tells the game the GPU has moved on (its
+// fence words, the callbacks' fences, a drain, a frame done).
+struct KickCopy {
+  const uint8_t *src;
+  uint8_t *dst;
+  uint32_t size;
+  uint32_t readable;
+};
+bool KickCopierOn();
+uint64_t KickCopiesEnqueue(std::vector<KickCopy> &&copies);
+void KickCopiesWait(uint64_t ticket);
+uint64_t KickCopiesLastTicket();
+uint64_t KickCopiesTakenOver();  // jobs made by a waiting thread since the last call (the 10 s line)
 
 // The render thread blocked (on a GPU fence, for a back buffer, in a present
 // held to the display's refresh) for the scope: not work, so not counted in

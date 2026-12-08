@@ -13,6 +13,8 @@
 #include <functional>
 #include <memory>
 #include <condition_variable>
+#include <cstring>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -1405,9 +1407,154 @@ void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function
   PushItem(std::move(item), true);
 }
 
+// ---------------------------------------------------------------------------
+// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_kick_copies_off_thread, A/B 526): the kick's vertex fetch copies
+// (FlushVertexFillsLocked's g_copy_fills: PGR4's rewritten buffer, ~2 MB a frame, the memcpy ~2.8 % of the render thread
+// in cmp_e50_b) made by a helper on the command stage's core (~55 % idle in the race) while the render thread goes on
+// with the next draws. The kick's submit (the stage's StageKickCall, PublishAll) waits for the job's ticket, and the job
+// cleans its lines for the GPU after copying them (the ring cleaner may have cleaned them before they were written).
+// Guest memory is read a little later than at the kick: the bytes the kick's draws read can change only once the game
+// knows those draws are done (its fence words, the callbacks' fences, a drain, a frame done), and the render thread
+// makes every job first (KickCopiesWait) before any of those. Exact.
+// Off by default: console e55 (74 cycles) +0.7 % a draw and -1.1 fps (~5 standard errors): the render thread was no
+// faster without the copies (the helper's ~2 MB a frame went through the same shared L2 and memory while it worked) and
+// the kick's submit waited for the helper.
+// ---------------------------------------------------------------------------
+REXCVAR_DEFINE_BOOL(pgr4_kick_copies_off_thread, false, "PGR4/Enhancements",
+                    "Renut's renderer, deko3d: a kick's vertex fetch copies are made by a helper thread on the command "
+                    "stage's core instead of the render thread; the kick's submit waits for them, and so does anything "
+                    "that tells the game the GPU has moved on (fences, drains, frames). Exact. In-run A/B 526")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+}  // namespace renut::gpu::render_thread
+namespace banjo::renut_gpu::record {
+void OnKickCopierStart();  // banjo_renut_record.cpp
+}
+namespace renut::gpu::render_thread {
+namespace {
+class KickCopier {
+public:
+  uint64_t Enqueue(std::vector<KickCopy> &&copies) {
+    if (copies.empty())
+      return 0;
+    std::lock_guard lock(mutex_);
+    Start();
+    queue_.push_back({std::move(copies), ++last_ticket_});
+    last_.store(last_ticket_, std::memory_order_release);
+    cv_.notify_one();
+    return last_ticket_;
+  }
+  // Every job up to 'ticket' made (UINT64_MAX: every one so far): the queued ones made here, those in progress waited.
+  void Wait(uint64_t ticket) {
+    if (!ticket || done_.load(std::memory_order_acquire) >= std::min(ticket, last_.load(std::memory_order_acquire)))
+      return;
+    std::unique_lock lock(mutex_);
+    ticket = std::min(ticket, last_ticket_);
+    while (!queue_.empty() && queue_.front().ticket <= ticket) {
+      Job job = std::move(queue_.front());
+      queue_.pop_front();
+      busy_.push_back(job.ticket);
+      lock.unlock();
+      Copy(job.copies);
+      lock.lock();
+      Finished(job.ticket);
+      ++taken_over_;
+    }
+    if (done_.load(std::memory_order_relaxed) < ticket) {
+      render_thread::WaitScope wait;
+      done_cv_.wait(lock, [&] { return done_.load(std::memory_order_relaxed) >= ticket; });
+    }
+  }
+  uint64_t Last() const { return last_.load(std::memory_order_acquire); }
+  uint64_t TakeTakenOver() {
+    std::lock_guard lock(mutex_);
+    return std::exchange(taken_over_, 0);
+  }
+  static KickCopier &Instance() {
+    static KickCopier copier;
+    return copier;
+  }
+
+private:
+  struct Job {
+    std::vector<KickCopy> copies;
+    uint64_t ticket;
+  };
+  static void Copy(const std::vector<KickCopy> &copies) {
+    for (const KickCopy &c : copies) {
+      if (c.readable)
+        std::memcpy(c.dst, c.src, c.readable);
+      if (c.readable < c.size)
+        std::memset(c.dst + c.readable, 0, c.size - c.readable);
+#if defined(__aarch64__)
+      const uintptr_t end = uintptr_t(c.dst) + c.size;
+      for (uintptr_t p = uintptr_t(c.dst) & ~uintptr_t(63); p < end; p += 64)
+        asm volatile("dc cvac, %0" ::"r"(p) : "memory");
+#endif
+    }
+#if defined(__aarch64__)
+    asm volatile("dsb ish" ::: "memory");
+#endif
+  }
+  // (mutex_ held) a job made: done_ is the last ticket with every job up to it made (none queued or in progress).
+  void Finished(uint64_t ticket) {
+    busy_.erase(std::find(busy_.begin(), busy_.end(), ticket));
+    uint64_t d = queue_.empty() ? last_ticket_ : queue_.front().ticket - 1;
+    for (const uint64_t b : busy_)
+      d = std::min(d, b - 1);
+    if (d > done_.load(std::memory_order_relaxed))
+      done_.store(d, std::memory_order_release);
+    done_cv_.notify_all();
+  }
+  void Start() {
+    if (started_)
+      return;
+    started_ = true;
+    banjo::renut_gpu::StartLongLivedThread([] { Instance().Run(); }, 64 * 1024);
+  }
+  void Run() {
+    banjo::renut_gpu::record::OnKickCopierStart();
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      cv_.wait(lock, [this] { return !queue_.empty(); });
+      Job job = std::move(queue_.front());
+      queue_.pop_front();
+      busy_.push_back(job.ticket);
+      lock.unlock();
+      Copy(job.copies);
+      lock.lock();
+      Finished(job.ticket);
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_, done_cv_;
+  std::deque<Job> queue_;
+  std::vector<uint64_t> busy_;  // the tickets being made (by the thread or a waiter)
+  uint64_t last_ticket_ = 0, taken_over_ = 0;
+  std::atomic<uint64_t> last_{0}, done_{0};
+  bool started_ = false;
+};
+}  // namespace
+
+bool KickCopierOn() {
+#if defined(PLUME_DEKO3D) && defined(__aarch64__)
+  static const bool on = REXCVAR_GET(pgr4_kick_copies_off_thread);
+  return on && banjo::renut_gpu::g_ab_off_plain != 526;
+#else
+  return false;
+#endif
+}
+uint64_t KickCopiesEnqueue(std::vector<KickCopy> &&copies) {
+  return KickCopier::Instance().Enqueue(std::move(copies));
+}
+void KickCopiesWait(uint64_t ticket) { KickCopier::Instance().Wait(ticket); }
+uint64_t KickCopiesLastTicket() { return KickCopier::Instance().Last(); }
+uint64_t KickCopiesTakenOver() { return KickCopier::Instance().TakeTakenOver(); }
+
 void QueueFenceCompletion(u32 completion_va, u32 fence, uint64_t after_callback) {
   QueueUnlocked([completion_va, fence, after_callback] {
     ::renut::gpu::SettleExportsForFence();  // port 170 (banjo_fence_waits_exports; nothing when off)
+    KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): the kicks' copies made before the game hears of the fence
     bool wake;
     {
       std::lock_guard lock(g_mutex);
@@ -1425,6 +1572,7 @@ void QueueFenceCompletion(u32 completion_va, u32 fence, uint64_t after_callback)
 
 void QueueCallbackMarker(uint64_t seq) {
   QueueUnlocked([seq] {
+    KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): the kicks' copies made before the game's callback runs
     bool wake;
     {
       std::lock_guard lock(g_mutex);
@@ -1572,6 +1720,7 @@ uint64_t QueueFrame(std::function<void()> work) {
     g_busy = -so_far;
     g_waited = {};
     frame_stats::OnRenderThreadFrame(busy_ms);
+    KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): the frame's kick copies made before the frame counts as done
     bool wake;
     {
       std::lock_guard lock(g_mutex);
@@ -1633,6 +1782,8 @@ void Drain() {
   ++g_done_waiters;  // banjo-nx (from sa2-nx) (banjo_renut_done_notify_waiters)
   g_done_cv.wait(lock, [target] { return !g_running || g_items_done >= target; });
   --g_done_waiters;
+  lock.unlock();
+  KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): the drained items' kick copies made before the game goes on
 }
 
 WaitScope::WaitScope() : start_(Clock::now()), counted_(t_render_thread) {}

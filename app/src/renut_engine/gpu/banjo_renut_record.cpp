@@ -1285,6 +1285,22 @@ uint64_t StageCall(void (*fn)(const void *args), const void *args, uint32_t size
   return g_recorder.Call(fn, args, size);
 }
 
+// pgr4-nx (2026-12-08, A/B 526): the kick copier's thread on the stage's core, one priority step below the stage, so it
+// takes the time the stage leaves (the core was ~55 % idle in PGR4's race).
+void OnKickCopierStart() {
+#if REX_PLATFORM_SWITCH
+  const int priority = std::min(int(REXCVAR_GET(banjo_deko3d_command_stage_priority)) + 1, 0x3F);
+  const bool system = RexSwitchSystemCore() >= 0;
+  const int core = StageCore();
+  const bool moved = system || core < 0 ? RexSwitchMoveCurrentThreadToSystemCore(priority)
+                                        : RexSwitchSetCurrentThreadCoresWithSystem(core, 1u << core) &&
+                                              RexSwitchSetCurrentThreadPriorityOk(priority);
+  NameHostThread("renut kick copies");
+  REXLOG_INFO("[renut] kick copier (pgr4_kick_copies_off_thread): thread on {} core {}{} at priority 0x{:X}",
+              system ? "the system" : core >= 0 ? "the fallback" : "no", core, moved ? "" : " (NOT accepted)", priority);
+#endif
+}
+
 void Hand() {
   if (g_started && g_recorder.Pending())
     g_recorder.HandNow();

@@ -1389,6 +1389,11 @@ const char *AbName(int target) {
   case 519: return "the next draw's whole capture delta prefetched (pgr4_ring_prefetch_whole_delta)";
   case 520: return "the render thread's capture give-back writes nothing into it (pgr4_capture_give_readonly)";
   case 521: return "the published upload lines dropped from the caches (pgr4_upload_clean_evict)";
+  case 522: return "fetch ranges over 512 KB not tried in the fetch cache (pgr4_fetch_cache_small_only)";
+  case 523: return "the fetch data section skipped when its inputs are the draw before's (pgr4_fetch_same_kept)";
+  case 524: return "a colour target's EDRAM stencil note by its kept map entry (pgr4_es_last_entry)";
+  case 525: return "a big fetch range read in its family's widest kept copy (pgr4_fetch_pool_family)";
+  case 526: return "a kick's fetch copies made by a helper on the stage's core (pgr4_kick_copies_off_thread)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
