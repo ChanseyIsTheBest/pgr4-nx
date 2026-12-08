@@ -10,3 +10,8 @@
 # code in the e50 race (sub_82929768 34 samples on XT@8291DA20, sub_8280F230 27 on XT@827FF688).
 82929768 the audio deinterleave with a gain ramp (hand native n_82929768)
 8280F230 the 1 KB block clears of an object's buffer (hand native n_8280F230)
+# pgr4-nx (2026-12-08, round 2): the new audio natives of hand.txt, a copy and hook each (they were on the bulk list).
+8290FFA8 XAudio's reverb (hand native n_8290FFA8)
+82912960 XAudio's ramped channel mix (hand native n_82912960)
+826A4B88 XMemCpy (hand native n_826A4B88)
+82818178 the mixer's int16 to float (hand native n_82818178)

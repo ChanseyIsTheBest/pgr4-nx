@@ -130,7 +130,12 @@ enum : uint32_t {
   kP4Upmix = 51,      // sub_8280DBD8: an XAudio submix effect
   kP4BlockCheck = 52, // sub_8280C500: a 1 KB block finite and in range
   kP4Finite = 53,     // sub_828D8C78: _finite of f1
-  kNatives = 54
+  // pgr4-nx (2026-12-08, round 2 of the audio natives): app/src/cpu/hot/pgr4_hand_reverb.h, pgr4_hand_audio2.h.
+  kP4Reverb = 54,     // XAudio's reverb (banjo-nx's native of the same library routine)
+  kP4RampMix = 55,    // XAudio's ramped channel mix (banjo-nx's native of the same routine)
+  kP4XMemCpy = 56,    // XMCORE's XMemCpy
+  kP4Pcm16 = 57,      // int16 PCM to float (blur-nx's native of the same routine)
+  kNatives = 58
 };
 extern uint8_t g_state[kNatives];
 uint8_t Init(uint32_t which);
@@ -5042,6 +5047,9 @@ template <class S>
 
 // pgr4-nx (2026-12-08): the audio threads' natives.
 #include "cpu/hot/pgr4_hand_audio.h"
+// pgr4-nx (2026-12-08, round 2): XAudio's reverb.
+#include "cpu/hot/pgr4_hand_reverb.h"
+#include "cpu/hot/pgr4_hand_audio2.h"
 
 // PGR4_NATIVES_NEXT
 
