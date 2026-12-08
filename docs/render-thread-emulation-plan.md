@@ -1065,3 +1065,13 @@ emulation (no inlining or layout work: PGO and LTO do that).
   **-4.3 % a draw** (-0.50 us, spread 0.91: ~4.7 standard errors), render thread 28.3 against 28.8 ms a frame, fps
   the same; ~65k runs a 10 s of 5.6 draws, ~92 % closed full, ~8 % before another push of the drawing thread, ~100 by
   the render thread. Kept.
+- **`pgr4_ring_draw_runs_12` (A/B 531):** runs of up to twelve draws (a run buffer of four lines), six in the off half.
+  Console e62 (74 cycles): -0.8 % a draw (about one standard error), fps the same; runs of ~7.2 on average over both
+  halves (~89 % closed full). Kept (exact; it only shares the item's cost among more draws). Ryujinx e62v: runs of
+  11.2 in the on half, 5.8 in the off half, 0 differ.
+- **What is left in the profile (e61):** FastDrawLocked 27 %, WholeGeometryTry 7.6 %, DeviceForDraw 5.1 % (its hottest
+  line the first read of each delta, written on the game thread's core), FillTextures 4.5 %, the float constants'
+  groups 4.3 %, PagesCleanImpl 3.2 %, the ring loop 2.5 % and the run loop 1.1 %, the proxy's recording ~3.75 % in
+  many small calls. Small out-of-line functions called once a draw (Deko3DRefreshPipeline 0.8 %: ten instructions,
+  its samples on its entry and two global loads) cost code and data cache misses: the layout work PGO and LTO do,
+  left alone here.

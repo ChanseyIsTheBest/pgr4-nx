@@ -375,7 +375,15 @@ REXCVAR_DEFINE_BOOL(pgr4_ring_draw_runs, true, "PGR4/Enhancements",
                     "run as one item by the render thread (claimed at the run's first draw: the same order). In-run "
                     "A/B 530")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-constexpr uint32_t kRingRunDraws = 6;
+// pgr4-nx (2026-12-08, pgr4_ring_draw_runs_12, A/B 531): up to 12 a run (four lines), 6 in A/B 531's off half.
+REXCVAR_DEFINE_BOOL(pgr4_ring_draw_runs_12, true, "PGR4/Enhancements",
+                    "Renut's renderer, with pgr4_ring_draw_runs: runs of up to twelve draws, not six. In-run A/B 531")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr uint32_t kRingRunDraws = 12;
+inline uint32_t RingRunLimit() {
+  static const bool twelve = REXCVAR_GET(pgr4_ring_draw_runs_12);
+  return twelve && banjo::renut_gpu::g_ab_off_plain != 531 ? 12u : 6u;
+}
 constexpr uint64_t kRunClosed = 1u << 7, kRunCount = 0x7Fu;
 struct alignas(64) RingDrawRun {
   std::atomic<uint64_t> state{0};  // (position + 1) << 8 | closed (bit 7) | the draws counted (bits 0-6)
@@ -385,7 +393,7 @@ struct alignas(64) RingDrawRun {
     const void *prefetch1;
   } draw[kRingRunDraws] = {};
 };
-static_assert(sizeof(RingDrawRun) == 128, "a ring draw run is two lines");
+static_assert(sizeof(RingDrawRun) == 256, "a ring draw run is four lines");
 RingDrawRun *g_ring_runs = nullptr;          // one a ring slot (made by Start with the ring), or null: off
 std::atomic<uint64_t> g_open_run{0};         // the drawing thread's open run's position + 1, 0: none
 std::atomic<uintptr_t> g_ring_run_owner{0};  // the drawing thread (the first to push a plain draw)
@@ -1246,7 +1254,7 @@ bool RingRunAppend(void (*fn)(void *), void *arg, const void *prefetch1) {
     run.draw[k].prefetch1 = prefetch1;
     uint64_t expect = ((g_run_open_pos + 1) << 8) | k;
     if (run.state.compare_exchange_strong(expect, expect + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-      if (++g_run_open_count == kRingRunDraws) {
+      if (++g_run_open_count >= RingRunLimit()) {
         CloseRingRun(g_run_open_pos, 0, true);
         g_run_open_pos = UINT64_MAX;
       }
