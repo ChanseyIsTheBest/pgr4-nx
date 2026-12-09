@@ -12401,6 +12401,19 @@ inline bool SpecStampOn() {
   static const bool on = REXCVAR_GET(pgr4_spec_stamps);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecStamp, on && banjo::renut_gpu::g_ab_off_plain != 559);
 }
+// pgr4-nx (2026-12-09, pgr4_key_spec_by_keep, A/B 560): pgr4_key_spec_kept's test (the kept key agrees with the spec
+// answers it was last compared with) by the keep and its answers' number instead of the global spec generation, which
+// moves at every making or taking of any keep's answers and whose line the draw reads only for this. Exact: a keep's
+// answers change only with a new number.
+REXCVAR_DEFINE_BOOL(pgr4_key_spec_by_keep, true, "PGR4/Enhancements",
+                    "Renut's renderer: the kept key's spec agreement (pgr4_key_spec_kept) tested by its spec keep and "
+                    "answers' number, not the global spec generation. Exact. In-run A/B 560")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool KeySpecByKeepOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsKeySpecByKeep);
+  static const bool on = REXCVAR_GET(pgr4_key_spec_by_keep);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsKeySpecByKeep, on && banjo::renut_gpu::g_ab_off_plain != 560);
+}
 constexpr u32 kSpecTable = 256;
 SpecKeep *g_spec_table = nullptr;  // made at its first use (~300 KB)
 uint64_t g_spec_from_table = 0, g_spec_table_made = 0;  // the 10 s line's (A/B 558)
@@ -16541,6 +16554,10 @@ struct FastState {
   u32 spec_held_mask = 0;
   int spec_held_ab = 0;
   bool spec_held_per_instance = false, spec_held_bound = false;
+  // pgr4-nx (2026-12-09, pgr4_key_spec_by_keep, A/B 560): the spec keep and its answers' number (SpecKeep::answers_gen)
+  // the key at key_spec_kp was last found to agree with (489's check by them, not the global g_spec_gen).
+  const void *key_spec_keep = nullptr;
+  uint64_t key_spec_answers = 0;
 };
 
 // banjo-nx (2026-10-27): the render-state numbers by content (FastState::rs_epoch). Never two contents for one number:
@@ -18384,7 +18401,15 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool lines_narrow = SpecLinesNarrowOn();
   u32 spec_slots_before[32];
   bool spec_slots_kept = false;
-  const u32 spec_dirty_before = g_sc_dirty, spec_screen_space_before = sc.screen_space;
+  // pgr4-nx (2026-12-09, A/B 561): taken where the section below starts, and only when it runs (it is skipped at ~88 %
+  // of the line bench's draws: none, or kept whole); a skipped section writes nothing, so the narrowing after it has
+  // no line to exempt. A/B 561's off half takes them here at every draw and runs the narrowing, as before.
+  const bool lines_at_section = banjo::renut_gpu::g_ab_off_plain != 561;
+  u32 spec_dirty_before = 0, spec_screen_space_before = 0;
+  if (!lines_at_section) {
+    spec_dirty_before = g_sc_dirty;
+    spec_screen_space_before = sc.screen_space;
+  }
   // pgr4-nx (2026-12-08, pgr4_fetch_none_kept, A/B 500): a vertex shader that fetches nothing by address after a draw
   // that left no fetch words in the block (no bound entry, no fetch slot, no fetch data): the section below would find
   // nothing to describe, upload, put back or mark (the console's Tokyo race: ~450k such draws a 10 s, "fetch data none").
@@ -18430,7 +18455,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     ++g_fetch_kept_draws;
     ++g_fetch_same_kept;
   }
-  if (!fetch_none && !(fetch_same && !verify)) {
+  const bool fetch_section_runs = !fetch_none && !(fetch_same && !verify);
+  if (fetch_section_runs) {
+  if (lines_at_section) {  // pgr4-nx (A/B 561)
+    spec_dirty_before = g_sc_dirty;
+    spec_screen_space_before = sc.screen_space;
+  }
   if (lines_narrow) {
     std::memcpy(spec_slots_before, &sc.vertex_fetch_slots[64], sizeof(spec_slots_before));
     spec_slots_kept = true;
@@ -18546,7 +18576,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // read that changed: the slots 64-95 when no slot's byte order (bits 0-1) moved, the byte count's line when
   // screen_space did not (and neither was written before in this draw). Left out of the spec answers' lines at the
   // push (g_sc_spec_exempt; a later write to them takes them back).
-  if (lines_narrow) {
+  if (lines_narrow && (fetch_section_runs || !lines_at_section)) {  // (A/B 561: only after a section that ran)
     const u32 new_lines = g_sc_dirty & ~spec_dirty_before;
     u32 exempt = 0;
     if ((new_lines & kSpecSlotLines) && spec_slots_kept) {
@@ -18915,7 +18945,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // race) only when the answers were made again since the kept key was last found to agree with them, or the key is
   // another: the same answers and the same key compare the same. 82-85 % of the race's draws keep their answers.
   uint64_t steady_sub_t11 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: key and pipeline
-  const bool spec_key_kept = f.kp && f.key_spec_kp == f.kp && f.key_spec_gen == g_spec_gen && KeySpecKeptOn() &&
+  // pgr4-nx (A/B 560): by the keep and its answers' number (lines this draw holds) rather than g_spec_gen's line.
+  const bool spec_key_kept = f.kp && f.key_spec_kp == f.kp &&
+                             (KeySpecByKeepOn() ? f.key_spec_keep == &sk && f.key_spec_answers == sk.answers_gen &&
+                                                      sk.answers_gen != 0
+                                                : f.key_spec_gen == g_spec_gen) &&
+                             KeySpecKeptOn() &&
                              ab_off != 489;
   g_key_spec_kept += spec_key_kept;
   const bool spec_differs =
@@ -19068,6 +19103,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // pgr4-nx (A/B 489): the key at kp agrees with these spec answers now (kept, found or made from them above).
   f.key_spec_gen = g_spec_gen;
   f.key_spec_kp = f.kp;
+  f.key_spec_keep = &sk;  // pgr4-nx (A/B 560)
+  f.key_spec_answers = sk.answers_gen;
 #if defined(PLUME_DEKO3D)
   // banjo-nx (2026-10-27, deko3d recording): a pipeline to bind: its draw-time lines, while the targets, the refresh
   // and the viewport go first (setPipeline, bindGraphicsBuffers and bindTextures read them).

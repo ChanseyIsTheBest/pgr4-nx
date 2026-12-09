@@ -1434,6 +1434,8 @@ const char *AbName(int target) {
   case 557: return "the capture pool's render-thread switches, the cards census flag";
   case 558: return "the spec answers kept per state in a table (pgr4_spec_table)";
   case 559: return "fast pipeline entries' spec part by a stamp (pgr4_spec_stamps)";
+  case 560: return "the kept key's spec test by its keep (pgr4_key_spec_by_keep)";
+  case 561: return "the fetch section's spec-line snapshot only when it runs";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

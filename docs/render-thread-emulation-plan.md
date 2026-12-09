@@ -1397,3 +1397,12 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   against 545's 30.8: the switch functions' old path sits out of line ([[likely]] on the table's answer), so the off
   half jumps to cold code at every switch read, which the old inline statics never did. 544 is judged instead by the
   profile's share of samples on switch reads (e74: 6.1 %) in a clean e82 run.
+
+### Not done: the GOT (2026-12-09)
+
+e84's and e86's profiles, each render-thread sample charged to the global its load (or one of the two before it)
+reads: ~10 % of the thread's samples sit at loads through the GOT (the extern globals of other files: the switch
+table, Latch(), the epochs of surfaces.cpp and textures.cpp, ...), 4.9 % in FastDrawLocked alone; part of that is the
+data load behind each, so hidden visibility (direct addressing) might save ~3-5 %. It is a compiler/visibility change
+of LTO's kind: asked, the user (~10:20): "Dont do pgo+lto unless I expressly say so". Not done; nor grouping the hot
+epochs into one block (layout, and no in-run A/B could measure it).
