@@ -16583,6 +16583,10 @@ struct FastState {
   u32 spec_held_mask = 0;
   int spec_held_ab = 0;
   bool spec_held_per_instance = false, spec_held_bound = false;
+  // pgr4-nx (2026-12-09, A/B 567): whether the vertex shader's cache entry samples textures (textureFetchMask != 0),
+  // taken when the shaders' entries change (and at the full path's store): the vertex texture barrier's test read
+  // the entry's line at every draw.
+  bool vs_texture_fetch = false;
   // pgr4-nx (2026-12-09, pgr4_key_spec_by_keep, A/B 560): the spec keep and its answers' number (SpecKeep::answers_gen)
   // the key at key_spec_kp was last found to agree with (489's check by them, not the global g_spec_gen).
   const void *key_spec_keep = nullptr;
@@ -19318,7 +19322,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   }
   ++s.list_draws;  // Video::NoteDrawLocked
   banjo::renut_gpu::NoteWorkloadDraw();  // deadpool-nx (deadpool_switch_profiler_counters)
-  if (vs->entry && vs->entry->textureFetchMask)
+  // pgr4-nx (2026-12-09, A/B 567): the vertex shader's texture sampling as the state keeps it (the entry is the same
+  // while the entries are: a record's entry changes only with the record, whose change drops the fast state).
+  const bool vs_texture_fetch =
+      entries_changed || banjo::renut_gpu::g_ab_off_plain == 567 ? (vs->entry && vs->entry->textureFetchMask) : f.vs_texture_fetch;
+  f.vs_texture_fetch = vs_texture_fetch;
+  if (vs_texture_fetch)
     VertexTextureBarrierLocked();  // port 161 (banjo_deko3d_vertex_texture_barrier)
   SetSampleMaskLocked(cmd, device, targets);  // port 166 (banjo_deko3d_sample_mask)
   if (geometry.indexed) {
@@ -19629,6 +19638,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   f.ps = device_ps;
   f.host_vs = GetHostShader(vs);
   f.host_ps = device_ps ? GetHostShader(device_ps) : nullptr;
+  f.vs_texture_fetch = vs && vs->entry && vs->entry->textureFetchMask;  // pgr4-nx (A/B 567)
   f.declaration = declaration;
   f.shader_strides = shader_strides;
   f.declaration_from_va = declaration_from_va;
