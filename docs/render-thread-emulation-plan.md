@@ -1564,6 +1564,19 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
   neutral (its -0.56 % on e116 was the bias), left out; **null 999 -0.65 % (se 0.04 %)**, third in the cycle: the old
   order's bias once more, on a target no code reads. e119 clean: 28.19 ms. (The bench script now fetches a long
   run's rotated log parts too: scratchpad lb_run2.sh.)
+- **The balanced A/B checked (e120, the line 19:37-19:50, 516 against null 997):** **516 +0.20 % (se 0.16 %), 997 +0.01 %
+  (se 0.08 %)**: both zero within their errors, where the fixed order had read -0.58 % and -0.65 % for such targets.
+  From here every A/B runs balanced and carries a null target. (That run averaged 27.0-27.1 ms busy a frame.)
+- **e121 (e115 + 575 off, 577/578 on, 579/580 off, the cache fix, the balanced A/B): clean 27.32 ms busy at 2,867
+  draws a frame, 9.53 us a draw** (20:03-20:07; e115 9.90 us). Against e115: FastDrawLocked -0.74 ms, RunRingDraws
+  -0.20. **The borderline ones measured again, balanced, with a null (20:15-20:34, 1,200 s, ~29 pairs each):** **465
+  -0.21 % (se 0.09 %)**, **556 -0.33 % (se 0.08 %)**, **576 -0.39 % (se 0.09 %)**, all kept; **null 998 +0.01 % (se
+  0.08 %)**. The fixed order had read them -0.79, -0.81 and -0.85 %: ~0.4-0.6 % of each was its place in the cycle.
+- **581 (`pgr4_texture_memo_16k`, e122):** the texture memo as 4,096 sets of four (16,384 entries, 2 MB). On the line
+  (e115's 10 s lines) ~1,265 slots a frame: 36 % by the slot's last answer, 61 % by the memo, 2.4 % bound (~30 binds a
+  frame, each ~10-20 us); of the binds ~15 a frame missed for "another entry": with ~1,000 textures in 2,048 sets a few
+  sets hold five or more, and the oldest-frame victim then evicts each of them every frame. The off half indexes the
+  first 2,048 sets as before.
 
 ### Not done: the GOT (2026-12-09)
 

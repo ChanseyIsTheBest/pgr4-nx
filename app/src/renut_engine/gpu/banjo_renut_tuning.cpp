@@ -1456,6 +1456,7 @@ const char *AbName(int target) {
   case 578: return "WholeGeometryTry's index buffer header prefetch (off half: none; 465's stays)";
   case 579: return "the literal runs' arrays not prefetched at a shader change";
   case 580: return "the kept texture slots' headers prefetched at the fast path's start (pgr4_kept_headers_prefetch)";
+  case 581: return "the texture memo as 4,096 sets of four (pgr4_texture_memo_16k)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

@@ -6738,8 +6738,21 @@ static_assert(sizeof(TextureSlotMemo) == 128);
 // the 2,048 sets ~20k times a 10 s by "another entry" (~70 a frame: three textures of a frame in a set evict each other,
 // the victim is the older frame's way, the first at a tie), each a whole bind (~10-20 us with its fill). Half the
 // textures a set; the A/B's off half indexes the first 4,096 as before (an entry under the other mapping is a miss).
-constexpr uint32_t kTextureMemoEntries = 8192;
+// pgr4-nx (2026-12-09, pgr4_texture_memo_16k, A/B 581): 16,384 (2 MB), 4,096 sets of four; the A/B's off half and the
+// older mappings index the first 8,192 as before.
+constexpr uint32_t kTextureMemoEntries = 16384;
 TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
+REXCVAR_DEFINE_BOOL(pgr4_texture_memo_16k, true, "PGR4/Enhancements",
+                    "Renut's renderer: the texture memo's four ways in 4,096 sets (16,384 entries, 2 MB), not 2,048: a "
+                    "frame's textures crowded a few sets past four ways and missed there every frame. Exact. In-run "
+                    "A/B 581")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(TextureMemo16kOn, ::banjo::renut_gpu::kDsTextureMemo16k)  // pgr4-nx (A/B 581)
+bool TextureMemo16kOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_texture_memo_16k);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureMemo16k,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 581);
+}
 [[gnu::always_inline]] inline bool TextureMemo8kOn();
 
 [[gnu::always_inline]] inline bool TextureMemo4WayOn();
@@ -6749,7 +6762,7 @@ inline TextureSlotMemo *TextureMemoSet4(u32 texture_va, const TextureFetch &fetc
   k *= 0x9E3779B97F4A7C15ull;
   k ^= k >> 29;
   k *= 0xBF58476D1CE4E5B9ull;
-  return &g_texture_slot_memo[(k >> 53) << 2];
+  return &g_texture_slot_memo[(TextureMemo16kOn() ? (k >> 52) : (k >> 53)) << 2];  // pgr4-nx (A/B 581)
 }
 // pgr4-nx (2026-12-09): off by default: A/B 569 on the line read +0.11 % (se 0.07 %): the four extra prefetches a slot
 // cost more than the hit test's wait they saved (as the look-ahead prefetches before it).
@@ -6805,7 +6818,7 @@ inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetc
   return TextureMemoSlot(texture_va, fetch);
 }
 inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetch) {
-  static_assert(kTextureMemoEntries == 1u << 13);
+  static_assert(kTextureMemoEntries == 1u << 14);  // (the 2- and 1-way mappings below use the first 8,192)
   // pgr4-nx (2026-12-07, pgr4_texture_memo_4way, A/B 496): 2,048 sets of four, by a 64-bit mix of the header address and
   // the fetch constant's first two words; the victim is the way bound in the oldest frame. Run e16 (the console's Tokyo
   // race, pgr4_bind_census): ~11k binds a 10 s found no entry in the two-way memo, 86-93 % of them a texture and fetch
