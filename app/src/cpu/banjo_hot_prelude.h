@@ -23,6 +23,21 @@
 #undef REX_CARD_RUN_DECL
 #undef REX_CARD_FLUSH
 #undef REX_GUEST_CAS_C
+// pgr4-nx (2026-12-09, a gap of the card groups, pgr4_card_groups / A/B 532): a card zeroed here outright (the
+// compare-and-swap's own page; every page in the BLUR_CARD_RUN_ALL_PAGES form) zeroes its group too, after it and
+// behind a store barrier, as rex_card_mark_ and renut_pch.h's rex_card_gen_ do. Renut reads a range's groups before
+// its cards (CardGroupsClean): a card zeroed with its group left set read as clean, so a vertex or index copy of that
+// page could be drawn stale after a compare-and-swap wrote it.
+[[gnu::always_inline]] static inline void rex_card_clear_(uint8_t* base, u32 page) {
+  u8* const card = (u8*)(base + page);
+  *card = 0;
+#if defined(__aarch64__)
+  __asm__ volatile("dmb ishst\n\tstrb wzr, [%1]" : : "m"(*card), "r"(rex_card_groups + (page >> 6)));
+#else
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  rex_card_groups[page >> 6] = 0;
+#endif
+}
 #if !defined(BLUR_CARD_RUN_ALL_PAGES)
 // blur-nx (2026-11-11, CPU batch 1: docs/vector-store-ideas.md VS-11 and VS-12; the user: "do all the exact ones"). The
 // run's page is marked as before (when the run moves on, and at a flush: after its stores), but
@@ -77,12 +92,13 @@
 #define REX_CARD_RUN_DECL [[maybe_unused]] u32 rex_card_run = 0xFFFFFu;
 #define REX_CARD(ea)                                                                                      \
   ((void)((((u32)(ea)) >> 12) != rex_card_run                                                            \
-              ? ((rex_card_run != 0xFFFFFu ? (void)(*(u8*)(base + rex_card_run) = 0) : (void)0),          \
+              ? ((rex_card_run != 0xFFFFFu ? rex_card_clear_(base, rex_card_run) : (void)0),               \
                  rex_card_run = ((u32)(ea)) >> 12, 0)                                                     \
               : 0))
 #define REX_CARD_FLUSH() \
-  ((void)(rex_card_run != 0xFFFFFu ? (*(u8*)(base + rex_card_run) = 0, rex_card_run = 0xFFFFFu, 0) : 0))
+  ((void)(rex_card_run != 0xFFFFFu ? (rex_card_clear_(base, rex_card_run), rex_card_run = 0xFFFFFu, 0) : 0))
 #endif
+// The compare-and-swap's own page: its card and (pgr4-nx, 2026-12-09) the card's group (rex_card_clear_).
 #define REX_GUEST_CAS_C(ea, p, e, d) \
-  (REX_CARD_FLUSH(), (void)(*(u8*)(base + (((u32)(ea)) >> 12)) = 0), REX_GUEST_CAS(p, e, d))
+  (REX_CARD_FLUSH(), rex_card_clear_(base, ((u32)(ea)) >> 12), REX_GUEST_CAS(p, e, d))
 #endif
