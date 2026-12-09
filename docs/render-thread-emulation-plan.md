@@ -1665,9 +1665,58 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
   shipped 569 on with hand-off 3: told to turn it off.)
   The third set (551, 552, 584) ran with the game's default toml (the runner's put of it had failed, so the game
   wrote its own, logs off): no log; measured again on e132. lb_run2.sh now checks the toml's size after the put.
+  **e132 (02:17-02:35, 1,200 s, ~28 pairs): 551 +0.33 % (se 0.08 %), 552 +0.02 % (se 0.07 %): both stay off; 584
+  +0.01 % (se 0.08 %)**, no gain a second time (e124: -0.10 %): off by default from the next build; null 997 0.00 %.
 - **Ryujinx (every verify on): e129v 3,764,763 draws checked, 0 differ; e132v (582-585, 588 with the pipeline
   bind, 589, ConstantUpload's and FastState's orders, 520 on) 3,936,713 checked, 0 differ;** the usual 9-10
   warnings.
+### The hot code pinned (2026-12-10, the user's go-ahead: `PGR4_PIN_HOT_CODE`, tools/switch/pgr4_switch.ld)
+
+- **Why:** the placement lottery above (~10 % between builds of the same renderer). The render thread's per-draw path
+  is ~190 KB of code (FastDrawLocked 53.6 KB, DrawStateLockedInner 56 KB, FillTextures 25.7 KB, WholeGeometryTry
+  18.6 KB, ~40 smaller functions) against the A57's 48 KB, 3-way L1 instruction cache (16 KB ways, 64-byte lines,
+  256 sets): which hot lines share a set moved with every function the linker put before them.
+- **How:** libnx's switch.ld copied as tools/switch/pgr4_switch.ld, with a block right after crt0: each of six big
+  functions at `ALIGN(16 KB) + its phase`, the ~42 others (and memcpy, memset, memcmp from newlib's libg.a) packed in
+  call order, a 64-byte line each, from `ALIGN(16 KB) + the pack's phase`. The patterns are the mangled names'
+  prefixes with `.text.` and `.text.hot.` (PGO's hot part; LTO's `.lto_priv` copies match the trailing wildcard;
+  never `.text.unlikely.`, PGO's cold part). app/CMakeLists.txt's `PGR4_PIN_HOT_CODE` (on) swaps the build's
+  switch.specs to it at configure and relinks when it changes. Nothing else moves them now: code added anywhere
+  else leaves every phase as it is; a pinned function's own growth moves only what follows it in the pack.
+- **The phases** (the session's pin_plan.py over e132's line-bench samples, 19,632 render-thread samples): each
+  function's sampled 64-byte lines, placed at a phase, land in set (phase/64 + line) % 256; the cost is the samples
+  of the lines past the three heaviest in each set. e132 as built: 2,550; packed in plain call order: 2,056; the
+  plan (random-restart local search): 1,622. FastDrawLocked 0x2880, WholeGeometryTry 0x1740, FillTextures 0x0040,
+  DeviceForDraw 0x1900, PushFloatConstantsGroups 0x2e00, DrawStateLockedInner 0x2000, the pack 0x25c0.
+- **e133 (e132's code, pinned): clean 25.69 ms busy at 2,833 draws a frame, 9.07 us a draw, against e132's
+  27.66 ms (9.76 us) in the same session (06:11 and 06:32), and 25.63 ms (9.05 us) again at 07:03: -7.2 % for the
+  same code.**
+- **e133n (the same code pinned in plain call order from a 16 KB boundary, the model's 2,056): 27.30 ms (9.63 us,
+  06:49):** pinning alone is not the gain, the placement is: the model's order (e132 2,550, e133n 2,056, e133 1,622)
+  is the console's (27.66, 27.30, 25.69 ms).
+- **tools/switch/pin_plan.py:** the planner as a tool of the repository (the render thread's samples from the
+  profiler's rex_profile.log, its busy reports; `--write` writes pgr4_switch.ld from libnx's switch.ld). Many
+  placements score about the same: plan again only after the hot functions changed much, and measure the plan
+  against the one in use (clean benches, the same session).
+- **The planner pooled (07:20-07:40):** `--elf`/`--profile` pairs pool the samples of builds of the same code by their
+  place in each function (counted from the function's own start, as the pinned layout starts every function at a
+  line; the first plan rounded the starts of the unpinned e132 down to a line). Five runs of e132's code (e132 x2,
+  e133 x2, e133n): e133's plan scores 6,668, plain call order 7,430, a new search 5,810 (FastDrawLocked 0x0c00,
+  WholeGeometryTry 0x3e00, FillTextures 0x3b00, DeviceForDraw 0x0080, PushFloatConstantsGroups 0x2580,
+  DrawStateLockedInner 0x24c0, the pack 0x11c0): e136 (e135's code with it) against e135, clean.
+- **e134's Ryujinx run (07:23-07:29) reached only the intro films (96 draws checked):** the PC was busy with a
+  build and three planner runs, and the guest kept being suspended (the clock notes); no error. Verify again on
+  a quiet PC.
+- **The comparison (clean benches, 07:51-08:46; draws a frame ~2,830 but where noted):** e133 (e132's code, the first
+  plan) 25.61 ms (a third time: 25.69, 25.63, 25.61); e135 (the same code and placement, 584 off) 25.73 (its first run,
+  26.50 at 2,864 draws a frame, stood elsewhere on the line); **e136 (e135's code, the pooled plan) 25.38 ms, 8.97 us a
+  draw**: the pooled plan -1.4 % against the first, **-8.2 % against e132 unpinned (27.66)**; e134 (e135 with
+  HostSurface's per-draw fields packed into its first line, the struct 64-byte aligned) 26.14 and 26.26: **+2 %, taken
+  out** (not switchable; why is open: the aligned allocation moved the surfaces, or the packed line is read where it
+  was not before). 584 off is level with on (e133 against e135: the A/B's answer).
+- **Ryujinx e136v (08:50, a quiet PC, every verify on): 3,644,211 draws checked, 0 differ;** the usual warnings.
+  pgr4_switch.ld holds the pooled plan (FastDrawLocked 0x0c00, WholeGeometryTry 0x3e00, FillTextures 0x3b00,
+  DeviceForDraw 0x0080, PushFloatConstantsGroups 0x2580, DrawStateLockedInner 0x24c0, the pack 0x11c0).
 - **Where the render thread's memcpy goes (the profiler's lrleaf lines, e121's line):** FlushVertexFillsLocked's fetch
   data copies at the kick ~38 % (~1.1 MB a frame of buffers the game rewrites each frame: the copy is the snapshot,
   kept), ResetBound ~17 %, the recorder's setVertexBuffers ~13 %, the rest scattered.

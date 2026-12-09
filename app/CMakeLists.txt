@@ -1145,6 +1145,23 @@ if(REXGLUE_PLATFORM_SWITCH)
     # Link map: which object each function came from, for ranking the profiler's samples per function
     # (tools/switch-cpu-profile.py). It must come from the same build as the NRO that was profiled.
     target_link_options(renut PRIVATE "LINKER:-Map=${CMAKE_BINARY_DIR}/renut.map")
+    # pgr4-nx (2026-12-10, the user's go-ahead): the render thread's hot functions at fixed places in the A57's L1
+    # instruction cache (tools/switch/pgr4_switch.ld: libnx's switch.ld with them pinned after crt0), so that code
+    # added or removed elsewhere no longer moves them (builds of the same renderer read 26.5 and 29.4 ms a frame on the
+    # line bench by their placement alone). The toolchain file writes the build's switch.specs at each configure; its
+    # linker script is swapped here.
+    option(PGR4_PIN_HOT_CODE "Switch: the render thread's hot functions pinned (tools/switch/pgr4_switch.ld)" ON)
+    if(PGR4_PIN_HOT_CODE)
+        set(_pgr4_pin_ld "${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/pgr4_switch.ld")
+        get_filename_component(_pgr4_pin_ld "${_pgr4_pin_ld}" ABSOLUTE)
+        file(READ "${CMAKE_BINARY_DIR}/switch.specs" _pgr4_specs)
+        string(REGEX REPLACE "-T [^ ]*switch\\.ld" "-T ${_pgr4_pin_ld}" _pgr4_specs_pinned "${_pgr4_specs}")
+        if(_pgr4_specs_pinned STREQUAL _pgr4_specs AND NOT _pgr4_specs MATCHES "pgr4_switch\\.ld")
+            message(FATAL_ERROR "PGR4_PIN_HOT_CODE: no switch.ld in ${CMAKE_BINARY_DIR}/switch.specs to replace")
+        endif()
+        file(WRITE "${CMAKE_BINARY_DIR}/switch.specs" "${_pgr4_specs_pinned}")
+        set_property(TARGET renut APPEND PROPERTY LINK_DEPENDS "${_pgr4_pin_ld}")
+    endif()
     # katamari-nx (2026-11-02, the user: only these settings in the toml, the rest hardcoded; sa2-nx's design): the fixed
     # settings compiled in (src/renut_app.h BuiltInConfig), and the player's katamari.toml, written next to the NRO when
     # it is missing (DefaultConfigFile). KATAMARI_BUILTIN_CONFIG=OFF: test builds that read a full renut.toml.

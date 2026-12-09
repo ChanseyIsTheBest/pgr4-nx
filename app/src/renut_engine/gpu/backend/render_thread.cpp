@@ -184,8 +184,9 @@ REXCVAR_DEFINE_BOOL(pgr4_ring_prefetch_whole_delta, false, "PGR4/Enhancements",
   static const bool on = REXCVAR_GET(pgr4_ring_prefetch_whole_delta);
   return on && banjo::renut_gpu::g_ab_off_plain != 519;
 }
-// pgr4-nx (2026-12-09, pgr4_ring_run_delta_lines, A/B 584): see RunRingDraws.
-REXCVAR_DEFINE_BOOL(pgr4_ring_run_delta_lines, true, "PGR4/Enhancements",
+// pgr4-nx (2026-12-09, pgr4_ring_run_delta_lines, A/B 584): see RunRingDraws. Off by default (2026-12-10): no gain in
+// two balanced A/Bs (e124 -0.10 %, se 0.09 %; e132 +0.01 %, se 0.08 %).
+REXCVAR_DEFINE_BOOL(pgr4_ring_run_delta_lines, false, "PGR4/Enhancements",
                     "Renut's renderer, with pgr4_ring_draw_runs: a run keeps each draw's delta length, and the next "
                     "draw's whole delta (24 lines at most) is prefetched a draw ahead, not its first four lines; a "
                     "run's first draw and single items get their lines past six too (519's loop). Prefetches only. "
