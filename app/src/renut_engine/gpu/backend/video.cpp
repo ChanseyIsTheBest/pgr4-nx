@@ -4,7 +4,6 @@
  *          list management for the native renderer.
  */
 #include "renut_engine/gpu/backend/video.h"
-#include "renut_engine/gpu/render/render_epoch.h"  // pgr4-nx (A/B 563): g_render_epoch
 
 // ssasr-nx (2026-12-01): banjo_renut_deko3d.cpp
 bool SsasrPresentComputeOn();
@@ -1952,7 +1951,6 @@ void NoteTextureSlotDims(VideoState &s, uint32_t slot, plume::RenderTexture *tex
     if (slot < s.texture_slot_dims_ok.size())  // pgr4-nx (A/B 503)
       s.texture_slot_dims_ok[slot] = uint8_t(dims[0] && dims[1] && dims[0] <= 16384 && dims[1] <= 16384);
     ++s.texture_slot_dims_epoch;
-    ++renut::gpu::g_render_epoch;  // pgr4-nx (A/B 563): the dims epoch moves the combined one (render_epoch.h)
   }
 }
 }  // namespace

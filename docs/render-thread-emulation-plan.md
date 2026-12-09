@@ -1400,6 +1400,18 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   left the card's group set: with pgr4_card_groups on, Renut reads the groups first, so that page read as clean and a
   stale vertex or index copy could be drawn. rex_card_clear_ now zeroes both (the group after the card, behind a store
   barrier), as every other card writer did; the non-default BLUR_CARD_RUN_ALL_PAGES run macros use it too.
+  Ryujinx e94cards (banjo_renut_store_cards_verify on, 420 s): 0 copies and 0 textures changed under clean cards in
+  35 reports (~100k copies a 10 s proven by their cards, ~140k checks by the groups), 4.26 M draws checked, 0 differ.
+- **e95's four (line bench, 720 s, four targets in turn):** **561** (the fetch section's spec-line snapshot of
+  g_sc_dirty and screen_space, and the narrowing after it, only when the section runs: it is skipped at ~88 % of the
+  line's draws): **-1.40 % (se 0.09 %), kept.** **564** (DeviceForDraw's three census switches from one byte of the
+  table, a guarded static before; ImmediatePacketKeysOn from the table asked before g_immediate_key.valid's line at
+  every draw, PGR4 running without host packets): **-1.40 % (se 0.07 %), kept.** **562** (the six epochs FastDrawLocked
+  compares made EpochVars that also move one combined g_render_epoch; a draw finding it where the draw before left it
+  skips the six loads): **+0.42 % (se 0.07 %): taken out**: the six sit on two lines already (L1 hits), and the stamp's
+  own tests and its upkeep at every epoch write cost more. **563** (the slots' dims epoch through the same stamp, no
+  call into video.cpp at every fast draw): -0.77 % (se 0.09 %), but it rests on 562's stamp, and without it what
+  remains is a call into another file left out, LTO's kind of gain: taken out with 562.
 - **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
   thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
   g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:

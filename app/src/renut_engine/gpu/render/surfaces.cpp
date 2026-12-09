@@ -109,8 +109,8 @@ uint64_t g_color_info_epoch_bumps = 0;  // port 449 (render thread)
 }  // namespace
 
 void ForgetBoundTargetsLocked();  // sasrt-nx (2026-10-20): render/draw.cpp
-EpochVar g_surface_epoch{1};  // pgr4-nx (A/B 562): an EpochVar
-EpochVar g_framebuffer_epoch{1};
+uint64_t g_surface_epoch = 1;
+uint64_t g_framebuffer_epoch = 1;
 
 namespace {
 

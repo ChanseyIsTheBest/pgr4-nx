@@ -1436,8 +1436,8 @@ const char *AbName(int target) {
   case 559: return "fast pipeline entries' spec part by a stamp (pgr4_spec_stamps)";
   case 560: return "the kept key's spec test by its keep (pgr4_key_spec_by_keep)";
   case 561: return "the fetch section's spec-line snapshot only when it runs";
-  case 562: return "the six epochs by one combined epoch (pgr4_render_epoch)";
-  case 563: return "the slots' dims epoch by the combined epoch (pgr4_dims_by_render_epoch)";
+  case 562: return "the six epochs by one combined epoch (taken out: +0.42 %)";
+  case 563: return "the slots' dims epoch by the combined epoch (taken out with 562)";
   case 564: return "the hand-over's switches from the table (census struct, packet keys first)";
   case 565: return "the texture memo's match before its victim (pgr4_memo_match_first)";
   case 566: return "FillTextures' slot-skip array by its address (no g_skip_fx)";

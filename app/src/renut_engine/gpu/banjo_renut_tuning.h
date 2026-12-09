@@ -255,8 +255,6 @@ enum DrawSwitchId : uint8_t {
   kDsSpecTable,  // pgr4_spec_table (A/B 558)
   kDsSpecStamp,  // pgr4_spec_stamps (A/B 559)
   kDsKeySpecByKeep,  // pgr4_key_spec_by_keep (A/B 560)
-  kDsRenderEpoch,  // pgr4_render_epoch (A/B 562)
-  kDsDimsByEpoch,  // pgr4_dims_by_render_epoch (A/B 563)
   kDsHandOverCensus,  // A/B 564: DeviceForDraw's three census switches, one byte (1 | word << 1 | key << 2 | classes << 3)
   kDsImmediateKeys,  // A/B 564: ImmediatePacketKeysOn (pgr4_immediate_packet_keys and the host packets)
   kDsMemoMatchFirst,  // pgr4_memo_match_first (A/B 565)
