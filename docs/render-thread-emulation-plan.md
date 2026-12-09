@@ -1541,6 +1541,29 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
   (WholeGeometryTry's index buffer header prefetch left out): +0.16 % (se 0.15 %): put back. **579** (the literal runs'
   arrays not prefetched at a shader change): -0.56 % (se 0.05 %), left out for now; inside the bias above, to be
   measured again on e117+. (e118: 577 and 578 as before, their A/Bs' off halves leaving them out.)
+- **Calibration on e117 (18:28-18:45; targets 516, 998, 999 in that order, none of them read by any code, 516's gate
+  dead since 574):** **998 +0.03 % (se 0.03 %), 999 +0.15 % (se 0.15 %), 516 -0.58 % (se 0.04 %).** So the cache fix
+  took out a general bias (nulls read zero), but 516 still reads -0.6 % in its third run, first in the cycle here,
+  third on e115: it is not the slot in the cycle. No code reads the A/B word as 516 (searched: every reader compares it
+  with other numbers; the GPU round's targets end at 210, host_batch's start at 230). Not found yet. **Until it is:
+  single A/B results under ~0.6 % are not evidence** (560, 565-567, 570-573, 579's -0.56 %); 465's -0.79 %, 556's
+  -0.81 % and 576's -0.85 % are borderline; 574's -2.39 %, 178's +1.69 % and 577's +1.94 % stand. Each A/B run now
+  carries a null target.
+- **Where 516's -0.6 % came from (the same e117 run):** not the 10 s report (516's pairs read -0.12 to -0.17 ms whether
+  the report fell in their on half, their off half or neither). The six 5 s slots of the cycle (516 on/off, 998 on/off,
+  999 on/off, all the same code) averaged 28.71, 28.84, 28.78, 28.83, 28.87, 28.82 ms: the cycle's first slot, after the
+  last target's off half, ran ~0.1 ms faster, and with the order fixed (on, then off; the targets always in the same
+  places) one target's on half always had it. **e120: `pgr4_ab_balance` (on):** every other pair runs its off half
+  first and the targets' order turns by one each round (the halves' stats kept by on/off, not by half), so a place in
+  the cycle favours no target and no half. e120's first run: 516 against null 997.
+- **e119 (Ryujinx e119v: 1,853,397 draws, 0 differ):** 580 (`pgr4_kept_headers_prefetch`): the kept texture slots'
+  guest headers asked for at the fast path's start again (574 left them out; a steady draw compares them, the fast
+  path's most sampled line in e115, 0.77 %).
+- **e119's A/B (the line 19:14-19:30, the old fixed order; its log rotated at 5 MB, read from both parts):** **580
+  +1.68 % (se 0.04 %): off by default** (the kept headers' prefetch costs, as 178's did); **579 -0.07 % (se 0.04 %)**,
+  neutral (its -0.56 % on e116 was the bias), left out; **null 999 -0.65 % (se 0.04 %)**, third in the cycle: the old
+  order's bias once more, on a target no code reads. e119 clean: 28.19 ms. (The bench script now fetches a long
+  run's rotated log parts too: scratchpad lb_run2.sh.)
 
 ### Not done: the GOT (2026-12-09)
 

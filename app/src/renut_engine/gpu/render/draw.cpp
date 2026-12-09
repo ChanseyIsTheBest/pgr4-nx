@@ -17633,6 +17633,19 @@ bool TargetWritesPrefetchOffOn_slow_() {
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTargetWritesPrefetchOff,
                                             on && banjo::renut_gpu::g_ab_off_plain != 576);
 }
+// pgr4-nx (2026-12-09): off by default: A/B 580 on the line read +1.68 % (se 0.04 %), the null target beside it
+// -0.65 %: the kept headers' prefetch costs, as 178's did.
+REXCVAR_DEFINE_BOOL(pgr4_kept_headers_prefetch, false, "PGR4/Enhancements",
+                    "Renut's renderer, with pgr4_fast_prefetches_late: the kept texture slots' guest headers still "
+                    "asked for at the fast path's start (a steady draw compares them). Prefetches only. In-run A/B "
+                    "580")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(KeptHeadersPrefetchOn, ::banjo::renut_gpu::kDsKeptHeadersPrefetch)  // pgr4-nx (A/B 580)
+bool KeptHeadersPrefetchOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_kept_headers_prefetch);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsKeptHeadersPrefetch,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 580);
+}
 REXCVAR_DEFINE_BOOL(pgr4_fast_prefetches_late, true, "PGR4/Enhancements",
                     "Renut's renderer: the fast path asks for no texture slot, header or pipeline entry lines early; "
                     "FillTextures asks for the slots' lines itself in its first pass. Prefetches only. In-run A/B "
@@ -18161,7 +18174,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // headers, below).
   const u32 tex_slots_mask = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
   const bool tex_objects = memo_on_objects(g_draw_resources) && (g_draw_resources->mask & tex_slots_mask) == tex_slots_mask;
-  if (!textures_inputs && !tex_objects && early_prefetch) {
+  if (!textures_inputs && !tex_objects && (early_prefetch || (ab != 178 && KeptHeadersPrefetchOn()))) {  // (A/B 580)
     for (u32 bits = tex_slots_mask; bits; bits &= bits - 1) {
       const u32 va = f.texture_va[std::countr_zero(bits)];
       if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
