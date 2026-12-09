@@ -612,7 +612,6 @@ void BeginList(VideoState &s) {
       s.command_list->resetQueryPool(slot.pool.get(), 0, kMaxMarks);
   }
   g_recording_timed = slot.active;  // banjo-nx (2026-10-19, render-thread proposal 7)
-  ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTimed, slot.active);  // pgr4-nx (A/B 554): its mirror
   if (slot.active && slot.count + 2 < kMaxMarks)
     Write(s, slot, kOther);
 }

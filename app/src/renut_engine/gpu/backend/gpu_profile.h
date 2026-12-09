@@ -17,8 +17,6 @@
 #include <string>
 #include <string_view>
 
-#include "renut_engine/gpu/banjo_renut_tuning.h"  // pgr4-nx (A/B 554): the switch table
-
 namespace renut::gpu {
 struct VideoState;
 }
@@ -46,13 +44,7 @@ void Collect(VideoState &s, uint32_t slot);
 // banjo-nx (2026-10-19, render-thread proposal 7): whether the frame being recorded is timed (set by BeginList): labels
 // are worked out only for timed frames (with the per-shader breakdown, one frame in four).
 extern bool g_recording_timed;
-// pgr4-nx (2026-12-09, A/B 554): the flag mirrored into the switch table at each list's start (BeginList), read there
-// at every draw; until the first list of an A/B half, the flag itself.
-inline bool Timed() {
-  if (const uint8_t v = ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsTimed])
-    return v == 2;
-  return g_recording_timed;
-}
+inline bool Timed() { return g_recording_timed; }
 
 // One-shot single-frame GPU & draw/pass/resolve/barrier capture (trigger from GameMenuDialog).
 void RequestFrameDiagCapture();

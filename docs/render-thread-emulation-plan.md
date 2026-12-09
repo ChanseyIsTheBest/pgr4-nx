@@ -1375,6 +1375,15 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   when a resolve trace, an S4 frame capture or a stream dump is configured (FdlDiagAnySw), its trace count likewise;
   the depth restore's switch before the write sequence's global (off for PGR4); the workload counters' switch
   (deadpool_switch_profiler_counters) and RrNoteDraw's two statics through the table.
+- **e91's four (line bench, 720 s, four targets in turn; e91 as a whole ~36 ms a frame, a slow layout):** **555
+  -1.51 % (se 0.07 %), kept.** **556** (RunRingDraws asks for the ring run's lines 1-3 at its start: the drawing thread
+  wrote them, a cross-core miss each when the loop first read an entry there): **-0.34 % (se 0.09 %), kept.** **557**
+  (the capture give-back's two pool switches through the table, filled only by the render thread; PagesClean reading
+  the steady census' table byte instead of FastDrawLocked storing g_cards_census at every draw): **-0.15 % (se
+  0.07 %), kept.** **554** (the fifth batch: the counts switch at every counter, gpu_profile::Timed mirrored into the
+  table at each BeginList, the repeat ring's GPU-round answer, ExactStreamsOn / DepthHandOverSampledOn / BoolSpecOn at
+  draw.cpp's sites): **+0.31 % (se 0.09 %): taken out** (which part cost is not known; the Timed mirror's store at each
+  list, the only store into the table outside its fills, is the likeliest).
 - **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
   thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
   g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:

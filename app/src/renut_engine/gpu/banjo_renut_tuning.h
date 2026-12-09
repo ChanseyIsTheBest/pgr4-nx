@@ -273,17 +273,8 @@ enum DrawSwitchId : uint8_t {
   kDsDiagGpuShaders,
   kDsConstNanFlush,
   kDsDmcWideAlpha,
-  // The fifth batch (A/B 554): the 10 s line's counts switch (Latch().counts, at every counter), the GPU profile's
-  // timed flag (gpu_profile::Timed, mirrored at each list's start), the repeat ring's GPU-round answer, and three
-  // switches that take the A/B half (exact streams, the sampled depth hand-over, the bool specialisation) at the
-  // render thread's own sites.
-  kDsBatch5First,
-  kDsCounts = kDsBatch5First,
-  kDsTimed,
-  kDsRepeatRing,
-  kDsExactStreams,
-  kDsDepthHandOverSampled,
-  kDsBoolSpec,
+  // (The fifth batch, A/B 554 -- the counts switch, the GPU profile's timed flag mirrored at each list's start, the
+  // repeat ring's answer, three A/B switches at the render thread's sites -- measured +0.31 % on the line: taken out.)
   // The sixth batch (A/B 555): the draw's last fixed reads: whether any per-draw diagnostic that FastDrawLocked's entry
   // test reads (the resolve trace, the S4 frame capture, the stream dump) is configured, the workload counters' switch
   // (deadpool_switch_profiler_counters) and pgr4_rr_covered_skip (RrNoteDraw).
@@ -311,13 +302,12 @@ void ResetDrawSwitches();  // AbApply: every switch asked again in the new half
 // with one load of the table's own line more (the first form called out here at every read: an off half 4 ms slower
 // than the code before it, so that half was no baseline).
 // Whether this half may keep answer 'id' in the table: the table on, not A/B 544's off half, nor 546's for the second
-// batch, nor 547's for the third, nor 548's for the fourth, nor 554's for the fifth, nor 555's for the sixth, nor 557's for the seventh.
+// batch, nor 547's for the third, nor 548's for the fourth, nor 555's for the sixth, nor 557's for the seventh.
 [[gnu::always_inline]] inline bool DrawSwitchAllowed(unsigned id) {
   return g_draw_switches.v[kDsTableOn] && g_ab_off_plain != 544 &&
          (g_ab_off_plain != 546 || id < kDsAsuraShadowDirtyRectOn || id >= kDsBatch3First) &&
          (g_ab_off_plain != 547 || id < kDsBatch3First || id >= kDsBatch4First) &&
-         (g_ab_off_plain != 548 || id < kDsBatch4First || id >= kDsBatch5First) &&
-         (g_ab_off_plain != 554 || id < kDsBatch5First || id >= kDsBatch6First) &&
+         (g_ab_off_plain != 548 || id < kDsBatch4First || id >= kDsBatch6First) &&
          (g_ab_off_plain != 555 || id < kDsBatch6First || id >= kDsBatch7First) &&
          (g_ab_off_plain != 557 || id < kDsBatch7First);
 }
@@ -352,11 +342,6 @@ template <typename F>
   if (!g_latched.ready) [[unlikely]]
     LatchTuning();
   return g_latched;
-}
-// pgr4-nx (2026-12-09, A/B 554): the counts' switch (banjo_renut_draw_counts, latched: fixed) through the switch table:
-// every counter of the 10 s line asks it.
-[[gnu::always_inline]] inline bool CountsOnSw() {
-  return DrawSwitchValue(kDsCounts, [] { return Latch().counts; });
 }
 
 // A relative path from a key (renut_pipeline_list) next to the executable rather than in the working directory, which
@@ -437,7 +422,7 @@ extern uint64_t g_ab_draws;
   // The A/B halves' draw count (a plain add) is kept with the counts off too (the base, port 244): a measured run's
   // in-run A/B keeps its draws a frame and microseconds a draw.
   ++g_ab_draws;
-  if (!CountsOnSw())  // pgr4-nx (A/B 554)  // banjo-nx (2026-11-20, batch #4)
+  if (!Latch().counts)  // banjo-nx (2026-11-20, batch #4)
     return;
   std::atomic<uint64_t> &c = reused ? g_shared_reused : g_shared_uploaded;
   c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -549,7 +534,7 @@ bool RecordWorkerAbOn();
 // every texture path's memo answers) and skipped with log_level "off" (the 10 s line is all that reads it).
 extern std::atomic<uint64_t> g_words_viewed, g_words_copied;
 [[gnu::always_inline]] inline void CountDepthWords(bool viewed) {
-  if (!CountsOnSw())  // pgr4-nx (A/B 554)
+  if (!Latch().counts)
     return;
   std::atomic<uint64_t> &c = viewed ? g_words_viewed : g_words_copied;
   c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -566,7 +551,7 @@ void CountDepthResolveSkip(int what);
 // inline and skipped with log_level "off", as CountDepthWords (1.0 million calls a 10 s in the city: a draw's).
 extern std::atomic<uint64_t> g_depth_float_sampled;
 [[gnu::always_inline]] inline void CountDepthFloatSampled() {
-  if (!CountsOnSw())  // pgr4-nx (A/B 554)
+  if (!Latch().counts)
     return;
   g_depth_float_sampled.store(g_depth_float_sampled.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
@@ -763,7 +748,7 @@ void CountKickSubmit(int what);
 // sasrt-nx (2026-11-09, RT4; port 54): inline, as CountSharedConstants.
 extern std::atomic<uint64_t> g_pushed[4];
 [[gnu::always_inline]] inline void CountPushedConstants(uint64_t bytes, int what) {
-  if (!CountsOnSw())  // pgr4-nx (A/B 554)  // banjo-nx (2026-11-20, batch #4)
+  if (!Latch().counts)  // banjo-nx (2026-11-20, batch #4)
     return;
   g_pushed[what].store(g_pushed[what].load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
 }
