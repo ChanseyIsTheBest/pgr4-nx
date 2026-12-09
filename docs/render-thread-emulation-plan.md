@@ -1577,6 +1577,52 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
   frame, each ~10-20 us); of the binds ~15 a frame missed for "another entry": with ~1,000 textures in 2,048 sets a few
   sets hold five or more, and the oldest-frame victim then evicts each of them every frame. The off half indexes the
   first 2,048 sets as before.
+- **e122 (Ryujinx e122v: 2,478,285 draws, 0 differ; the line 20:49-21:05, balanced, 900 s):** **581 -0.13 % (se 0.09 %)**,
+  kept (exact; that run's memo missed for another entry ~4 times a frame, not e115's ~15: the count moves from run to
+  run); **506 -0.32 % (se 0.08 %)**, kept; **null 999 -0.07 % (se 0.09 %)**. The run averaged ~26.9 ms busy a frame.
+- **582 (`pgr4_mesh_objects_16k`, e123):** the mesh objects as 8,192 sets of two (16,384 entries, 5 MB): on the line
+  ~46 objects a frame were made again ("other keys or none" ~14,700 a 10 s): ~2,000 meshes a frame in 4,096 sets of
+  two leave dozens of sets with three or more, which evict each other every frame (each such draw down the old
+  geometry path). The off half indexes the first 4,096 sets as before.
+- **e123 (581 and 582 on): clean 26.29 ms busy at 2,830 draws a frame, 9.29 us a draw** (21:16-21:20; e121 9.53 us).
+  **Its balanced A/B (21:25-21:42, 900 s, ~28 pairs each): 582 -0.69 % (se 0.10 %)**, kept; **581 -0.73 % (se
+  0.09 %)** (e122's run read -0.13 %: together, kept); **null 998 +0.02 % (se 0.09 %)**. The bigger tables' footprint
+  (5 MB of mesh objects against the A57's 2 MB L2) did not cost: a frame touches the same entries either way.
+- **583 (`pgr4_chain_fields_skip`, e124):** with the words' fields on, DeviceForDraw still worked out each delta's
+  chunks' fields (ChainFields, a table load a changed chunk) and then overwrote them; they fed only the 10 s line's
+  "fewer fields than their chunks" count, which now reads 0. ~6 % of DeviceForDraw's samples in e121.
+- **584 (`pgr4_ring_run_delta_lines`, e124):** a ring run's next draw had only its delta's first four lines
+  prefetched; deltas average ~6 lines (the header, ~2.4 chunks, ~2.7 constant groups), written on the game thread's
+  core ~0.6 frame before and out of the L2 by then: DeviceForDraw's constant group copies waited on lines 4-5 (~14 %
+  of its samples). The run keeps each draw's line count (12 bytes in the run's spare room); the next draw's lines 4
+  to its end (24 at most) are asked for a draw ahead, and a run's first draw gets its count for PrefetchItem's loop.
+- **e124's balanced A/B (21:57-22:12, 1,200 s, 28-30 pairs each; 26.6 ms busy):** **582 -1.37 % (se 0.11 %)**,
+  **583 -0.49 % (se 0.08 %)**, both kept; **584 -0.10 % (se 0.09 %)**: no gain shown, left on (prefetches only);
+  **null 997 -0.04 % (se 0.10 %)**.
+  Ryujinx e124v (22:16-22:23, every verify on): 3,684,471 draws checked, 0 differ; the usual 10 warnings.
+- **587 (`pgr4_fast_pipeline_prefetch`, e126):** a draw whose key's inputs may have changed (another render state
+  answer, primitive word, shaders or declaration: the material changes) looked its fast pipeline entry up after the
+  spec section, and the entry's first load was FastDrawLocked's second hottest line in e123 (0.76 % of the render
+  thread). The set (the entry's two lines, the other way's first) is asked for as soon as its index's inputs are
+  known, right after the render state's answer.
+- **e126's balanced A/B (22:37-22:52, 1,200 s, 28-30 pairs each):** **585 -0.19 % (se 0.08 %)**, kept; **586 +0.19 %
+  (se 0.08 %)**: the inline copy made setVertexBuffers slower than the memcpy call it replaced (0.15 -> 0.36 ms a
+  frame against memcpy's -0.09): taken out; **587 -0.03 % (se 0.08 %)**: no gain, taken out; **null 999 +0.05 %**.
+- **The data layout lottery, seen (2026-12-09 ~23:00):** e126's run as a whole read 29.2 ms busy against e124's
+  26.6 ms at the same line, with the same clocks (CPU 1020 MHz, memory 1600 MHz) and GPU time (23.8 ms): both halves
+  of every target paid it. Every memory-bound function grew alike (DeviceForDraw +26 %, Give +24 %, RunRingDraws
+  +24 %, FastDrawLocked +14 %), not one function's code. The sections: .data and .bss start 4 KB later in e124 than in
+  e123 and 8 KB later again in e125 and e126 (the code before them grew past a page): every global's place in the
+  A57's 2-way, 16 KB-a-way L1 sets moved against the heap and the stack, which did not. Pinning that phase (or the hot
+  globals' placement) is a layout change, which waits for the user's word; judge single changes by in-run A/B only.
+- **Where the render thread's memcpy goes (the profiler's lrleaf lines, e121's line):** FlushVertexFillsLocked's fetch
+  data copies at the kick ~38 % (~1.1 MB a frame of buffers the game rewrites each frame: the copy is the snapshot,
+  kept), ResetBound ~17 %, the recorder's setVertexBuffers ~13 %, the rest scattered.
+- **585 (`pgr4_reset_bound_in_place`, e125):** ResetBound (each command list's first draw, ~3 a frame) assigned
+  `g_bound = Bound{}`: a 25 KB temporary value-initialised on the stack and copied over. Now value-initialised in
+  place: the same state, no copy.
+- **586 (`pgr4_record_small_arrays_inline`, e125):** the recorder's PutArray called memcpy for a few dozen bytes (the
+  stream views and slots at each stream bind): up to 256 bytes are copied inline.
 
 ### Not done: the GOT (2026-12-09)
 

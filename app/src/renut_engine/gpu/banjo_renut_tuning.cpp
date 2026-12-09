@@ -1457,6 +1457,10 @@ const char *AbName(int target) {
   case 579: return "the literal runs' arrays not prefetched at a shader change";
   case 580: return "the kept texture slots' headers prefetched at the fast path's start (pgr4_kept_headers_prefetch)";
   case 581: return "the texture memo as 4,096 sets of four (pgr4_texture_memo_16k)";
+  case 582: return "the mesh objects as 8,192 sets of two (pgr4_mesh_objects_16k)";
+  case 583: return "no chunk fields beside the words' (pgr4_chain_fields_skip)";
+  case 584: return "a ring run's next delta prefetched whole (pgr4_ring_run_delta_lines)";
+  case 585: return "the bound state reset in place (pgr4_reset_bound_in_place)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

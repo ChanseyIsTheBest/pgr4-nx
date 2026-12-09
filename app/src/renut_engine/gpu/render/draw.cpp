@@ -3158,8 +3158,20 @@ void TrackConvertedStream(const PendingStreamFill &f, const u8 *src = nullptr) {
 
 // banjo-nx (2026-10-27, render thread night): the reset out of line and cold: Bound is about 25 KB, and inlined into the
 // draw functions its temporary made FastDrawLocked's stack frame 31 KB (3.4 KB before; b12's objdump).
+// pgr4-nx (2026-12-09, pgr4_reset_bound_in_place, A/B 585): value-initialised where it is, not a 25 KB temporary on the
+// stack value-initialised and then copied over it (~17 % of the render thread's memcpy samples on the line). The
+// same object.
+REXCVAR_DEFINE_BOOL(pgr4_reset_bound_in_place, true, "PGR4/Enhancements",
+                    "Renut's renderer: a new command list's bound state reset in place, not built on the stack and "
+                    "copied (25 KB). The same state. In-run A/B 585")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static_assert(std::is_trivially_destructible_v<Bound>, "ResetBound's placement new ends the old one's lifetime");
 [[gnu::cold, gnu::noinline]] void ResetBound(uint64_t generation) {
-  g_bound = Bound{};
+  static const bool in_place = REXCVAR_GET(pgr4_reset_bound_in_place);
+  if (in_place && banjo::renut_gpu::g_ab_off_plain != 585)
+    ::new (static_cast<void *>(&g_bound)) Bound{};
+  else
+    g_bound = Bound{};
   g_bound.generation = generation;
 }
 [[gnu::always_inline]] inline void SyncBound(VideoState &s) {  // banjo-nx (2026-10-27): inline (a call a draw)
@@ -9884,7 +9896,20 @@ constexpr u32 kMeshStreams = 3;     // meshes of more streams take the old path
 // 2.5 MB (320-byte entries from pgr4-nx's A/B 538; 2 MB before). banjo-nx (2026-10-27): 8,192 (4,096 before): the
 // console's city made about 340,000 objects per 10 s for about
 // 300,000 answers (each submesh is its own key: its base, count and first index).
-constexpr u32 kMeshEntries = 8192;
+// pgr4-nx (2026-12-09, pgr4_mesh_objects_16k, A/B 582): 16,384 (5 MB), 8,192 sets of two; the A/B's off half indexes
+// the first 8,192 as before.
+constexpr u32 kMeshEntries = 16384;
+REXCVAR_DEFINE_BOOL(pgr4_mesh_objects_16k, true, "PGR4/Enhancements",
+                    "Renut's renderer: the mesh objects in 8,192 sets of two (16,384 entries, 5 MB), not 4,096: a "
+                    "frame's meshes crowded some sets past two and were made again every frame. Exact. In-run A/B "
+                    "582")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(MeshObjects16kOn, ::banjo::renut_gpu::kDsMeshObjects16k)  // pgr4-nx (A/B 582)
+bool MeshObjects16kOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_mesh_objects_16k);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshObjects16k,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 582);
+}
 // banjo-nx (2026-10-27, ARM pass): a hit within an interval reads lines 0-2 only (it read all four before: the streams,
 // the index copy and is32 sat on line 3 with the guest ranges, which only a new interval's proof reads).
 struct alignas(64) MeshObject {
@@ -10096,15 +10121,16 @@ bool MeshProbeMake(const GuestDevice &device, const DrawCall &call, const Shader
   // The entry's lines, while the index buffer's header comes in.
   if (!g_mesh_objects) [[unlikely]]
     g_mesh_objects = new MeshObject[kMeshEntries]();
-  p.entry = &g_mesh_objects[(h * 0x9E3779B97F4A7C15ull) >> 51];
-  static_assert(kMeshEntries == 1u << 13);
+  const u32 mesh_shift = MeshObjects16kOn() ? 50u : 51u;  // pgr4-nx (A/B 582): 16,384 entries, else the first 8,192
+  p.entry = &g_mesh_objects[(h * 0x9E3779B97F4A7C15ull) >> mesh_shift];
+  static_assert(kMeshEntries == 1u << 14);
   // pgr4-nx (2026-12-09, A/B 575): the four lines a hit reads; line 3 (the guest ranges) only in the off half.
   for (u32 line = 0; line < sizeof(MeshObject); line += 64)
     if (line != 192 || !MeshPrefetchHitLinesOn())
       __builtin_prefetch(reinterpret_cast<const char *>(p.entry) + line);
   // pgr4-nx (A/B 470): the set's other entry's key line too (its index differs in the lowest bit only).
   if (MeshTwoWayOn())
-    __builtin_prefetch(&g_mesh_objects[((h * 0x9E3779B97F4A7C15ull) >> 51) ^ 1u]);
+    __builtin_prefetch(&g_mesh_objects[((h * 0x9E3779B97F4A7C15ull) >> mesh_shift) ^ 1u]);
   if (call.indexed) {
     if (!have_ib)
       return false;

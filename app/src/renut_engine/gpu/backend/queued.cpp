@@ -1021,6 +1021,18 @@ bool ChainWordFieldsOn_slow_() {
   static const bool on = REXCVAR_GET(pgr4_chain_word_fields);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainWordFields, on && banjo::renut_gpu::g_ab_off_plain != 485);  // A/B 485
 }
+// pgr4-nx (2026-12-09, pgr4_chain_fields_skip, A/B 583): see DeviceForDraw.
+REXCVAR_DEFINE_BOOL(pgr4_chain_fields_skip, true, "PGR4/Enhancements",
+                    "Renut's renderer, with pgr4_chain_word_fields: a delta's chunks' fields not worked out beside "
+                    "its words' (they fed only the 10 s line's narrowed count, which then reads 0). Exact. In-run "
+                    "A/B 583")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(ChainFieldsSkipOn, ::banjo::renut_gpu::kDsChainFieldsSkip)  // pgr4-nx (A/B 583)
+bool ChainFieldsSkipOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_chain_fields_skip);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainFieldsSkip,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 583);
+}
 
 // pgr4-nx (2026-12-07, the emulation plan's part 1; pgr4_immediate_packet_keys): the host packets' key for the delta
 // chain's draws. A packet (render/draw.cpp HostPacket) keeps a draw's derived answers (the shaders' records, host shaders
@@ -1988,12 +2000,16 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.seq = g_chain_seq = seq;
     g_chain_hint.changed[0] = consecutive ? h.chunks[0] | resume0 : ~uint64_t(0);
     g_chain_hint.changed[1] = consecutive ? h.chunks[1] | resume1 : ~uint64_t(0);
-    g_chain_hint.fields = consecutive ? ChainFields(h.chunks) | resume_fields : kFieldsAll;  // banjo-nx (2026-10-26)
-    g_chain_vs_dirty |= h.vs;
-    g_chain_ps_dirty |= h.ps;
     // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the fields of the words that changed, before each chunk is
     // copied over the device copy (which is the chain's previous draw's device when consecutive).
     const bool word_fields = consecutive && ChainWordFieldsOn();
+    // pgr4-nx (2026-12-09, pgr4_chain_fields_skip, A/B 583): with the words' fields, the chunks' fields (a table load a
+    // changed chunk) fed only the 10 s line's narrowed count: worked out in 583's off half only.
+    const bool chunk_fields = !word_fields || !ChainFieldsSkipOn();
+    g_chain_hint.fields =
+        consecutive ? (chunk_fields ? ChainFields(h.chunks) : 0u) | resume_fields : kFieldsAll;  // banjo-nx (2026-10-26)
+    g_chain_vs_dirty |= h.vs;
+    g_chain_ps_dirty |= h.ps;
     const bool word_census = consecutive && sw.word_census;
     u32 changed_fields = 0;
     for (u32 word = 0; word < 2; ++word) {
@@ -2022,7 +2038,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       // (One writer: plain loads and stores, no read-modify-write a draw; the 10 s line may lose a count to a reset.)
       g_word_fields_deltas.store(g_word_fields_deltas.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
       changed_fields |= resume_fields;  // pgr4-nx (A/B 541): and the whole copy's, when resumed
-      if (changed_fields != g_chain_hint.fields)
+      if (chunk_fields && changed_fields != g_chain_hint.fields)  // (A/B 583: counted in its off half only)
         g_word_fields_narrowed.store(g_word_fields_narrowed.load(std::memory_order_relaxed) + 1,
                                      std::memory_order_relaxed);
       g_chain_hint.fields = changed_fields;
