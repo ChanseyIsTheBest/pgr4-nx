@@ -1167,8 +1167,11 @@ void RunRingDraws(void *arg) {
     if (n > 11)
       __builtin_prefetch(lines + 192);
   }
+  // pgr4-nx (2026-12-09, A/B 577): the next draw's lines below, but in 577's off half (left out there: +1.94 % on the
+  // line, se 0.05 %: these, a draw ahead, pay).
+  const bool next_prefetch = banjo::renut_gpu::g_ab_off_plain != 577;
   for (uint32_t i = 0; i < n; ++i) {
-    if (i + 1 < n) {
+    if (next_prefetch && i + 1 < n) {
       if (const auto *a = static_cast<const char *>(run.draw[i + 1].arg)) {
         __builtin_prefetch(a);
         __builtin_prefetch(a + 64);

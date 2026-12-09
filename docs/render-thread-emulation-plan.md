@@ -1520,6 +1520,27 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
 - **575 and 576 (e115):** the mesh object's prefetch asks for the four lines a hit reads, not line 3 (the guest
   ranges, read only for a new interval's proof) (`pgr4_mesh_prefetch_hit_lines`); the targets' write counters are not
   prefetched at the texture section (`pgr4_target_writes_prefetch_off`): both ungated prefetches before.
+- **e115 (Ryujinx e115v: 3,885,794 draws, 0 differ; clean 17:04-17:08): 28.06 ms busy at 2,834 draws a frame, 9.90 us a
+  draw** (e113 29.01). The line, 900 s, three targets in turn (~28 pairs each): **574 -2.39 % (se 0.04 %), kept**
+  (178's off half as the default: the largest single gain of the day after the inlining pass). **576 -0.85 % (se
+  0.04 %), kept.** **575 +0.57 % (se 0.05 %): off by default** (the guest ranges' line is worth asking for).
+- **e116: three more ungated prefetches under A/B, each left out by default:** 577 (RunRingDraws' next-draw capture and
+  delta lines), 578 (WholeGeometryTry's index buffer header prefetch right before its own loads; 465's at the fast
+  path's start stays), 579 (the literal runs' arrays at a shader change).
+- **501, 506, 516 measured again on e115 (17:38-17:53):** 501 +0.01 % (se 0.03 %; a no-op since 574 left out the
+  pass it gates), **506 -0.60 % (se 0.16 %), kept**, **516 -0.63 % (se 0.04 %)** although its halves run the same code
+  since 574 (g_fill_prefetched is never set): every one of its pairs -0.12 to -0.27 ms. **A bias of the in-run A/B
+  found:** the fast pipeline cache's set index hashed `misc`, which carries the A/B word (bits 16 up), so each
+  target's off half had a set layout of its own with conflicts of its own; 516's happened to cost 0.18 ms a frame,
+  501's nothing. Every A/B since the A/B word went into `misc` carries such a target-number bias of up to ~0.6 %:
+  results under ~0.7 % (560, 565-567, 570-573, 576...) are uncertain, though each of those is exact and costs nothing
+  measurable either way. e117: the set from `misc & 0xFFFF` (an entry still compares the whole misc, so pipelines
+  never cross halves; with no A/B running nothing moves). Null targets (no code reads them) calibrate from now on.
+- **e116 (Ryujinx e116v: 2,515,567 draws, 0 differ; the line 18:06-18:22, before e117's fix):** **577** (the ring run's
+  next-draw prefetches left out): **+1.94 % (se 0.05 %): put back** (a whole draw ahead, they land in time). **578**
+  (WholeGeometryTry's index buffer header prefetch left out): +0.16 % (se 0.15 %): put back. **579** (the literal runs'
+  arrays not prefetched at a shader change): -0.56 % (se 0.05 %), left out for now; inside the bias above, to be
+  measured again on e117+. (e118: 577 and 578 as before, their A/Bs' off halves leaving them out.)
 
 ### Not done: the GOT (2026-12-09)
 

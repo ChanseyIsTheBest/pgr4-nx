@@ -1451,6 +1451,9 @@ const char *AbName(int target) {
   case 574: return "the fast path's early prefetches left to FillTextures (pgr4_fast_prefetches_late; 178's off half)";
   case 575: return "the mesh object's prefetch: the four lines a hit reads (pgr4_mesh_prefetch_hit_lines)";
   case 576: return "the targets' write counters not prefetched (pgr4_target_writes_prefetch_off)";
+  case 577: return "the ring run's next-draw prefetches (off half: none)";
+  case 578: return "WholeGeometryTry's index buffer header prefetch (off half: none; 465's stays)";
+  case 579: return "the literal runs' arrays not prefetched at a shader change";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

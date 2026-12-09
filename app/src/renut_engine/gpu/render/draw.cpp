@@ -10714,8 +10714,11 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   } else if (call.indexed) {
     ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
     if (ib) {
-      __builtin_prefetch(ib);
-      __builtin_prefetch(reinterpret_cast<const char *>(ib) + sizeof(d3d::IndexBuffer) - 1);
+      if (banjo::renut_gpu::g_ab_off_plain == 578) {  // pgr4-nx (2026-12-09, A/B 578): left out in its off half only (+0.16 %)
+      } else {
+        __builtin_prefetch(ib);
+        __builtin_prefetch(reinterpret_cast<const char *>(ib) + sizeof(d3d::IndexBuffer) - 1);
+      }
       ib_words[0] = u32(ib->resource.Common);
       ib_words[1] = u32(ib->Address);
       ib_words[2] = u32(ib->Size);
@@ -16945,7 +16948,11 @@ inline u32 FastPipelineIndex(uint64_t rs_epoch, const ShaderCacheEntry *vs, cons
   uint64_t h = rs_epoch * 0x9E3779B97F4A7C15ull;
   h ^= (uint64_t(reinterpret_cast<uintptr_t>(vs)) >> 4) * 0xFF51AFD7ED558CCDull;
   h ^= (uint64_t(reinterpret_cast<uintptr_t>(ps)) >> 4) * 0xC4CEB9FE1A85EC53ull;
-  h ^= layout_hash + misc;
+  // pgr4-nx (2026-12-09): the set from misc without its A/B bits (16 up): an entry still compares the whole misc, so no
+  // pipeline crosses halves, but each A/B target's off half had a set layout of its own, with conflicts of its own:
+  // A/B 516, whose halves run the same code since 574, read -0.63 % (se 0.04 %), 501's 0.0 %. Measuring only:
+  // without an A/B (the A/B word 0) the sets are as before.
+  h ^= layout_hash + (misc & 0xFFFFu);
   return u32(h ^ (h >> 29)) & (kFastPipelines - 1);
 }
 // banjo-nx (2026-10-27, banjo_renut_diag_draw_kinds): the last draw's kind, fields and path, set by FastDrawLocked and
@@ -17606,7 +17613,8 @@ REXCVAR_DEFINE_BOOL(pgr4_profile_mark_kept, true, "PGR4/Enhancements",
                     "label for the GPU profile itself instead of binding the targets again at every draw of a timed "
                     "frame. The same pixels. In-run A/B 571")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(pgr4_mesh_prefetch_hit_lines, true, "PGR4/Enhancements",
+// pgr4-nx (2026-12-09): off by default: A/B 575 on the line read +0.57 % (se 0.05 %): the guest ranges' line pays.
+REXCVAR_DEFINE_BOOL(pgr4_mesh_prefetch_hit_lines, false, "PGR4/Enhancements",
                     "Renut's renderer: a mesh object's prefetch asks for the lines a hit reads, not the guest "
                     "ranges' line. Prefetches only. In-run A/B 575")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -18791,7 +18799,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const u32 *vs_used = vs->entry ? vs->entry->floatConstants : kAllRegisters;
   const u32 *ps_used = !ps ? kNoRegisters : ps->entry ? ps->entry->floatConstants : kAllRegisters;
   // banjo-nx (2026-10-27, constants): the literal runs' arrays (the runs object came with the shader change's prefetch).
-  if (shaders_changed) {
+  // pgr4-nx (2026-12-09, A/B 579): only in 579's off half.
+  if (shaders_changed && ab == 579) {
     for (const ShaderRecord *r : {vs, ps}) {
       if (const auto *lr = r ? static_cast<const LiteralRuns *>(DrawSummaryOf(*r).literal_runs) : nullptr) {
         // banjo-nx (2026-10-28): one block now: its first lines, with no load of the object first.
