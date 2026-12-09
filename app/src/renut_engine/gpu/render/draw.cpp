@@ -6876,6 +6876,10 @@ uint64_t g_tex_slot_skip_checked = 0, g_tex_slot_skip_differ = 0, g_tex_slot_ski
 // The fast path's effects array (FastState::fx, set by FastDrawLocked): the only caller array the skip trusts (another
 // caller's stack array can sit at the same address on a later call with other contents).
 const BindEffects *g_skip_fx = nullptr;
+// pgr4-nx (2026-12-09, A/B 566): the fast state's own slot effects (FastState::fx), the only array g_skip_fx was
+// ever set to (FastDrawLocked, before each of its FillTextures calls; DrawStateLocked passes its own or none): the
+// test by that fixed address, not a global stored at every fast draw. Defined after FastState.
+inline const BindEffects *FastSlotFx();
 // banjo-nx (2026-10-28, per-draw night): banjo_renut_point_fast_state (A/B 59).
 inline bool PointFastStateOn() {
   PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsPointFastStateOn);  // pgr4-nx (A/B 544)
@@ -7512,7 +7516,9 @@ ReuseRing g_reuse_fetch, g_reuse_textures;
   const bool objects_verify = PGR4_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtObjectsVerify, REXCVAR_GET(banjo_renut_resource_objects_verify));  // pgr4-nx (A/B 547)
   const DrawResources *const objs = memo_on_objects(g_draw_resources);
   // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip, not in the verify forms (they compare the whole way's words).
-  const bool slot_skip = slot_fx && slot_fx == g_skip_fx && TextureSlotSkipOn() && !objects_verify &&
+  const bool slot_skip = slot_fx &&
+                         (banjo::renut_gpu::g_ab_off_plain != 566 ? slot_fx == FastSlotFx() : slot_fx == g_skip_fx) &&
+                         TextureSlotSkipOn() && !objects_verify &&
                          !PersistentSharedVerifyOn();
   const bool epoch_prefetch = TextureEpochPrefetchOn();  // pgr4-nx (A/B 508)
   if (fill_timing) [[unlikely]] {
@@ -16759,6 +16765,7 @@ uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
 }
 FastState g_fast_single;
 inline FastState &Fast() { return g_fast_single; }
+inline const BindEffects *FastSlotFx() { return g_fast_single.fx; }  // pgr4-nx (A/B 566)
 
 // banjo-nx (2026-10-28, host packets, banjo_renut_host_packets; the user's mandate): a replayed draw's derived state kept
 // by its packet key (ChainHint::packet_key: the device words these answers read, guest/command_buffers.cpp
@@ -17561,7 +17568,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                                        u32(cfg.verify) << 4);
   }
   FastState &f = Fast();
-  g_skip_fx = f.fx;  // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip's array
+  if (banjo::renut_gpu::g_ab_off_plain == 566)  // pgr4-nx (A/B 566): FillTextures tests FastSlotFx() instead
+    g_skip_fx = f.fx;  // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip's array
   // banjo-nx (2026-10-27, render thread night): the A/B half read once (it changes between frames, on this thread).
   const int ab = banjo::renut_gpu::g_ab_off_plain;
   if (!cfg.on || !IsDeko3DSw() || ab == 25)

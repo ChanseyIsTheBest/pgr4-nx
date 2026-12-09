@@ -1440,6 +1440,7 @@ const char *AbName(int target) {
   case 563: return "the slots' dims epoch by the combined epoch (pgr4_dims_by_render_epoch)";
   case 564: return "the hand-over's switches from the table (census struct, packet keys first)";
   case 565: return "the texture memo's match before its victim (pgr4_memo_match_first)";
+  case 566: return "FillTextures' slot-skip array by its address (no g_skip_fx)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
