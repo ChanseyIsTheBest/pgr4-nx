@@ -1498,6 +1498,28 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
   DrawStateLockedInner's first tests (the draw-state keys' read with the cull-both key, kDsCullBoth; the inert draws'
   gpu_round answer, kDsInertDraws) from the switch table, whose lines are warm by then: their own lines missed L1 at
   most draws (0.37 % + 0.14 % in e105) (e113).
+- **e113 clean (Ryujinx e113v: 3,347,311 draws, 0 differ; the line 15:59-16:04): 29.01 ms busy at 2,834 draws a
+  frame, 10.24 us a draw**, against e102's 28.05 although e113 holds every A/B-kept change since (568, 570-573) and
+  more calls taken out. By function: FastDrawLocked +1.09 ms (0.34 of it the code moved into it: same_inputs/answers,
+  SetUserClipPlane's head), Give +0.29, WholeGeometryTry +0.63; the calls taken out and memcmp fell as meant. The
+  clean runs of these builds spread ~1 ms (e101 28.65, e102 28.05, e105 28.35, e113 29.01, the A/B runs' averages
+  27.5-29.0) with per-function swings of 0.3-1 ms that follow no code change: the layout lottery of the A57's 2-way
+  L1. Only the in-run A/Bs measure single changes; the clean runs are markers. One cause seen: g_prebuild_epoch (read
+  at every fast draw, written by the prebuild workers) moved in e100 onto the pipeline map's line: alignas(64) now.
+- **Old prefetch A/Bs measured again on e113 (the line, 16:09-16:25, 900 s, three targets in turn, ~29 pairs each):**
+  **177** (the shader change's prefetches): +0.04 % (se 0.06 %), neutral. **178** (the fast path's texture slots',
+  kept slots' headers' and pipeline entry's prefetches; its off half leaves FillTextures to ask for the slots' lines in
+  its own first pass, A/B 516's rule): **the prefetches cost +1.69 % (se 0.04 %)**: the off half is the new default as
+  **574** (`pgr4_fast_prefetches_late`, e114; 574's off half puts them back). **465** (the index buffer header asked for
+  as the fast path starts): **-0.79 % (se 0.05 %)**, still paying, kept. Since the inlining pass the fast path reaches
+  FillTextures much sooner, so prefetches issued at its start no longer have time to land and only crowd the miss
+  queue; FillTextures' own pass, just before the reads, does better.
+- **Three more measured again on e113 (16:33-16:49, 900 s, ~29 pairs each):** **463** (mesh reproofs' copies and cards
+  prefetched) -0.05 % (se 0.05 %); **466** (the render ring's next-item prefetch) -0.20 % (se 0.05 %); **556** (the ring
+  run's later lines at its start) **-0.81 % (se 0.05 %)** (-0.34 % in e91): all three still pay, kept.
+- **575 and 576 (e115):** the mesh object's prefetch asks for the four lines a hit reads, not line 3 (the guest
+  ranges, read only for a new interval's proof) (`pgr4_mesh_prefetch_hit_lines`); the targets' write counters are not
+  prefetched at the texture section (`pgr4_target_writes_prefetch_off`): both ungated prefetches before.
 
 ### Not done: the GOT (2026-12-09)
 

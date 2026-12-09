@@ -305,6 +305,9 @@ enum DrawSwitchId : uint8_t {
   kDsClipPlaneSkip,  // pgr4-nx (2026-12-09): deadpool_clip_plane_skip
   kDsCullBoth,  // pgr4-nx (2026-12-09): the draw-state keys read, and sasrt_gpu_skip_cull_both's
   kDsInertDraws,  // pgr4-nx (2026-12-09): sasrt_gpu_skip_inert_draws' gpu_round answer
+  kDsFastPrefetchesLate,  // pgr4-nx (A/B 574)
+  kDsMeshPrefetchHitLines,  // pgr4-nx (A/B 575)
+  kDsTargetWritesPrefetchOff,  // pgr4-nx (A/B 576)
   kDsCount,
   // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
   // the table's last byte (192 bytes now: 127 entries filled its first two lines).

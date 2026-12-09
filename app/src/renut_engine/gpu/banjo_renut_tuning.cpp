@@ -1448,6 +1448,9 @@ const char *AbName(int target) {
   case 571: return "the GPU profile's targets label marked without binding the targets again (pgr4_profile_mark_kept)";
   case 572: return "the render thread's given-back list on its own cache line";
   case 573: return "a delta chunk's one field from a 512-byte table (pgr4_chunk_field_one)";
+  case 574: return "the fast path's early prefetches left to FillTextures (pgr4_fast_prefetches_late; 178's off half)";
+  case 575: return "the mesh object's prefetch: the four lines a hit reads (pgr4_mesh_prefetch_hit_lines)";
+  case 576: return "the targets' write counters not prefetched (pgr4_target_writes_prefetch_off)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

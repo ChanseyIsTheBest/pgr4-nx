@@ -10053,6 +10053,7 @@ inline u32 ActiveStreamsMask(const HostVertexLayout &layout, const ShaderRecord 
   return mask;
 }
 
+PGR4_SWITCH_HOT(MeshPrefetchHitLinesOn, ::banjo::renut_gpu::kDsMeshPrefetchHitLines)  // pgr4-nx (A/B 575)
 // The key's words from the device (and the index buffer's header), the hash and the entry. False: no object for this
 // draw (more streams than an object holds).
 bool MeshProbeMake(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const u32 *shader_strides,
@@ -10084,8 +10085,10 @@ bool MeshProbeMake(const GuestDevice &device, const DrawCall &call, const Shader
     g_mesh_objects = new MeshObject[kMeshEntries]();
   p.entry = &g_mesh_objects[(h * 0x9E3779B97F4A7C15ull) >> 51];
   static_assert(kMeshEntries == 1u << 13);
+  // pgr4-nx (2026-12-09, A/B 575): the four lines a hit reads; line 3 (the guest ranges) only in the off half.
   for (u32 line = 0; line < sizeof(MeshObject); line += 64)
-    __builtin_prefetch(reinterpret_cast<const char *>(p.entry) + line);
+    if (line != 192 || !MeshPrefetchHitLinesOn())
+      __builtin_prefetch(reinterpret_cast<const char *>(p.entry) + line);
   // pgr4-nx (A/B 470): the set's other entry's key line too (its index differs in the lowest bit only).
   if (MeshTwoWayOn())
     __builtin_prefetch(&g_mesh_objects[((h * 0x9E3779B97F4A7C15ull) >> 51) ^ 1u]);
@@ -17603,6 +17606,36 @@ REXCVAR_DEFINE_BOOL(pgr4_profile_mark_kept, true, "PGR4/Enhancements",
                     "label for the GPU profile itself instead of binding the targets again at every draw of a timed "
                     "frame. The same pixels. In-run A/B 571")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_mesh_prefetch_hit_lines, true, "PGR4/Enhancements",
+                    "Renut's renderer: a mesh object's prefetch asks for the lines a hit reads, not the guest "
+                    "ranges' line. Prefetches only. In-run A/B 575")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool MeshPrefetchHitLinesOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_mesh_prefetch_hit_lines);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshPrefetchHitLines,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 575);
+}
+REXCVAR_DEFINE_BOOL(pgr4_target_writes_prefetch_off, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path does not prefetch its targets' write counters. Prefetches "
+                    "only. In-run A/B 576")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(TargetWritesPrefetchOffOn, ::banjo::renut_gpu::kDsTargetWritesPrefetchOff)  // pgr4-nx (A/B 576)
+bool TargetWritesPrefetchOffOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_target_writes_prefetch_off);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTargetWritesPrefetchOff,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 576);
+}
+REXCVAR_DEFINE_BOOL(pgr4_fast_prefetches_late, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path asks for no texture slot, header or pipeline entry lines early; "
+                    "FillTextures asks for the slots' lines itself in its first pass. Prefetches only. In-run A/B "
+                    "574 (178's off half)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(FastPrefetchesLateOn, ::banjo::renut_gpu::kDsFastPrefetchesLate)  // pgr4-nx (A/B 574)
+bool FastPrefetchesLateOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_fast_prefetches_late);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFastPrefetchesLate,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 574);
+}
 PGR4_SWITCH_HOT(ProfileMarkKeptOn, ::banjo::renut_gpu::kDsProfileMarkKept)  // pgr4-nx (A/B 571)
 bool ProfileMarkKeptOn_slow_() {
   static const bool on = REXCVAR_GET(pgr4_profile_mark_kept);
@@ -17988,8 +18021,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (steady_on) [[unlikely]]
     steady_sub[0] += SteadyTicks() - steady_sub_t0;
   // banjo-nx (2026-10-28, cache-miss audit 2): the targets' write counters the draw bumps at its end (a miss there).
-  for (u32 i = 0; i < targets.color_count; ++i)
-    __builtin_prefetch(&targets.colors[i]->writes);
+  if (!TargetWritesPrefetchOffOn())  // pgr4-nx (2026-12-09, A/B 576)
+    for (u32 i = 0; i < targets.color_count; ++i)
+      __builtin_prefetch(&targets.colors[i]->writes);
   if (targets.depth)
     __builtin_prefetch(&targets.depth->writes);
 
@@ -18081,6 +18115,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                                                (fields & kFieldIndex));
   const bool check_textures = exports_pending && (!export_generation_same || !f.export_textures_ok || textures_inputs);
   uint64_t steady_sub_t1 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: texture prefetch
+  // pgr4-nx (2026-12-09, A/B 574): the early prefetches below only in 574's off half (A/B 178's off half: none).
+  const bool early_prefetch = ab != 178 && !FastPrefetchesLateOn();
   if (textures_inputs || check_textures || verify) {
     for (u32 bits = texture_mask; bits; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
@@ -18088,7 +18124,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       // banjo-nx (round 4, ARM): the header and the memo entry FillTextures reads for the slot, fetched now.
       // banjo-nx (2026-10-27, Phase A): the slot's object's answer lines instead, when the recording gave it.
       // banjo-nx (2026-11-21): A/B 178's off half, none of these, the headers' below nor the pipeline entry's.
-      if (ab == 178) {
+      if (!early_prefetch) {
       } else if (textures_inputs && r < d3d::kTextureFetchSlots && g_draw_resources &&
                  ((g_draw_resources->mask >> r) & 1)) {
         __builtin_prefetch(reinterpret_cast<const char *>(g_draw_resources->slot[r]) + 64);
@@ -18117,7 +18153,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // headers, below).
   const u32 tex_slots_mask = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
   const bool tex_objects = memo_on_objects(g_draw_resources) && (g_draw_resources->mask & tex_slots_mask) == tex_slots_mask;
-  if (!textures_inputs && !tex_objects && ab != 178) {
+  if (!textures_inputs && !tex_objects && early_prefetch) {
     for (u32 bits = tex_slots_mask; bits; bits &= bits - 1) {
       const u32 va = f.texture_va[std::countr_zero(bits)];
       if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
@@ -18127,7 +18163,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // banjo-nx (round 4, ARM): the pipeline cache's entry this draw most likely reads (its tag with the draw before's
   // alpha test and render-state epoch), fetched now.
   if ((entries_changed || (fields & (kFieldBools | kFieldDest | kFieldViewPackets | kFieldDecl)) || targets_changed) &&
-      ab != 178) {
+      early_prefetch) {
     const ShaderCacheEntry *const guess_ps = depth_only ? nullptr : (device_ps ? device_ps->entry : nullptr);
     const u32 guess_misc = call.primitive | u32(geometry.per_instance) << 8 | f.alpha_test_func << 9 |
                            u32(ab) << 16;
@@ -18301,7 +18337,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     const uint64_t fill_t0 = fill_census ? SteadyTicks() : 0;
     const uint64_t fill_last0 = g_tex_last, fill_memo0 = g_tex_memo, fill_bind0 = g_tex_bind;
-    g_fill_prefetched = ab != 178;  // pgr4-nx (A/B 516): the texture section above asked for every slot's lines
+    g_fill_prefetched = early_prefetch;  // pgr4-nx (A/B 516): the texture section above asked for every slot's lines
     FillTextures(device, texture_mask & ~keep_mask, sc, f.fx, &all_memo, fetches, nullptr, nullptr, keep_mask);
     g_fill_prefetched = false;
     if (fill_census) [[unlikely]] {
