@@ -259,6 +259,7 @@ enum DrawSwitchId : uint8_t {
   kDsDimsByEpoch,  // pgr4_dims_by_render_epoch (A/B 563)
   kDsHandOverCensus,  // A/B 564: DeviceForDraw's three census switches, one byte (1 | word << 1 | key << 2 | classes << 3)
   kDsImmediateKeys,  // A/B 564: ImmediatePacketKeysOn (pgr4_immediate_packet_keys and the host packets)
+  kDsMemoMatchFirst,  // pgr4_memo_match_first (A/B 565)
   // The fourth batch (A/B 548): the latched structs' switches the draw path reads at every draw (Latch()'s, Ult()'s,
   // the GPU round's and the host batch's answers, the back end, queued.cpp's latched flags), each its own line and GOT
   // entry before.

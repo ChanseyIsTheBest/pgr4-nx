@@ -6717,6 +6717,15 @@ inline void PrefetchTextureMemoSet4(u32 texture_va, const TextureFetch &fetch) {
   for (u32 w = 0; w < 4; ++w)
     __builtin_prefetch(&set[w]);
 }
+REXCVAR_DEFINE_BOOL(pgr4_memo_match_first, true, "PGR4/Enhancements",
+                    "Renut's renderer: the texture memo's 4-way lookup finds the way holding the texture before it "
+                    "reads the ways' frames for a victim. The same entry. In-run A/B 565")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool MemoMatchFirstOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsMemoMatchFirst);
+  static const bool on = REXCVAR_GET(pgr4_memo_match_first);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMemoMatchFirst, on && banjo::renut_gpu::g_ab_off_plain != 565);
+}
 inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetch) {
   static_assert(kTextureMemoEntries == 1u << 13);
   // pgr4-nx (2026-12-07, pgr4_texture_memo_4way, A/B 496): 2,048 sets of four, by a 64-bit mix of the header address and
@@ -6725,6 +6734,20 @@ inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetc
   // bound this frame or the one before: sets that a frame's textures crowd, not too few entries.
   if (TextureMemo4WayOn()) {
     TextureSlotMemo *const set = TextureMemoSet4(texture_va, fetch);
+    // pgr4-nx (2026-12-09, pgr4_memo_match_first, A/B 565): the way holding the texture first, by each way's first line
+    // (address and fetch words: the lines PrefetchTextureMemoSet4 asked for), and the victim (each way's frame, on its
+    // second line) only when none holds it. The loop below read the frame of every way it passed: a miss for each way
+    // before the one that held the entry. The same entry either way.
+    if (MemoMatchFirstOn()) {
+      for (u32 w = 0; w < 4; ++w)
+        if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+          return set[w];
+      u32 oldest = 0;
+      for (u32 w = 1; w < 4; ++w)
+        if (set[w].frame < set[oldest].frame)
+          oldest = w;
+      return set[oldest];
+    }
     u32 victim = 0;
     for (u32 w = 0; w < 4; ++w) {
       if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
