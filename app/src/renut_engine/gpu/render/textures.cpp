@@ -2380,11 +2380,11 @@ void EvictColdTexturesLocked(uint64_t reserve, bool force = false) {
 
 } // namespace
 
-uint64_t g_texture_frame = 1;  // banjo-nx (2026-10-19): g_frame, read inline by TextureFrameLocked
+EpochVar g_texture_frame{1};  // banjo-nx (2026-10-19): g_frame, read inline by TextureFrameLocked
 
-uint64_t g_texture_epoch = 1;  // banjo-nx (2026-10-19, CPU proposal 2)
-uint64_t g_layout_epoch = 1;   // banjo-nx (2026-10-26): see textures.h
-uint64_t g_depth_epoch = 1;    // banjo-nx (2026-10-19, render-thread proposal 3)
+EpochVar g_texture_epoch{1};  // banjo-nx (2026-10-19, CPU proposal 2)
+EpochVar g_layout_epoch{1};   // banjo-nx (2026-10-26): see textures.h
+EpochVar g_depth_epoch{1};    // banjo-nx (2026-10-19, render-thread proposal 3)
 
 void AdvanceTextureFrameLocked() {
   ++g_frame;

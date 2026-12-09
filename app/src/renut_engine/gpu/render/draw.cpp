@@ -657,6 +657,7 @@ namespace renut::gpu {
   return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsIsDeko3D, [] { return IsDeko3D(); });
 }
 bool S4CaptureOn();  // pgr4-nx (A/B 555): below
+uint64_t g_render_epoch = 1;  // pgr4-nx (A/B 562): render/render_epoch.h
 
 // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling / A/B 87): a colour clear of 's' (its writes counted already): its
 // rect goes with the sibling, or the sibling ends when four are taken.
@@ -12414,6 +12415,31 @@ inline bool KeySpecByKeepOn() {
   static const bool on = REXCVAR_GET(pgr4_key_spec_by_keep);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsKeySpecByKeep, on && banjo::renut_gpu::g_ab_off_plain != 560);
 }
+// pgr4-nx (2026-12-09, pgr4_render_epoch, A/B 562): see render/render_epoch.h and FastState::render_epoch
+// (g_render_epoch is defined at the namespace's top, outside the anonymous namespace).
+REXCVAR_DEFINE_BOOL(pgr4_render_epoch, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path's six epoch tests (surface, framebuffer, texture frame, texture, "
+                    "depth, layout) answered by one combined epoch while it is where the draw before left it. Exact. "
+                    "In-run A/B 562")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr4-nx (2026-12-09, pgr4_dims_by_render_epoch, A/B 563): the texture slots' dims epoch (Video::
+// TextureSlotDimsEpochLocked, an out-of-line call into video.cpp at every fast draw for the spec keep's test: 0.47 % of
+// the line bench's render thread in e93) moves the combined epoch too (video.cpp NoteTextureSlotDims): while the
+// combined epoch holds (A/B 562), the dims epoch is the one the draw before read (FastState::dims_epoch_seen). Exact.
+REXCVAR_DEFINE_BOOL(pgr4_dims_by_render_epoch, true, "PGR4/Enhancements",
+                    "Renut's renderer: the texture slots' dims epoch the fast path's spec keep compares taken from the "
+                    "draw before while the combined epoch (pgr4_render_epoch) holds. Exact. In-run A/B 563")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool DimsByEpochOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsDimsByEpoch);
+  static const bool on = REXCVAR_GET(pgr4_dims_by_render_epoch);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDimsByEpoch, on && banjo::renut_gpu::g_ab_off_plain != 563);
+}
+inline bool RenderEpochOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsRenderEpoch);
+  static const bool on = REXCVAR_GET(pgr4_render_epoch);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRenderEpoch, on && banjo::renut_gpu::g_ab_off_plain != 562);
+}
 constexpr u32 kSpecTable = 256;
 SpecKeep *g_spec_table = nullptr;  // made at its first use (~300 KB)
 uint64_t g_spec_from_table = 0, g_spec_table_made = 0;  // the 10 s line's (A/B 558)
@@ -16558,6 +16584,13 @@ struct FastState {
   // the key at key_spec_kp was last found to agree with (489's check by them, not the global g_spec_gen).
   const void *key_spec_keep = nullptr;
   uint64_t key_spec_answers = 0;
+  // pgr4-nx (2026-12-09, pgr4_render_epoch, A/B 562): g_render_epoch at this state's last draw's end when its
+  // copies of the six epochs (surface_epoch, framebuffer_epoch, texture_frame, texture_epoch, depth_epoch,
+  // layout_epoch and bind_layout_epoch) were all current then; 0: none. Not set by StoreFastStateLocked.
+  uint64_t render_epoch = 0;
+  // pgr4-nx (A/B 563): the slots' dims epoch this state's last draw read (0: none), current when render_epoch is
+  // (the stamp's own test includes it).
+  uint64_t dims_epoch_seen = 0;
 };
 
 // banjo-nx (2026-10-27): the render-state numbers by content (FastState::rs_epoch). Never two contents for one number:
@@ -17540,6 +17573,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // fast path gathered its targets again (and made its render-state, bools and viewport answers again, and asked
   // BindTargets' test) at nearly every draw. The same words: the same as a draw whose chunk did not change at all; the
   // targets' other inputs keep their own tests below (the surface epoch, the destination headers, the depth drop).
+  // pgr4-nx (2026-12-09, A/B 562): the six epochs unchanged since the draw before, by one load (render_epoch.h);
+  // asked again at each test below (an epoch can move within this draw: a bind, a transition).
+  const uint64_t render_epoch_at_entry = g_render_epoch;
+  const bool render_epoch_held = f.render_epoch == render_epoch_at_entry && RenderEpochOn();
+  const auto epochs_same = [&] { return render_epoch_held && g_render_epoch == render_epoch_at_entry; };
   bool target_field = (fields & kFieldTargets) != 0;
   bool targets_kept_by_words = false;
   if (target_field && !(forced_fields & kFieldTargets) && f.target_words_valid && FastTargetWordsOn() &&
@@ -17548,7 +17586,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     targets_kept_by_words = true;
     ++g_target_words_same;
   }
-  const bool targets_changed = target_field || f.surface_epoch != SurfaceEpochLocked() ||
+  const bool targets_changed = target_field || (!epochs_same() && f.surface_epoch != SurfaceEpochLocked()) ||
                                ((fields & kFieldDest) && TargetHeadersMovedLocked(device_state, f.targets)) ||
                                ((f.targets.depth_dropped || f.targets.depth_kept_smaller) &&
                                 (fields & kFieldViewPackets)) ||
@@ -17913,8 +17951,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                entries_changed || depth_only != f.depth_only ||
                                targets_changed ||
                                !f.textures_valid || f.texture_mask != texture_mask ||
-                               f.texture_frame != TextureFrameLocked() || f.texture_epoch != g_texture_epoch ||
-                               f.depth_epoch != g_depth_epoch;
+                               (!epochs_same() &&  // (A/B 562)
+                                (f.texture_frame != TextureFrameLocked() || f.texture_epoch != g_texture_epoch ||
+                                 f.depth_epoch != g_depth_epoch));
   const d3d::Device &dev = device.dev();
   bool steady_headers_moved = false, steady_pipeline_moved = false, steady_bind_targets = false;  // pgr4_steady_census
   const bool exports_pending = AnyPendingExports();
@@ -18246,7 +18285,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       g_handover_targets = nullptr;
       f.textures_valid = false;  // headers taken again at the next change
     } else {
-      if (f.layout_epoch == g_layout_epoch) {
+      if (epochs_same() || f.layout_epoch == g_layout_epoch) {  // (A/B 562)
         // Round 4: no layout changed since the slots' transitions were applied: they hold (the counters as then).
         for (u32 i = 0; i < f.fx_float_sampled; ++i)
           banjo::renut_gpu::CountDepthFloatSampled();
@@ -18745,7 +18784,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const u32 sk_colors = std::min<u32>(targets.color_count, 4u);
   const bool sk_cacheable = !(vs->entry && vs->entry->memExportConstants[0]) && ab_off != 172;
   const bool sk_bound = DrawSummaryOf(*vs).bound_fetches;
-  const uint64_t sk_dims = Video::TextureSlotDimsEpochLocked();  // ssasr-nx (2026-12-01): the slots' sizes
+  // ssasr-nx (2026-12-01): the slots' sizes. pgr4-nx (A/B 563): the draw before's while the combined epoch holds.
+  const bool dims_kept = f.dims_epoch_seen && epochs_same() && DimsByEpochOn();
+  const uint64_t sk_dims = dims_kept ? f.dims_epoch_seen : Video::TextureSlotDimsEpochLocked();
+  f.dims_epoch_seen = sk_dims;
   // Kept answers made for this state's inputs but the words they read (pgr4-nx: a function of the keep, for 491's).
   const auto sk_holds = [&](const SpecKeep &k) {
     if (!(k.valid && k.bound_fetches == sk_bound && k.vs_entry == vs->entry && k.ps_entry == ps_entry &&
@@ -19129,7 +19171,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (g_uip.active && targets.depth == g_uip.ui) [[unlikely]]  // ssasr-nx (2026-12-01, ssasr_ui_depth_partial)
     UiDepthBeforeDrawLocked(fast_dc, f.viewport.viewport, f.viewport.scissor);
   if (targets_changed || !g_bound.framebuffer || g_bound.framebuffer != f.bound_framebuffer ||
-      f.bind_layout_epoch != g_layout_epoch || f.framebuffer_epoch != FramebufferEpochLocked() ||
+      (!epochs_same() &&  // (A/B 562)
+       (f.bind_layout_epoch != g_layout_epoch || f.framebuffer_epoch != FramebufferEpochLocked())) ||
       (targets.depth && targets.depth->handed && (fast_depth_writes || !banjo::renut_gpu::DepthHandOverReadOnlyOn())) ||
       // kameo-nx (2026-11-03, banjo_deko3d_depth_read_layout): a draw that writes a depth target left in the read layout.
       (fast_depth_writes && targets.depth && targets.depth->layout != plume::RenderTextureLayout::DEPTH_WRITE) ||
@@ -19382,6 +19425,21 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     f.export_textures_ok = true;
   }
   f.sasrt_write_seq = g_surface_write_seq;  // sasrt-nx (2026-10-29): the EDRAM depth restore
+  // pgr4-nx (A/B 562): the stamp for the next draw: kept when no epoch moved within this draw, else taken when this
+  // state's copies of the six are all current now (each test above left its copy current when it answered).
+  if (RenderEpochOn()) {
+    const uint64_t e = g_render_epoch;
+    f.render_epoch = (render_epoch_held && e == render_epoch_at_entry) ||
+                             (f.surface_epoch == SurfaceEpochLocked() && f.framebuffer_epoch == FramebufferEpochLocked() &&
+                              f.texture_frame == TextureFrameLocked() && f.texture_epoch == g_texture_epoch &&
+                              f.depth_epoch == g_depth_epoch && f.layout_epoch == g_layout_epoch &&
+                              f.bind_layout_epoch == g_layout_epoch &&
+                              f.dims_epoch_seen == Video::TextureSlotDimsEpochLocked())  // (A/B 563: both halves)
+                         ? e
+                         : 0;
+  } else {
+    f.render_epoch = 0;  // (A/B 562's off half: no stamp left from the other half)
+  }
   ++g_fast_draws;
   ++g_sasrt_order_draws;  // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order)
   g_last_draw_kind = DrawKindOf(targets, ps);  // banjo-nx (2026-10-27): the census's
@@ -19584,6 +19642,8 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
                           const PipelineKey &key, plume::RenderPipeline *pipeline, u32 texture_mask,
                           const TextureFetch *fetches, u32 alpha_test_func, bool per_instance, bool usable) {
   FastState &f = Fast();
+  f.render_epoch = 0;  // pgr4-nx (A/B 562): not a fast draw's copies
+  f.dims_epoch_seen = 0;  // (A/B 563)
   ++g_full_draws;
   ++g_sasrt_order_draws;  // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order)
   f.fetch_kept = false;  // banjo-nx (2026-10-27): DrawStateLocked bound its own

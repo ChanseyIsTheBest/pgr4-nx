@@ -24,6 +24,7 @@
 #include "renut_engine/gpu/render/format.h"
 #include "renut_engine/gpu/render/render_scale.h"
 #include "renut_engine/gpu/render/texture_layout.h"
+#include "renut_engine/gpu/render/render_epoch.h"  // pgr4-nx (A/B 562): the epochs' type
 
 namespace renut::gpu {
 
@@ -244,7 +245,7 @@ constexpr uint32_t kMaxExtraLevels = 3;
 void AdvanceTextureFrameLocked();
 // banjo-nx (banjo_renut_diag_draw_log_s): the frame number AdvanceTextureFrameLocked counts.
 // banjo-nx (2026-10-19, render-thread proposal 22): inline (called per fetch slot).
-extern uint64_t g_texture_frame;
+extern EpochVar g_texture_frame;  // pgr4-nx (A/B 562): render_epoch.h
 inline uint64_t TextureFrameLocked() { return g_texture_frame; }
 
 // D3D::UnlockResource: the CPU has written the resource at 'resource_va'. Any
@@ -319,16 +320,16 @@ inline uint64_t TextureBindingEpoch(u32 page, u32 va) {
 }
 // Bumped by everything BindTextureLocked reads besides its arguments and the guest header: a texture created, retired
 // or uploaded, a resolve destination set (every resolve), depth words copied or a view of them made.
-extern uint64_t g_texture_epoch;
+extern EpochVar g_texture_epoch;  // pgr4-nx (A/B 562)
 // banjo-nx (2026-10-26, the record-time draw path's round 4): raised by every layout change TransitionTextureLocked,
 // TransitionSurfaceLocked and TransitionDepthImageLocked make (render/textures.cpp, render/surfaces.cpp): while it, the
 // texture frame and epochs and the surface epoch stay the same, a bound texture's or target's layout is the one it was.
-extern uint64_t g_layout_epoch;
+extern EpochVar g_layout_epoch;  // pgr4-nx (A/B 562)
 // banjo-nx (2026-10-19, render-thread proposal 3): bumped by every depth resolve (GetDepthResolveTextureLocked).
 // g_texture_epoch is now bumped only by what changes a binding: a texture made or retired, a view or slot made, a
 // resolve destination or depth words entry that changes, depth words copied, a depth hand-over's state; no longer by
 // texture uploads (content) or by resolves into the destination already there.
-extern uint64_t g_depth_epoch;
+extern EpochVar g_depth_epoch;  // pgr4-nx (A/B 562)
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx = nullptr);
 
 // banjo-nx (2026-10-19, banjo_deko3d_depth_handover; render/draw.cpp): the slot a depth resolve destination is sampled

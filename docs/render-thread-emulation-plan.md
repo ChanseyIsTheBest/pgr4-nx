@@ -1384,6 +1384,22 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   table at each BeginList, the repeat ring's GPU-round answer, ExactStreamsOn / DepthHandOverSampledOn / BoolSpecOn at
   draw.cpp's sites): **+0.31 % (se 0.09 %): taken out** (which part cost is not known; the Timed mirror's store at each
   list, the only store into the table outside its fills, is the likeliest).
+- **`pgr4_spec_table` (A/B 558, e92):** the spec answers kept for each state in a 256-entry table indexed by its
+  shader entries, bound-fetch flag and instancing (one probe; 491's search of nine lost): a draw whose current keep
+  does not hold takes its state's slot when the keep's test and its words' compare hold, else makes the answers there.
+  Ryujinx e92v: ~7k a 10 s from the table against ~1.5k made in it, 3.9 M draws checked, 0 differ. **Line bench (e92,
+  600 s, two targets in turn): -1.19 % (se 0.07 %).** Kept.
+- **`pgr4_spec_stamps` (A/B 559, e92):** a fast pipeline cache entry notes the spec keep and its answers' number
+  (SpecKeep::answers_gen) its key's spec part agreed with; a lookup with the same skips that part's compare (lines of
+  the 472-byte key). **-0.61 % (se 0.06 %).** Kept.
+- **`pgr4_key_spec_by_keep` (A/B 560, e93):** pgr4_key_spec_kept's test by the keep and its answers' number instead
+  of the global spec generation's line. **Line bench (e93, 480 s, alone): -0.10 % (se 0.05 %).** Kept (exact, one
+  global line fewer a draw).
+- **The bulk copies' compare-and-swap and the card groups (2026-12-09, a fix):** cpu/banjo_hot_prelude.h's
+  REX_GUEST_CAS_C (358 compare-and-swaps in 129 bulk copies) zeroed its own page's card with a plain byte store and
+  left the card's group set: with pgr4_card_groups on, Renut reads the groups first, so that page read as clean and a
+  stale vertex or index copy could be drawn. rex_card_clear_ now zeroes both (the group after the card, behind a store
+  barrier), as every other card writer did; the non-default BLUR_CARD_RUN_ALL_PAGES run macros use it too.
 - **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
   thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
   g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:

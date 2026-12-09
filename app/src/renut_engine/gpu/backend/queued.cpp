@@ -1039,6 +1039,14 @@ bool ImmediatePacketKeysOn() {
     return bool(REXCVAR_GET(pgr4_immediate_packet_keys)) && bool(REXCVAR_GET(banjo_renut_host_packets));
   });
 }
+// pgr4-nx (2026-12-09, A/B 564): the same answer (fixed at start) from the switch table, asked before the key's own
+// global (g_immediate_key.valid: a line of its own read at every draw, though PGR4 runs without host packets).
+// A/B 564's off half reads the key's flag first and the switch as before.
+[[gnu::always_inline]] inline bool ImmediateKeysFirst() {
+  if (banjo::renut_gpu::g_ab_off_plain == 564)
+    return true;  // (the off half: the tests below as they were)
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsImmediateKeys, [] { return ImmediatePacketKeysOn(); });
+}
 
 // Every packet chunk's part again (a rebase: the chain's device copied whole).
 void RebuildImmediatePacketKey(const u8 *device) {
@@ -1831,7 +1839,19 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
   struct Switches {
     bool word_census, material_key, material_classes;
   };
-  static const Switches sw{WordCensusOn(), MaterialKeyOn(), MaterialClassesOn()};
+  // pgr4-nx (2026-12-09, A/B 564): the three from one byte of the switch table (the static's guard and its line were
+  // read at every draw), the static only when this half has none.
+  Switches sw;
+  if (const uint8_t b = ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsHandOverCensus]) {
+    sw = Switches{(b & 2) != 0, (b & 4) != 0, (b & 8) != 0};
+  } else {
+    static const Switches sw_slow{WordCensusOn(), MaterialKeyOn(), MaterialClassesOn()};
+    sw = sw_slow;
+    if (::banjo::renut_gpu::DrawSwitchAllowed(::banjo::renut_gpu::kDsHandOverCensus) &&
+        banjo::renut_gpu::g_ab_off_plain != 564)
+      ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsHandOverCensus] =
+          u8(1u | u32(sw.word_census) << 1 | u32(sw.material_key) << 2 | u32(sw.material_classes) << 3);
+  }
   if (capture.snapshot == SnapshotKind::Whole) {
     // banjo-nx (2026-10-28, per-draw night, A/B 62): a number of its own, every chunk and field changed (as a replay's
     // first draw): the fast path may take it after the draw before it. The chain's own number stays (its next delta
@@ -1956,7 +1976,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     }
     // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): the chunks this delta changed (its own list: the device copy's,
     // consecutive or not) into the packet key. Not in the A/B off half's test: the key stays the device's either way.
-    if (g_immediate_key.valid && ImmediatePacketKeysOn())
+    if (ImmediateKeysFirst() && g_immediate_key.valid && ImmediatePacketKeysOn())  // (A/B 564)
       UpdateImmediatePacketKey(g_delta_device, h.chunks);
     if (sw.material_key) {  // pgr4-nx (2026-12-07, pgr4_material_census)
       if (g_material_key.valid)
@@ -1985,7 +2005,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       ResumeVerify(g_resume_verify_copy, g_delta_device, "the chain's draw after a whole copy:");
     g_resume_verify_have = false;
   }
-  if (DeltasVerifyOn() && g_immediate_key.valid && ImmediatePacketKeysOn()) {
+  if (DeltasVerifyOn() && ImmediateKeysFirst() && g_immediate_key.valid && ImmediatePacketKeysOn()) {
     // pgr4-nx (2026-12-07): the key kept a delta at a time against every packet chunk hashed again.
     uint64_t whole = 0;
     for (u32 w = 0; w < 2; ++w)
@@ -2066,8 +2086,8 @@ void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
   const u8 *device = DeviceForDraw(*capture);
   // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys / A/B 478): a chain draw's packet key (its device is the chain's,
   // whose key DeviceForDraw kept), and its packet's lines asked for while the draw's other lines come.
-  if (capture->snapshot != SnapshotKind::Whole && g_chain_hint.seq && g_immediate_key.valid &&
-      ImmediatePacketKeysOn() && banjo::renut_gpu::g_ab_off_plain != 478) {
+  if (capture->snapshot != SnapshotKind::Whole && ImmediateKeysFirst() && g_chain_hint.seq &&  // (A/B 564)
+      g_immediate_key.valid && ImmediatePacketKeysOn() && banjo::renut_gpu::g_ab_off_plain != 478) {
     g_chain_hint.packet_key = ImmediatePacketKeyOf(g_immediate_key.state, call);
     PrefetchHostPacket(g_chain_hint.packet_key);
   }

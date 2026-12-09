@@ -1436,6 +1436,9 @@ const char *AbName(int target) {
   case 559: return "fast pipeline entries' spec part by a stamp (pgr4_spec_stamps)";
   case 560: return "the kept key's spec test by its keep (pgr4_key_spec_by_keep)";
   case 561: return "the fetch section's spec-line snapshot only when it runs";
+  case 562: return "the six epochs by one combined epoch (pgr4_render_epoch)";
+  case 563: return "the slots' dims epoch by the combined epoch (pgr4_dims_by_render_epoch)";
+  case 564: return "the hand-over's switches from the table (census struct, packet keys first)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
