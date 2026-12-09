@@ -658,6 +658,7 @@ namespace renut::gpu {
 }
 bool S4CaptureOn();  // pgr4-nx (A/B 555): below
 uint64_t g_render_epoch = 1;  // pgr4-nx (A/B 562): render/render_epoch.h
+uint64_t g_render_epoch_differ = 0;  // (A/B 562) the fast-draw verify's count, the 10 s line's
 
 // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling / A/B 87): a colour clear of 's' (its writes counted already): its
 // rect goes with the sibling, or the sibling ends when four are taken.
@@ -17578,6 +17579,21 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const uint64_t render_epoch_at_entry = g_render_epoch;
   const bool render_epoch_held = f.render_epoch == render_epoch_at_entry && RenderEpochOn();
   const auto epochs_same = [&] { return render_epoch_held && g_render_epoch == render_epoch_at_entry; };
+  if (render_epoch_held && cfg.verify) [[unlikely]] {
+    // (A/B 562, under the fast-draw verify: the stamp against the six copies themselves.)
+    if (!(f.surface_epoch == SurfaceEpochLocked() && f.framebuffer_epoch == FramebufferEpochLocked() &&
+          f.texture_frame == TextureFrameLocked() && f.texture_epoch == g_texture_epoch && f.depth_epoch == g_depth_epoch &&
+          f.layout_epoch == g_layout_epoch && f.bind_layout_epoch == g_layout_epoch)) {
+      ++g_render_epoch_differ;
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        RGPU_WARN("pgr4_render_epoch: the stamp holds but an epoch copy is not current (surface {} {}, framebuffer {} {}, "
+                  "frame {} {}, texture {} {}, depth {} {}, layout {} {} / {})",
+                  f.surface_epoch, uint64_t(SurfaceEpochLocked()), f.framebuffer_epoch, uint64_t(FramebufferEpochLocked()),
+                  f.texture_frame, uint64_t(TextureFrameLocked()), f.texture_epoch, uint64_t(g_texture_epoch),
+                  f.depth_epoch, uint64_t(g_depth_epoch), f.layout_epoch, uint64_t(g_layout_epoch), f.bind_layout_epoch);
+    }
+  }
   bool target_field = (fields & kFieldTargets) != 0;
   bool targets_kept_by_words = false;
   if (target_field && !(forced_fields & kFieldTargets) && f.target_words_valid && FastTargetWordsOn() &&
@@ -24503,10 +24519,11 @@ std::string WholeBuffersReport() {
          fmt::format("; spec keeps taken as holding {} (pgr4_spec_held, A/B 549; verify: {} failed their own test); "
                      "texel step words kept by their inputs {} (pgr4_step_inputs_kept, A/B 551; verify: {} differ); "
                      "texture memo epochs by their binding generation {} (pgr4_memo_bind_gen, A/B 552; verify: {} "
-                     "differ); spec answers from the table {}, made in it {} (pgr4_spec_table, A/B 558)",
+                     "differ); spec answers from the table {}, made in it {} (pgr4_spec_table, A/B 558); combined "
+                     "epoch stamps not current under the verify {} (pgr4_render_epoch, A/B 562)",
                      std::exchange(g_spec_held, 0), g_spec_held_differ, std::exchange(g_step_kept, 0),
                      g_step_kept_differ, std::exchange(g_memo_gen_hits, 0), g_memo_gen_differ,
-                     std::exchange(g_spec_from_table, 0), std::exchange(g_spec_table_made, 0)) +
+                     std::exchange(g_spec_from_table, 0), std::exchange(g_spec_table_made, 0), g_render_epoch_differ) +
          (ReuseCensusOn()
               ? fmt::format("; reuse census (pgr4_reuse_census): fetch data uploads {}, {} as one of the last 32 this "
                             "kick interval, {} as the draw before's; texture fills {}, {} as one of the last 32 this "
