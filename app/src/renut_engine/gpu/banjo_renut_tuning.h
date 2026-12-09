@@ -312,6 +312,7 @@ enum DrawSwitchId : uint8_t {
   kDsTextureMemo16k,  // pgr4-nx (A/B 581)
   kDsMeshObjects16k,  // pgr4-nx (A/B 582)
   kDsChainFieldsSkip,  // pgr4-nx (A/B 583)
+  kDsRecordOpsInline,  // pgr4-nx (A/B 588)
   kDsCount,
   // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
   // the table's last byte (192 bytes now: 127 entries filled its first two lines).

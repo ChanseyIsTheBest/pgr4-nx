@@ -939,7 +939,16 @@ private:
 // with the same bytes.
 // banjo-nx (2026-10-28, cache-miss audit 2): the fields every push reads first, ahead of the 4 KB copy (they followed it:
 // a line of their own a stage, about 0.5 % of the render thread in loads in the c4 console run).
-struct ConstantUpload {
+// pgr4-nx (2026-12-09): the groups' model's fields (below) first, with replay and literals, in the first line (they
+// followed the 4 KB of bytes and the 2 KB of lit_owner: a line of their own a stage at every push).
+struct alignas(64) ConstantUpload {
+  // pgr4-nx (2026-12-07, pgr4_constants_by_group, A/B 486): the groups' model. 'pending': the groups whose bytes in the
+  // pushed buffer may not be the device's (written since their push, or holding another shader's literals); every other
+  // group holds the device's bytes, but for the literal registers of 'literals' (in 'literal_groups'). 'model': which
+  // model the fields were last kept by (0 the registers', 1 the groups'); a change starts both over.
+  uint64_t pending = ~uint64_t(0);
+  uint64_t literal_groups = 0;
+  u8 model = 0xFF;
   UploadAllocation alloc;
   u32 valid[8] = {};  // registers written to alloc, bit i = register i
   // The replay (ReplayConstants::replay) whose draw last made 'valid' match
@@ -962,13 +971,6 @@ struct ConstantUpload {
   // still hold its values takes them back without pushing them again (draws that switch between shaders pushed them at
   // every switch).
   const ShaderCacheEntry *lit_owner[256] = {};
-  // pgr4-nx (2026-12-07, pgr4_constants_by_group, A/B 486): the groups' model. 'pending': the groups whose bytes in the
-  // pushed buffer may not be the device's (written since their push, or holding another shader's literals); every other
-  // group holds the device's bytes, but for the literal registers of 'literals' (in 'literal_groups'). 'model': which
-  // model the fields above were last kept by (0 the registers', 1 the groups'); a change starts both over.
-  uint64_t pending = ~uint64_t(0);
-  uint64_t literal_groups = 0;
-  u8 model = 0xFF;
 };
 
 constexpr u32 kEmptyStreamSize = 512;  // deadpool-nx: >= the largest HostVertexStream::host_stride (29 * 16 = 464)
@@ -979,6 +981,9 @@ struct Bound {
   const plume::RenderFramebuffer *framebuffer = nullptr;
   const plume::RenderPipeline *pipeline = nullptr;
   bool layout = false;
+  // pgr4-nx (2026-12-09, A/B 589): UploadFloatConstants ran since FastDrawLocked last cleared vs_constants' and
+  // ps_constants' replay (only it sets them).
+  bool upload_replay_set = false;
   UploadAllocation zero_stream;
   UploadAllocation empty_stream;  // deadpool-nx (deadpool_whole_sparse_streams): kEmptyStreamSize zeros
   ConstantUpload vs_constants, ps_constants;
@@ -1133,13 +1138,38 @@ inline void SetRootDescriptor(plume::RenderCommandList *cmd, const plume::Render
   g_bound.root_set[index] = true;
 }
 
+// pgr4-nx (2026-12-09, pgr4_record_ops_inline, A/B 588): the draws' and the stream and index binds' commands emitted
+// inline on the proxy recorder (banjo_renut_record.h detail::Draw and its kin), not by a virtual call each.
+REXCVAR_DEFINE_BOOL(pgr4_record_ops_inline, true, "PGR4/Enhancements",
+                    "Renut's renderer, deko3d command stage: a draw's draw command and its stream and index binds "
+                    "recorded inline, not through the recorder's virtual calls. The same commands. In-run A/B 588")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(RecordOpsInlineOn, ::banjo::renut_gpu::kDsRecordOpsInline)  // pgr4-nx (A/B 588)
+bool RecordOpsInlineOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_record_ops_inline);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRecordOpsInline,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 588);
+}
+[[gnu::always_inline]] inline bool OpsInline(plume::RenderCommandList *cmd) {
+#if defined(PLUME_DEKO3D)
+  return banjo::renut_gpu::record::InlineOps(cmd) && RecordOpsInlineOn();
+#else
+  (void)cmd;
+  return false;
+#endif
+}
 inline void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
                             const plume::RenderInputSlot &slot) {
   Bound::Stream &b = g_bound.streams[slot.index];
   if (b.set && SameReference(b.view.buffer, view.buffer) && b.view.size == view.size &&
       b.slot.stride == slot.stride && b.slot.classification == slot.classification)
     return;
-  cmd->setVertexBuffers(slot.index, &view, 1, &slot);
+#if defined(PLUME_DEKO3D)
+  if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+    banjo::renut_gpu::record::detail::SetVertexBuffer(slot.index, view, slot);
+  else
+#endif
+    cmd->setVertexBuffers(slot.index, &view, 1, &slot);
   b.set = true;
   b.view = view;
   b.slot = slot;
@@ -1151,7 +1181,12 @@ inline void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVe
   if (g_bound.index_set && SameReference(b.buffer, view.buffer) && b.size == view.size &&
       b.format == view.format)
     return;
-  cmd->setIndexBuffer(&view);
+#if defined(PLUME_DEKO3D)
+  if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+    banjo::renut_gpu::record::detail::SetIndexBuffer(view);
+  else
+#endif
+    cmd->setIndexBuffer(&view);
   g_bound.index = view;
   g_bound.index_set = true;
 }
@@ -5273,6 +5308,7 @@ u32 GroupRegisters(const u32 used[8], u32 group) {
 // inline, where a run of registers at a time cost a branch per register.
 UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32 used[8],
                                       ConstantUpload &last, const ShaderCacheEntry *entry) {
+  g_bound.upload_replay_set = true;  // pgr4-nx (A/B 589): its replay fields may be set from here
   // banjo-nx (banjo_gpu_literals_cbuf): the shader's literal registers it reads from the constant buffer hold its
   // literal values, as the console's Direct3D loads them at SetShader. An upload holding another shader's (or none) is
   // not reused for it.
@@ -16633,10 +16669,8 @@ struct FastState {
   // after a draw of DrawStateLocked's own.
   u32 target_words[d3d::kMaxRenderTargets + 1] = {};
   bool target_words_valid = false;
-  // pgr4-nx (2026-12-07, pgr4_texture_slot_chunks, A/B 483): the device bytes of the slots the last fill sampled (their
-  // fetch constants and texture words, as stored), and those slots.
-  u8 tex_fetch_bytes[d3d::kTextureFetchSlots][24] = {};
-  u32 tex_word_bytes[d3d::kTextureFetchSlots] = {};
+  // pgr4-nx (2026-12-07, pgr4_texture_slot_chunks, A/B 483): the slots the last fill sampled (their device bytes:
+  // tex_fetch_bytes and tex_word_bytes, at the end).
   u32 tex_bytes_mask = 0;
   bool tex_bytes_valid = false;
   uint64_t sasrt_write_seq = 0;  // sasrt-nx (2026-10-29): g_surface_write_seq after the last draw (the EDRAM depth restore)
@@ -16650,11 +16684,6 @@ struct FastState {
   u32 texture_mask = 0;
   uint64_t texture_frame = 0, texture_epoch = 0, depth_epoch = 0;
   uint64_t texture_bind_gen = 0;  // pgr4-nx (A/B 492): g_texture_bind_gen after the last fill (0: unknown)
-  u32 texture_va[32] = {};
-  u32 texture_header[32][6] = {};
-  const TextureObject *texture_obj[32] = {};  // banjo-nx (2026-10-27, Phase A): the slots' objects at the last fill
-  BindEffects fx[32];
-  PipelineKey key{};
   // banjo-nx (2026-10-27, render thread night): the draw's key where it is (a pipeline cache entry's, or 'key' for one
   // made here: the full path's, a verify's): not copied out of the cache at every key change (about 200 bytes), and
   // whether its blend controls read the blend constant (DrawBlendConstant's loop only when they do).
@@ -16725,6 +16754,17 @@ struct FastState {
   // the key at key_spec_kp was last found to agree with (489's check by them, not the global g_spec_gen).
   const void *key_spec_keep = nullptr;
   uint64_t key_spec_answers = 0;
+  // pgr4-nx (2026-12-09): the arrays last (~3.4 KB), so the fields above, most of them read at every draw, are
+  // contiguous (they were three groups split by these).
+  // pgr4-nx (2026-12-07, pgr4_texture_slot_chunks, A/B 483): the device bytes of the slots the last fill sampled
+  // (their fetch constants and texture words, as stored; the slots: tex_bytes_mask).
+  u8 tex_fetch_bytes[d3d::kTextureFetchSlots][24] = {};
+  u32 tex_word_bytes[d3d::kTextureFetchSlots] = {};
+  u32 texture_va[32] = {};
+  u32 texture_header[32][6] = {};
+  const TextureObject *texture_obj[32] = {};  // banjo-nx (2026-10-27, Phase A): the slots' objects at the last fill
+  BindEffects fx[32];
+  PipelineKey key{};
 };
 
 // banjo-nx (2026-10-27): the render-state numbers by content (FastState::rs_epoch). Never two contents for one number:
@@ -18877,8 +18917,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     PushFloatConstants(cmd, ps_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
                        g_pushed_buffers.address + kPushedFloatStride, ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));
   }
-  g_bound.vs_constants.replay = 0;
-  g_bound.ps_constants.replay = 0;
+  // pgr4-nx (2026-12-09, A/B 589): only after the upload model ran (two lines of g_bound written at every draw before).
+  if (g_bound.upload_replay_set || ab == 589) {
+    g_bound.vs_constants.replay = 0;
+    g_bound.ps_constants.replay = 0;
+    g_bound.upload_replay_set = false;
+  }
   if (steady_on) [[unlikely]]
     steady_sub[7] += SteadyTicks() - steady_sub_t7;
   uint64_t steady_sub_t8 = steady_on ? SteadyTicks() : 0;  // pgr4_steady_census: shared constants
@@ -19424,7 +19468,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       g_bound.depth_bias_set = false;  // rr6-nx: after an internal pass, whose pipeline set its own bias
     {
       ::renut::gpu::census::Scope pipeline_scope(::renut::gpu::census::kSetPipeline);  // blur-nx (2026-11-17)
-      cmd->setPipeline(pipeline);
+#if defined(PLUME_DEKO3D)
+      if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+        banjo::renut_gpu::record::detail::SetPipeline(pipeline);
+      else
+#endif
+        cmd->setPipeline(pipeline);
     }
     g_bound.pipeline = pipeline;
   }
@@ -19565,12 +19614,24 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     SetIndexBuffer(cmd, index_view);
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
-    cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, first_index,
-                              base_draw ? int32_t(geometry.whole_base) + whole_place : 0, 0);
+#if defined(PLUME_DEKO3D)
+    if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+      banjo::renut_gpu::record::detail::DrawIndexed(geometry.index_count, geometry.instance_count, first_index,
+                                                    base_draw ? int32_t(geometry.whole_base) + whole_place : 0, 0);
+    else
+#endif
+      cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, first_index,
+                                base_draw ? int32_t(geometry.whole_base) + whole_place : 0, 0);
   } else {
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
-    cmd->drawInstanced(geometry.vertex_count, geometry.instance_count,
-                       base_draw ? geometry.whole_base + u32(whole_place) : 0u, 0);
+#if defined(PLUME_DEKO3D)
+    if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+      banjo::renut_gpu::record::detail::Draw(geometry.vertex_count, geometry.instance_count,
+                                             base_draw ? geometry.whole_base + u32(whole_place) : 0u, 0);
+    else
+#endif
+      cmd->drawInstanced(geometry.vertex_count, geometry.instance_count,
+                         base_draw ? geometry.whole_base + u32(whole_place) : 0u, 0);
   }
   if (steady_on) [[unlikely]]
     steady_sub[15] += SteadyTicks() - steady_sub_t15;

@@ -1615,6 +1615,59 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
   e123 and 8 KB later again in e125 and e126 (the code before them grew past a page): every global's place in the
   A57's 2-way, 16 KB-a-way L1 sets moved against the heap and the stack, which did not. Pinning that phase (or the hot
   globals' placement) is a layout change, which waits for the user's word; judge single changes by in-run A/B only.
+  **Clean benches back to back (23:07-23:37): e124 26.49 ms busy (9.36 us a draw), e126 29.23 ms (10.32 us), e124
+  again 26.60 ms: +10.3 %**
+  Where it went (samples by the sampled instruction's operand, e124 against e126 clean): FastDrawLocked's stack
+  operands (spills and reloads, [sp, #..]) 1.55 -> 2.10 ms a frame, its other memory operands 5.24 -> 5.61, its
+  other instructions 1.46 -> 1.91; DeviceForDraw's grown instructions are stack reloads and its prologue's store.
+  Stack lines, which every call writes and reads back, losing their L1 sets to hot globals (and the code moving
+  too): a fixed placement of .data/.bss (or of the render thread's stack) against the 16 KB ways would hold the
+  fast case. Waiting for the user's word (a layout change).
+  **Corrected (2026-12-10 00:25): it is the code's placement, not the data's.** e127 (e124 + 585, 586 and 587 taken
+  out again) has e124's data exactly (g_fast_single, g_delta_device, g_draw_switches, g_capture_pool at the same
+  addresses; g_ring 64 bytes on) and read **29.39 ms** clean (23:47-23:51), as slow as e126. What moved are the hot
+  functions, by a few hundred bytes to 1.2 KB each (FastDrawLocked +0x4d0, WholeGeometryTry +0x400, FillTextures
+  +0x4d0). Every function and every kind of instruction grew alike (~11 %). The hot path's code is far larger than the
+  A57's 48 KB, 3-way L1 instruction cache (FastDrawLocked 53.6 KB, DrawStateLockedInner 56 KB, FillTextures 25.7 KB,
+  WholeGeometryTry 18.6 KB), so which of its blocks evict each other moves with every placement: a lottery of about
+  10 %. Holding the fast case means ordering or aligning the hot functions: the code layout the user has kept for
+  later. Single changes: in-run A/B only.
+- **e129's balanced A/B (00:02-00:21, 1,200 s, 38-39 pairs each):** **588 -1.20 % (se 0.08 %)**, kept; **589 -0.12 %
+  (se 0.07 %)**, kept (exact); **null 998 -0.04 % (se 0.07 %)**. The run averaged 27.6 ms busy at 2,839 draws a frame.
+  e131: 588's switch takes the fast path's pipeline bind too (setPipeline: 156k a 10 s in e28's op census, ~22 % of
+  the draws; worth ~0.1 % at 588's ~60 ns a command, under what an A/B resolves).
+  for a build whose own changes measured -0.19, +0.19 and -0.03 % in-run. .data's start mod 16 KB: e123 and e128
+  0x1000, e124 and e127 0x2000 (both fast), e125 and e126 0x0000 (slow); 0x3000 not seen yet.
+- **588 (`pgr4_record_ops_inline`, e128):** the recorder's per-draw commands -- the draw (drawIndexedInstanced 0.82 %
+  of the render thread in e123, drawInstanced), the stream bind (setVertexBuffers 0.60 %) and the index bind -- were
+  virtual calls into the proxy recorder at every draw. On the proxy and without the stage's verify (whose draws carry
+  the shared words' hash first) they are emitted inline through the cursor, as the inlining pass did for the uniform
+  pushes: the same commands byte for byte (the op numbers and payload sizes static_assert'ed against the recorder's).
+  e128's .data sits at e123's 16 KB phase (e124 and e127 at another, e125 and e126 at the slow one).
+- **589 and ConstantUpload's order (e129):** the groups model's fields every push reads (pending, literal_groups,
+  model) sat after ConstantUpload's 4 KB of bytes and 2 KB of lit_owner: a line of their own a stage, apart from replay
+  and literals at its head. Now first, with them, in its first line (alignas(64); member order only). And (A/B 589)
+  FastDrawLocked stored 0 into g_bound.vs_constants.replay and ps_constants.replay at every draw: two lines that only
+  the upload model (UploadFloatConstants, the full path without pushed constants) sets; now only after it ran
+  (Bound::upload_replay_set on g_bound's first line, which SyncBound reads at every draw anyway). Both exact.
+- **FastState's arrays last (e130):** its ~3.4 KB of arrays (the slots' fetch bytes and words, texture addresses,
+  headers and objects, the 32 effects, the made key) moved to its end, so its scalars, most read at every draw, are
+  contiguous (~600 bytes) and not three groups split by the arrays. Member order only, exact. Not measurable: it
+  cannot be switched in-run, and FastDrawLocked came out 152 bytes smaller, moving every function after it (the code
+  placement lottery above is larger than its likely effect). Kept on the reasoning: fewer lines a draw.
+- **The switches left off before the balanced A/B, measured again (e129, each on in the toml, a null with each set):**
+  first set (00:35-00:54, 1,500 s, ~24 pairs each): **520** (`pgr4_capture_give_readonly`: the render thread's
+  give-back writes nothing into the capture) **-0.67 % (se 0.13 %): now on by default** (e48's +1.0 % was the old
+  order's); **507** (mesh next prefetch) +3.15 %, **522** (fetch cache small only) +9.85 %: both stay off (they
+  inflated that run's mean to 30.7 ms); **521** (upload clean evict) -0.02 %, **541** (chain resume) -0.10 % (se
+  0.10 %): no gain, off; null 997 +0.02 %. Second set (01:09-01:21, 1,200 s, ~29 pairs): **569** +0.20 % (se
+  0.08 %), **575** +0.13 % (se 0.08 %), **580** +0.53 % (se 0.09 %): all stay off; null 998 -0.05 %. (The base
+  shipped 569 on with hand-off 3: told to turn it off.)
+  The third set (551, 552, 584) ran with the game's default toml (the runner's put of it had failed, so the game
+  wrote its own, logs off): no log; measured again on e132. lb_run2.sh now checks the toml's size after the put.
+- **Ryujinx (every verify on): e129v 3,764,763 draws checked, 0 differ; e132v (582-585, 588 with the pipeline
+  bind, 589, ConstantUpload's and FastState's orders, 520 on) 3,936,713 checked, 0 differ;** the usual 9-10
+  warnings.
 - **Where the render thread's memcpy goes (the profiler's lrleaf lines, e121's line):** FlushVertexFillsLocked's fetch
   data copies at the kick ~38 % (~1.1 MB a frame of buffers the game rewrites each frame: the copy is the snapshot,
   kept), ResetBound ~17 %, the recorder's setVertexBuffers ~13 %, the rest scattered.

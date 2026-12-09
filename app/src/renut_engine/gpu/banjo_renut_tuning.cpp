@@ -1461,6 +1461,8 @@ const char *AbName(int target) {
   case 583: return "no chunk fields beside the words' (pgr4_chain_fields_skip)";
   case 584: return "a ring run's next delta prefetched whole (pgr4_ring_run_delta_lines)";
   case 585: return "the bound state reset in place (pgr4_reset_bound_in_place)";
+  case 588: return "the draws' and binds' commands emitted inline (pgr4_record_ops_inline)";
+  case 589: return "the upload model's replay fields cleared only after it ran (Bound::upload_replay_set)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
