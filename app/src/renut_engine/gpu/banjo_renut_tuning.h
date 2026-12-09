@@ -291,6 +291,18 @@ enum DrawSwitchId : uint8_t {
   kDsBatch7First,
   kDsCapturePoolRt = kDsBatch7First,
   kDsCaptureBatchesRt,
+  // The eighth batch (2026-12-09, the inlining pass, no A/B of its own): switches that stayed calls with a function-local
+  // static: renut_edram_stencil's EsOn (draw.cpp, 0.48 % of the line bench's render thread in e95), halo3's
+  // LoopConstantsOn (ultimate.cpp).
+  kDsBatch8First,
+  kDsEdramStencilOn = kDsBatch8First,
+  kDsLoopConstantsOn,
+  kDsPageSerialSupers,  // pgr4-nx (A/B 568)
+  kDsMemoSetSecondLines,  // pgr4-nx (A/B 569)
+  kDsProfileMarkKept,  // pgr4-nx (A/B 571)
+  kDsChunkFieldOne,  // pgr4-nx (A/B 573)
+  kDsUserClipPlane,  // pgr4-nx (2026-12-09): rr6_user_clip_plane
+  kDsClipPlaneSkip,  // pgr4-nx (2026-12-09): deadpool_clip_plane_skip
   kDsCount,
   // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
   // the table's last byte (192 bytes now: 127 entries filled its first two lines).
@@ -313,7 +325,7 @@ void ResetDrawSwitches();  // AbApply: every switch asked again in the new half
          (g_ab_off_plain != 547 || id < kDsBatch3First || id >= kDsBatch4First) &&
          (g_ab_off_plain != 548 || id < kDsBatch4First || id >= kDsBatch6First) &&
          (g_ab_off_plain != 555 || id < kDsBatch6First || id >= kDsBatch7First) &&
-         (g_ab_off_plain != 557 || id < kDsBatch7First);
+         (g_ab_off_plain != 557 || id < kDsBatch7First || id >= kDsBatch8First);
 }
 [[gnu::always_inline]] inline bool DrawSwitchFill(unsigned id, bool value) {
   if (DrawSwitchAllowed(id))
@@ -336,6 +348,18 @@ template <typename F>
 #define PGR4_DRAW_SWITCH_KNOWN(id)                                                     \
   if (const uint8_t pgr4_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])            \
   return pgr4_ds_ == 2
+// pgr4-nx (2026-12-09, the inlining pass; the user: inlining on purpose is allowed): a switch function as two parts:
+// NAME, always inline, the table's answer (a byte load and a compare); NAME##_slow_, cold and out of line, the
+// function's old body (its static, its fill). Whole switch functions grew past GCC's inlining limits in draw.cpp (17
+// of its 96 were calls in e98 that e82 had inlined, EdramCarryOn and KeySpecKeptOn among them at every draw), and the
+// inlined ones carried their static's guard code into FastDrawLocked.
+#define PGR4_SWITCH_HOT(NAME, ID)                                                      \
+  [[gnu::cold, gnu::noinline]] bool NAME##_slow_();                                   \
+  [[gnu::always_inline]] inline bool NAME() {                                         \
+    if (const uint8_t pgr4_ds_ = ::banjo::renut_gpu::g_draw_switches.v[ID])           \
+      return pgr4_ds_ == 2;                                                           \
+    return NAME##_slow_();                                                            \
+  }
 [[gnu::cold, gnu::noinline]] void LatchTuning();
 // banjo-nx (2026-10-19, render-thread proposal 11): always inline (it was emitted out of line and called 7 times a draw).
 // banjo-nx (2026-10-27, render thread night): a plain load of the flag, not a load-acquire: an LDAR at each of the
@@ -686,7 +710,11 @@ void CountUiUpscale(bool scaled);
 void CountUiDepth(bool filled);
 // 2026-10-20 (the Renut CPU port from sa2-nx): where the render thread's draws come from: 0 immediate (a whole device
 // copy queued by the game thread), 1 replayed from a recorded command buffer (device deltas).
-void CountDrawSource(int source, uint64_t draws = 1);
+// pgr4-nx (2026-12-09, the inlining pass): inline (a 28-byte call, 0.19 % of PGR4's line-bench render thread in e95).
+extern std::atomic<uint64_t> g_draw_source[2];
+inline void CountDrawSource(int source, uint64_t draws = 1) {
+  g_draw_source[source].store(g_draw_source[source].load(std::memory_order_relaxed) + draws, std::memory_order_relaxed);
+}
 // banjo_renut_resolve_skip (2026-10-19): a resolve whose source and destination are as at the same resolve before is
 // not done again (render/draw.cpp ResolveStateLocked); counted per kind.
 [[gnu::always_inline]] inline bool ResolveSkipOn() { return Latch().resolve_skip; }

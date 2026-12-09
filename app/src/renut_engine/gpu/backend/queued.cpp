@@ -295,11 +295,17 @@ REXCVAR_DEFINE_BOOL(pgr4_capture_give_readonly, false, "PGR4/Enhancements",
                     "game thread clears its binding and measured flag when it takes it again). The same values. "
                     "In-run A/B 520")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-inline bool GiveReadonlyOn() {
-  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsGiveReadonly);  // pgr4-nx (A/B 544)
+PGR4_SWITCH_HOT(GiveReadonlyOn, ::banjo::renut_gpu::kDsGiveReadonly)  // pgr4-nx (2026-12-09, the inlining pass)
+bool GiveReadonlyOn_slow_() {
   static const bool on = REXCVAR_GET(pgr4_capture_give_readonly);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsGiveReadonly, on && banjo::renut_gpu::g_ab_off_plain != 520);
 }
+// pgr4-nx (2026-12-09, A/B 570): a capture's 'measured', 'held' and 'big' as RunCaptureItem read them before the draw
+// (on the line of its flags, which it reads anyway), for Give: after the draw that line was out of the cache again.
+struct GiveHint {
+  u32 held;
+  bool measured, big;
+};
 class CapturePool {
 public:
   // pgr4-nx (2026-12-05): see DrawCapture::measured.
@@ -428,7 +434,7 @@ public:
   // queue run inline at shutdown has the render thread gone).
   // bangaio-nx (2026-10-29): the captures the pool does not keep are deleted after its lock is let go (the frees take
   // the malloc lock, which the game thread's allocations wait on).
-  void Give(DrawCapture *capture, bool render_thread = false) {
+  void Give(DrawCapture *capture, bool render_thread = false, const GiveHint *hint = nullptr) {
     if (!capture)
       return;
     // pgr4-nx (2026-12-09, A/B 557): the render thread's give-back (every draw) reads the pool's switches from the
@@ -448,7 +454,8 @@ public:
       const bool give_readonly = render_thread && GiveReadonlyOn();
       if (!give_readonly && BindingResetOn())
         capture->binding = 0;  // deadpool-nx: an undrawn capture's LastBindingOf answer
-      if (!capture->measured) {  // pgr4-nx (2026-12-05): measured when queued, else here as before
+      const bool measured = hint ? hint->measured : capture->measured;  // pgr4-nx (A/B 570)
+      if (!measured) {  // pgr4-nx (2026-12-05): measured when queued, else here as before
         capture->held = HeldBytes(*capture);  // its lines are this thread's now: not read again under the lock
         capture->big = IsBig(*capture);
       }
@@ -458,8 +465,13 @@ public:
                                                                [] { return CaptureBatchesOn(); })) {  // (A/B 557)
         // pgr4-nx (2026-12-05): its size and kind kept beside it, read here on the line the draw read: KeepLocked, 32
         // draws later, read them from each capture again (a line long gone from the cache by then).
-        std::vector<Given> &given = render_given_;
-        given.push_back({capture, capture->held, capture->big});
+        // pgr4-nx (2026-12-09, A/B 572): the list on its own line (render_given_own_), not the one beside the game
+        // thread's chain_taken_ (the off half's).
+        std::vector<Given> &given = banjo::renut_gpu::g_ab_off_plain != 572 ? render_given_own_ : render_given_;
+        if (hint && measured)  // pgr4-nx (A/B 570): as read before the draw (nothing writes them in between)
+          given.push_back({capture, hint->held, hint->big});
+        else
+          given.push_back({capture, capture->held, capture->big});
         if (given.size() < kBatch)
           return;
         const bool small = SmallCapturesOn();  // its guard and the A/B word read once, not under the lock a capture
@@ -574,6 +586,9 @@ private:
     bool big;
   };
   std::vector<Given> render_given_;  // banjo-nx (from sa2-nx): the render thread's
+  // pgr4-nx (2026-12-09, A/B 572): the render thread's list on a line of its own (the class's last member, so the
+  // object's size rounds the line out): render_given_ shared its line with chain_taken_'s tail, the game thread's.
+  alignas(64) std::vector<Given> render_given_own_;
 };
 CapturePool g_capture_pool;
 
@@ -858,6 +873,39 @@ constexpr ChunkFieldTable MakeChunkFieldTable() {
 }
 constexpr ChunkFieldTable kChunkFieldTable = MakeChunkFieldTable();
 static_assert(kChunkFieldTable.fits, "a chain chunk holds more fields than kChunkFieldParts");
+// pgr4-nx (2026-12-09, pgr4_chunk_field_one, A/B 573): a word a chunk: 0, none of its words is in a field; else, when
+// they are all of one field (a single bit), that field's bit number << 16 | their mask; else kChunkFieldMulti (the
+// parts' table). 512 bytes, kept in L1, where the parts' table is 40 bytes a chunk (5 KB).
+constexpr u32 kChunkFieldMulti = 1u << 31;
+struct ChunkFieldOneTable {
+  u32 e[kDeltaChunks];
+};
+constexpr ChunkFieldOneTable MakeChunkFieldOneTable() {
+  ChunkFieldOneTable t{};
+  for (u32 c = 0; c < kDeltaChunks; ++c) {
+    const ChunkFieldParts &p = kChunkFieldTable.c[c];
+    if (p.n == 1 && p.field[0] && (p.field[0] & (p.field[0] - 1)) == 0) {
+      u32 bit = 0;
+      while (!((p.field[0] >> bit) & 1u))
+        ++bit;
+      t.e[c] = u32(p.mask[0]) | bit << 16;
+    } else if (p.n != 0) {
+      t.e[c] = kChunkFieldMulti;
+    }
+  }
+  return t;
+}
+alignas(64) constexpr ChunkFieldOneTable kChunkFieldOneTable = MakeChunkFieldOneTable();
+REXCVAR_DEFINE_BOOL(pgr4_chunk_field_one, true, "PGR4/Enhancements",
+                    "Renut's renderer, with pgr4_chain_word_fields: a delta chunk whose words are of one field "
+                    "answers from a 512-byte table, not the 5 KB parts table. Exact. In-run A/B 573")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(ChunkFieldOneOn, ::banjo::renut_gpu::kDsChunkFieldOne)  // pgr4-nx (A/B 573)
+bool ChunkFieldOneOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_chunk_field_one);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChunkFieldOne,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 573);
+}
 // The words of a chunk's 'words' that differ between 'old' and 'now', a bit each (word w: bit w).
 [[gnu::always_inline]] inline u32 ChunkWordsDiffer(u32 words, const u8 *old, const u8 *now) {
   u32 diff = 0;
@@ -876,8 +924,8 @@ REXCVAR_DEFINE_BOOL(pgr4_chunk_words_neon, true, "PGR4/Enhancements",
                     "Renut's renderer (pgr4_chain_word_fields): a whole changed chunk's 16 words compared in vectors. "
                     "The same mask. In-run A/B 517")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-[[gnu::always_inline]] inline bool ChunkWordsNeonOn() {
-  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsChunkWordsNeon);  // pgr4-nx (A/B 544)
+PGR4_SWITCH_HOT(ChunkWordsNeonOn, ::banjo::renut_gpu::kDsChunkWordsNeon)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ChunkWordsNeonOn_slow_() {
   static const bool on = REXCVAR_GET(pgr4_chunk_words_neon);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChunkWordsNeon, on && banjo::renut_gpu::g_ab_off_plain != 517);
 }
@@ -911,6 +959,11 @@ REXCVAR_DEFINE_BOOL(pgr4_chunk_words_neon, true, "PGR4/Enhancements",
 #else
   const u32 diff = ChunkWordsDiffer(words, old, now);
 #endif
+  if (ChunkFieldOneOn()) {  // pgr4-nx (A/B 573): a chunk of one field (or none) from the small table
+    const u32 e = kChunkFieldOneTable.e[c];
+    if (!(e & kChunkFieldMulti))
+      return (diff & e & 0xFFFFu) ? 1u << (e >> 16) : 0u;
+  }
   const ChunkFieldParts &p = kChunkFieldTable.c[c];
   u32 fields = 0;
   for (u32 k = 0; k < p.n; ++k)
@@ -963,8 +1016,8 @@ std::string WordCensusReport() {
   g_word_census_deltas = 0;
   return out;
 }
-bool ChainWordFieldsOn() {
-  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsChainWordFields);  // pgr4-nx (A/B 544)
+PGR4_SWITCH_HOT(ChainWordFieldsOn, ::banjo::renut_gpu::kDsChainWordFields)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ChainWordFieldsOn_slow_() {
   static const bool on = REXCVAR_GET(pgr4_chain_word_fields);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainWordFields, on && banjo::renut_gpu::g_ab_off_plain != 485);  // A/B 485
 }
@@ -1782,8 +1835,8 @@ REXCVAR_DEFINE_BOOL(pgr4_chain_resume, false, "PGR4/Enhancements",
                     "(Begin*Vertices) marks only the chunks and fields where its device differs from the chain's, and the "
                     "chain's next draw its own and those, not every one. Exact. In-run A/B 541")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-bool ChainResumeOn() {
-  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsChainResume);  // pgr4-nx (A/B 544)
+PGR4_SWITCH_HOT(ChainResumeOn, ::banjo::renut_gpu::kDsChainResume)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ChainResumeOn_slow_() {
   static const bool on = REXCVAR_GET(pgr4_chain_resume);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainResume, on && banjo::renut_gpu::g_ab_off_plain != 541);
 }
@@ -2091,6 +2144,7 @@ void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
     g_chain_hint.packet_key = ImmediatePacketKeyOf(g_immediate_key.state, call);
     PrefetchHostPacket(g_chain_hint.packet_key);
   }
+  const GiveHint give_hint{capture->held, capture->measured, capture->big};  // pgr4-nx (A/B 570): see GiveHint
   if (capture->narrowed)  // blur-nx (2026-11-13, #13's fix)
     NarrowCheckLocked(*capture, device);
   banjo::renut_gpu::CountDrawSource(0);
@@ -2113,7 +2167,7 @@ void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
   }
   g_chain_hint = {};  // banjo-nx (from sa2-nx): only for the draw itself
   SetReplayStackHeaders(nullptr);  // blur-nx (2026-11-10, port 76; its key 215)
-  g_capture_pool.Give(capture, true);
+  g_capture_pool.Give(capture, true, banjo::renut_gpu::g_ab_off_plain != 570 ? &give_hint : nullptr);
 }
 
 void FinishStagedCapture(void *arg);  // ssasr-nx (2026-11-27, the thread batch T1): below, with CaptureDelta

@@ -1442,6 +1442,12 @@ const char *AbName(int target) {
   case 565: return "the texture memo's match before its victim (pgr4_memo_match_first)";
   case 566: return "FillTextures' slot-skip array by its address (no g_skip_fx)";
   case 567: return "the vertex shader's texture sampling kept with the state";
+  case 568: return "the page serials' 256-page newest read first (pgr4_page_serial_supers)";
+  case 569: return "the texture memo set's second lines prefetched too (pgr4_memo_set_second_lines)";
+  case 570: return "the give-back's sizes read with the capture's flags before the draw";
+  case 571: return "the GPU profile's targets label marked without binding the targets again (pgr4_profile_mark_kept)";
+  case 572: return "the render thread's given-back list on its own cache line";
+  case 573: return "a delta chunk's one field from a 512-byte table (pgr4_chunk_field_one)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1529,11 +1535,11 @@ void AbApply(int target, bool on) {
 #endif
   }
 }
-// 2026-10-20: CountDrawSource's counts (the render thread's).
-std::atomic<uint64_t> g_draw_source[2];
-
 
 }  // namespace
+// 2026-10-20: CountDrawSource's counts (the render thread's). pgr4-nx (2026-12-09): out of the anonymous namespace,
+// for CountDrawSource inline (banjo_renut_tuning.h).
+std::atomic<uint64_t> g_draw_source[2];
 
 std::atomic<uint64_t> g_last_report_us{0};  // blur-nx (2026-11-17, audit #31): StatsGameFrame's report, its last time
 
@@ -2312,9 +2318,7 @@ int Deko3DBackgroundCompileShare() {
 
 // (CountDepthFloatSampled: inline in the header since 2026-11-20)
 
-void CountDrawSource(int source, uint64_t draws) {
-  g_draw_source[source].store(g_draw_source[source].load(std::memory_order_relaxed) + draws, std::memory_order_relaxed);
-}
+// (CountDrawSource: inline in the header since 2026-12-09)
 
 void CountDrawnResolve() {
   Bump(g_resolves_drawn, 1);

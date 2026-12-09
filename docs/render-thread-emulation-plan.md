@@ -1412,6 +1412,11 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   own tests and its upkeep at every epoch write cost more. **563** (the slots' dims epoch through the same stamp, no
   call into video.cpp at every fast draw): -0.77 % (se 0.09 %), but it rests on 562's stamp, and without it what
   remains is a call into another file left out, LTO's kind of gain: taken out with 562.
+- **e98's two (line bench, 2026-12-09 12:42-12:51, two targets in turn; Ryujinx first: 3,544,367 draws checked, 0
+  differ):** **565** (pgr4_memo_match_first: the texture memo's 4-way lookup finds the match by the ways' first lines
+  and reads the victim's frame only on a miss): **-0.31 % (se 0.08 %), kept.** **566** (FillTextures' slot-skip test
+  by FastSlotFx()'s fixed address, no g_skip_fx store at every fast draw): **-0.58 % (se 0.07 %), kept.** The run as
+  a whole: 32.17 ms busy at 2,837 draws a frame (e95's A/B run: ~35.9 ms at the same load).
 - **The 10 s report's counters (A/B 545):** the same profile put ~7.9 % of FastDrawLocked's own samples (~2.4 % of the
   thread) on counter updates, most of them counts only a *Report function reads (g_fast_draws, g_kept_unhanded,
   g_fetch_none_kept, g_tex_fields_narrowed, ...), each its own global. 145 such counters in draw.cpp (found by script:
@@ -1425,6 +1430,53 @@ mesh table, the captures, the upload ring) has pushed it out of the 2-way L1 and
   against 545's 30.8: the switch functions' old path sits out of line ([[likely]] on the table's answer), so the off
   half jumps to cold code at every switch read, which the old inline statics never did. 544 is judged instead by the
   profile's share of samples on switch reads (e74: 6.1 %) in a clean e82 run.
+
+### The inlining pass (2026-12-09, e100-e101)
+
+The user (~12:40): "I'm not against you inlining things on purpose actually new rule you can do it, keep on cutting
+render thread time but please still focus on genuine cuts as well" (PGO and LTO builds still only on the user's word).
+Why it was needed: FastDrawLocked grew past GCC's inlining budget for one function (large-function-growth), and GCC
+then left small `inline` helpers out of line, one by one, as the function grew: e82 inlined switch functions that e98
+called (17 of draw.cpp's 96 table switches, EdramCarryOn and KeySpecKeptOn among them at every draw), and the inlined
+ones carried their function-local static's guard code into FastDrawLocked. No in-run A/B can measure a compile-time
+change: the profiles' shares on the calls taken out, and clean line runs, are the measure.
+
+- **e100:** PGR4_SWITCH_HOT(NAME, ID) (banjo_renut_tuning.h): a switch as its table answer, always inline (a byte load
+  and a compare), and NAME_slow_, cold and out of line, the old body (its static and its fill); 91 of draw.cpp's
+  switches, 5 of queued.cpp's and surfaces.cpp's, the header-declared ones (DrawKindsCensusOn, UnleashedCensusOn,
+  IlomiloClipDisableOn, Clamp7e3On), and three statics put in the table (EsOn, 0.48 % of the thread in e95; halo3's
+  LoopConstantsOn; batch 8, no A/B of its own). The stage census' Scope compiled out to an empty class with
+  RENUT_DIAG_CENSUS_OFF (its destructor was still called out of line to test its false member: 0.16 % + 0.22 %
+  inline). PrebuildEpochLocked (0.25 %), CountDrawSource (0.19 %) and SetReplayStackHeaders (0.20 %) inline in their
+  headers. FastDrawLocked: 52,004 bytes in e98, 49,528 in e100.
+- **e101:** Video::TextureSlotDimsEpochLocked inline (a global counter that never resets; 0.24 % in e98; 563's -0.77 %
+  was this call left out by another route), and always inline: SetViewport (1.69 % in e98, two callers),
+  SetSampleMaskLocked (0.51 %), SetIndexBuffer (0.43 %), SetShared (0.35 %), Deko3DRefreshPipeline (0.36-0.44 %); the
+  surface and texture transitions' already-there test inline, the transition out of line.
+- **e102:** the record stream's write cursor moved from the Recorder's members to banjo_renut_record.h (g_emit, with
+  EmitInline and EmitDone), so the render thread's hot pushes emit inline: the raw constant push's begin and end,
+  PushUniform, SharedLinesWritten, BindFetchData (~1.4 % of the thread in e98 as calls into banjo_renut_record.cpp);
+  a full chunk goes out through EmitSlow, cold. SetLoopConstants always inline (0.27 %). pgr4_steady_census compiled
+  out with the stage census (RENUT_DIAG_CENSUS_OFF, the Switch's default; a BANJO_SWITCH_DIAG_CENSUS build has both):
+  FastDrawLocked's ~20 timer sites were each a branch out of line and back with it off, as GCC laid them out.
+- **Where e98's time went against e82 (clean line runs, ms a frame at ~2,835 draws):** e82 31.19 ms, e98 32.13 ms,
+  although the in-run A/B wins since e82 add up to ~-13 %. By function: TextureMemoSlot +0.31 (inlined in e82, a
+  call in e98), SetViewport +0.26, SpecInputsSame +0.14 (558's, out of line by design), SetSampleMaskLocked +0.12,
+  KeySpecKeptOn +0.10, TextureSlotDimsEpochLocked +0.08, PushSharedConstants +0.35 (its end: the census scope's test
+  and the counter), MeshObjectHit +0.40 against WholeGeometryTry -0.49 (code moved between the two). The A/B halves
+  of one build share these costs, so no in-run A/B saw them: the inlining pass is aimed at exactly this.
+- **e101 clean (line bench, 2026-12-09 13:19-13:23, the compare toml): 28.65 ms busy at 2,830 draws a frame, 10.12 us a
+  draw** (e98: 32.13 ms, 11.33 us; e82: 31.19 ms, 11.0 us). Ryujinx e101v: 3,629,202 draws checked, 0 differ. Against
+  e98 by function (ms a frame): the calls taken out (SetViewport -0.50, TextureMemoSlot -0.31, SetSampleMaskLocked
+  -0.23, Deko3DRefreshPipeline -0.15, TextureSlotDimsEpochLocked -0.12, KeySpecKeptOn -0.10), PushSharedConstants
+  -0.26, FillTextures -0.32, FastDrawLocked's own -0.43; MeshObjectHit is now inlined into WholeGeometryTry (the two
+  +0.33 together) and CapturePool::Give rose +0.36 (unchanged code: A/B 570 is aimed at its capture line). Part of
+  -3.5 ms may be the layout lottery; the calls that are gone are not.
+- **567 on e101 (line bench, 13:31-13:40, 54 pairs):** the vertex shader's texture sampling kept with the fast state:
+  **-0.30 % (se 0.05 %), kept.** The run: 28.61 ms busy at 2,832 draws a frame (the clean run's 28.65).
+- **e102 (Ryujinx e102v: 4,017,001 draws checked, 0 differ; clean 13:56-14:00): 28.05 ms busy at 2,831 draws a frame,
+  9.91 us a draw** (e101 28.65). **568** (pgr4_page_serial_supers: each 256 pages' newest serial, 2 KB, read before the
+  16-page groups' by PagesCleanImpl's card-groups path; the line bench, 55 pairs): **-0.55 % (se 0.05 %), kept.**
 
 ### Not done: the GOT (2026-12-09)
 
