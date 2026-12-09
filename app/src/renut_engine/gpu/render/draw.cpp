@@ -12316,9 +12316,13 @@ struct SpecKeep {
   mutable u32 step_words[16] = {};
   mutable u32 step_heights = 0;
   mutable bool step_known = false;
+  // pgr4-nx (2026-12-09, A/B 559): a number of its answers (fetch, plain, clip, words), new at each making of them
+  // (g_spec_answers_seq): the fast pipeline entries note the keep and number their key's spec part agreed with.
+  uint64_t answers_gen = 0;
 };
 // pgr4-nx (2026-12-07, A/B 491): the keeps, the current one a pointer into them (one keep when pgr4_spec_keeps is off:
 // the first, as the single g_spec_keep was).
+uint64_t g_spec_answers_seq = 0;  // pgr4-nx (A/B 559): SpecKeep::answers_gen's source
 constexpr u32 kSpecPool = 9;
 SpecKeep g_spec_pool[kSpecPool];
 SpecKeep *g_spec_cur = &g_spec_pool[0];
@@ -12379,9 +12383,55 @@ bool SpecKeepsOn() {
   static const bool on = REXCVAR_GET(pgr4_spec_keeps);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecKeepsOn, on);
 }
+// pgr4-nx (2026-12-09, pgr4_spec_table, A/B 558): the spec answers of the frame's states, a keep each in a table
+// indexed by the state's shader entries, bound-fetch flag and instancing (one probe, not 491's search of nine): a fast
+// draw whose current keep does not hold takes its state's slot when that holds (the keep's own test and the words its
+// answers read, SpecInputsSame, as 491's pool asked), else makes the answers there (over the slot's earlier state).
+// The line bench made the answers again at ~6.4 % of its draws (~3 us each; e84: 53.7k of 845k a 10 s), the race at
+// 15-21 %: the scene's states come back every frame, between other states. Exact: a taken keep is one its own test
+// and its words' compare hold for, as the current keep's; the answers' verify below compares them with ones made.
+REXCVAR_DEFINE_BOOL(pgr4_spec_table, true, "PGR4/Enhancements",
+                    "Renut's renderer: the fast path's spec answers kept for each state in a 256-entry table indexed "
+                    "by its shaders, taken back when the state returns and the words they read are the same. Exact. "
+                    "In-run A/B 558")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool SpecTableOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsSpecTable);
+  static const bool on = REXCVAR_GET(pgr4_spec_table);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecTable, on && banjo::renut_gpu::g_ab_off_plain != 558);
+}
+// pgr4-nx (2026-12-09, pgr4_spec_stamps, A/B 559): see FastPipeline::spec_keep. A fast draw whose key's inputs moved
+// looks its pipeline up in the fast pipeline cache, comparing the entry's key's spec part (fetch_pad, the clip bit, the
+// 144-byte sasrt words and the fetch spec: lines of the 472-byte key past the entry's check line) with the spec answers
+// at every lookup (~510 a frame on the line bench, the lookup ~0.67 % of the render thread in e86). An entry notes the
+// keep and the number of the answers that part was last found equal to (or made from); while the draw's keep and its
+// number are those, the part is equal without being read. Exact: a keep's answers change only with a new number.
+REXCVAR_DEFINE_BOOL(pgr4_spec_stamps, true, "PGR4/Enhancements",
+                    "Renut's renderer: a fast pipeline cache entry's key compared without its spec part while the "
+                    "draw's spec keep and answers are the ones that part was last found equal to. Exact. In-run A/B 559")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool SpecStampOn() {
+  PGR4_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsSpecStamp);
+  static const bool on = REXCVAR_GET(pgr4_spec_stamps);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecStamp, on && banjo::renut_gpu::g_ab_off_plain != 559);
+}
+constexpr u32 kSpecTable = 256;
+SpecKeep *g_spec_table = nullptr;  // made at its first use (~300 KB)
+uint64_t g_spec_from_table = 0, g_spec_table_made = 0;  // the 10 s line's (A/B 558)
+[[gnu::always_inline]] inline SpecKeep &SpecTableSlot(const ShaderCacheEntry *vs, const ShaderCacheEntry *ps, bool bound,
+                                                      bool per_instance) {
+  if (!g_spec_table) [[unlikely]]
+    g_spec_table = new SpecKeep[kSpecTable];
+  uint64_t h = (uint64_t(uintptr_t(vs)) >> 4) * 0x9E3779B97F4A7C15ull ^ (uint64_t(uintptr_t(ps)) >> 4) * 0xC2B2AE3D27D4EB4Full;
+  h ^= (uint64_t(bound) << 1 | uint64_t(per_instance)) * 0x165667B19E3779F9ull;
+  return g_spec_table[(h ^ (h >> 29)) >> 56];
+}
 void ForgetSpecKeepLocked() {
   for (SpecKeep &k : g_spec_pool)  // pgr4-nx (A/B 491): every keep
     k.valid = false;
+  if (g_spec_table)  // pgr4-nx (A/B 558): and the table's
+    for (u32 i = 0; i < kSpecTable; ++i)
+      g_spec_table[i].valid = false;
   ++g_spec_gen;  // pgr4-nx (2026-12-09, A/B 549): no keep is held across this
 }
 // pgr4-nx (2026-12-09, A/B 549): a fast draw whose spec keep the draw before found holding (or made), with none of
@@ -16747,6 +16797,11 @@ struct FastPipeline {
   bool provisional = true;  // banjo-nx (2026-10-28): the answer holds only for its prebuild epoch (LastPipelineProvisional)
   uint8_t stamp = 0;  // blur-nx (2026-11-18, #16): g_fast_pipeline_stamp at its last use (the older way is replaced)
   KeyHot hot;
+  // pgr4-nx (2026-12-09, A/B 559): the spec keep and its answers' number the key's spec part (fetch_pad, the clip bit,
+  // sasrt_words, the fetch spec) was last found equal to or made from: while they are the draw's, that part is equal
+  // without reading it (the key's own lines).
+  const void *spec_keep = nullptr;
+  uint64_t spec_gen = 0;
   PipelineKey key{};
 };
 static_assert(offsetof(FastPipeline, hot) == 64, "FastPipeline: line 0 the check, line 1 the key's draw-time fields");
@@ -18715,6 +18770,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                                                     : kSpecDiffer;
     if (cmp == kSpecBoundOnly) {
       sk_ptr->fetch = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);
+      sk_ptr->answers_gen = ++g_spec_answers_seq;  // pgr4-nx (A/B 559)
       ++g_spec_gen;
       ++g_spec_bound_only;
     }
@@ -18729,7 +18785,20 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // are. No keep is copied (the first form copied the 1 KB keep at every miss: slower on the console). The console's
   // Tokyo race made the answers again at 15-21 % of its draws (~3 us each).
   const SpecKeep *const sk_before = sk_ptr;  // pgr4-nx (pgr4_spec_census)
-  if (!sk_hit && sk_cacheable && SpecKeepsOn() && ab_off != 491) {
+  if (!sk_hit && sk_cacheable && SpecTableOn()) {
+    // pgr4-nx (2026-12-09, pgr4_spec_table, A/B 558): this state's slot, taken when it holds, else made below in it.
+    SpecKeep &o = SpecTableSlot(vs->entry, ps_entry, sk_bound, geometry.per_instance);
+    if (&o != sk_ptr && sk_holds(o) && SpecInputsSame(o, sc)) {
+      sk_hit = sk_by_words = true;
+      g_spec_lines_seen = 0;
+      ++g_spec_gen;  // (A/B 489: other answers)
+      ++g_spec_from_table;
+    } else {
+      ++g_spec_table_made;
+    }
+    sk_ptr = &o;
+    g_spec_cur = sk_ptr;
+  } else if (!sk_hit && sk_cacheable && SpecKeepsOn() && ab_off != 491) {
     SpecKeep *found = nullptr;
     for (SpecKeep &o : g_spec_pool) {
       if (&o != sk_ptr && sk_holds(o) && SpecInputsSame(o, sc)) {
@@ -18809,6 +18878,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     ++g_spec_made;
     ++g_spec_gen;  // pgr4-nx (A/B 489): answers made again
     sk.fetch = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);  // banjo-nx (banjo_gpu_fetch_spec)
+    sk.answers_gen = ++g_spec_answers_seq;  // pgr4-nx (A/B 559)
     sk.plain = SasrtPlainFetchMask(sc, ps_entry, vs->entry);  // sasrt-nx (2026-11-08); vivapinata-nx: vs
     sk.clip = SasrtClipBit(sc);  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
     sk.words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets, sk_mask);  // sasrt-nx (third round)
@@ -18887,13 +18957,16 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     // draw's inputs from an earlier epoch, else an empty one, else the one used longer ago. The race had 7,652
     // conflicts a 10 s (27 a frame), each a MakeKey and GetPipelineLocked.
     const u32 fp_index = FastPipelineIndex(f.rs_epoch, vs->entry, ps_entry, declaration->layout_hash, misc);
+    // pgr4-nx (A/B 559): the key's spec part by the entry's stamp when it is this keep's answers' (see FastPipeline).
+    const bool spec_stamps = SpecStampOn();
     const auto same_inputs = [&](const FastPipeline &e) {
       return e.pipeline && e.rs_epoch == f.rs_epoch && e.vs == vs->entry && e.ps == ps_entry &&
              e.layout_hash == declaration->layout_hash && e.misc == misc &&
-             e.key.fetch_pad == (e.key.pixel_shader ? plain_fetches : 0u) &&  // sasrt-nx
-             (e.key.reserved & 8u) == clip_bit &&  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
-             SameBytes<sizeof(spec_words.w)>(e.key.sasrt_words, spec_words.w) &&  // sasrt-nx (the third round); inline
-             !FetchSpecDiffers(e.key, fetch_spec);  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
+             ((spec_stamps && e.spec_keep == &sk && e.spec_gen == sk.answers_gen && sk.answers_gen && !verify) ||
+              (e.key.fetch_pad == (e.key.pixel_shader ? plain_fetches : 0u) &&  // sasrt-nx
+               (e.key.reserved & 8u) == clip_bit &&  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
+               SameBytes<sizeof(spec_words.w)>(e.key.sasrt_words, spec_words.w) &&  // sasrt-nx (the third round); inline
+               !FetchSpecDiffers(e.key, fetch_spec)));  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
     };
     // banjo-nx (2026-10-28, per-draw night, A/B 63): the prebuild epoch only for a provisional answer.
     const auto answers = [&](const FastPipeline &e) {
@@ -18917,6 +18990,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     FastPipeline &c = *cp;
     c.stamp = ++g_fast_pipeline_stamp;
+    if (spec_stamps && (hit || same_inputs(c))) {  // pgr4-nx (A/B 559): the spec part agrees with this keep's answers
+      c.spec_keep = &sk;
+      c.spec_gen = sk.answers_gen;
+    }
     if (hit) {
       ++g_fast_pipeline_hits;
       f.kp = &c.key;
@@ -18942,6 +19019,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         c.key.fetch_pad = c.key.pixel_shader ? plain_fetches : 0u;  // sasrt-nx (2026-11-08, sasrt_gpu_plain_fetches)
         c.key.reserved = (c.key.reserved & ~8u) | clip_bit;  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
         std::memcpy(c.key.sasrt_words, spec_words.w, sizeof(spec_words.w));  // sasrt-nx (the third round)
+        if (spec_stamps) {  // pgr4-nx (A/B 559): made from this keep's answers
+          c.spec_keep = &sk;
+          c.spec_gen = sk.answers_gen;
+        }
         c.blend_used = BlendConstantUsed(c.key);
         c.hot = KeyHot::Of(c.key);
       }
@@ -24339,9 +24420,10 @@ std::string WholeBuffersReport() {
          fmt::format("; spec keeps taken as holding {} (pgr4_spec_held, A/B 549; verify: {} failed their own test); "
                      "texel step words kept by their inputs {} (pgr4_step_inputs_kept, A/B 551; verify: {} differ); "
                      "texture memo epochs by their binding generation {} (pgr4_memo_bind_gen, A/B 552; verify: {} "
-                     "differ)",
+                     "differ); spec answers from the table {}, made in it {} (pgr4_spec_table, A/B 558)",
                      std::exchange(g_spec_held, 0), g_spec_held_differ, std::exchange(g_step_kept, 0),
-                     g_step_kept_differ, std::exchange(g_memo_gen_hits, 0), g_memo_gen_differ) +
+                     g_step_kept_differ, std::exchange(g_memo_gen_hits, 0), g_memo_gen_differ,
+                     std::exchange(g_spec_from_table, 0), std::exchange(g_spec_table_made, 0)) +
          (ReuseCensusOn()
               ? fmt::format("; reuse census (pgr4_reuse_census): fetch data uploads {}, {} as one of the last 32 this "
                             "kick interval, {} as the draw before's; texture fills {}, {} as one of the last 32 this "

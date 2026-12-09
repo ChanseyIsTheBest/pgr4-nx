@@ -252,6 +252,8 @@ enum DrawSwitchId : uint8_t {
   kDsStepMemo,  // pgr4_step_inputs_kept (A/B 551): the same
   kDsMemoBindGen,  // pgr4_memo_bind_gen (A/B 552): the same
   kDsFastForceAny,  // banjo_renut_diag_fast_force given (A/B 553)
+  kDsSpecTable,  // pgr4_spec_table (A/B 558)
+  kDsSpecStamp,  // pgr4_spec_stamps (A/B 559)
   // The fourth batch (A/B 548): the latched structs' switches the draw path reads at every draw (Latch()'s, Ult()'s,
   // the GPU round's and the host batch's answers, the back end, queued.cpp's latched flags), each its own line and GOT
   // entry before.

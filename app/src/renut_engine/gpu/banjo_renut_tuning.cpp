@@ -1432,6 +1432,8 @@ const char *AbName(int target) {
   case 555: return "the draw's last fixed reads (diagnostics gate, workload, RrNoteDraw, depth-restore order)";
   case 556: return "the ring run's later lines prefetched at its start";
   case 557: return "the capture pool's render-thread switches, the cards census flag";
+  case 558: return "the spec answers kept per state in a table (pgr4_spec_table)";
+  case 559: return "fast pipeline entries' spec part by a stamp (pgr4_spec_stamps)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
