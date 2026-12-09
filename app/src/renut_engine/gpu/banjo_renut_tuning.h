@@ -303,6 +303,8 @@ enum DrawSwitchId : uint8_t {
   kDsChunkFieldOne,  // pgr4-nx (A/B 573)
   kDsUserClipPlane,  // pgr4-nx (2026-12-09): rr6_user_clip_plane
   kDsClipPlaneSkip,  // pgr4-nx (2026-12-09): deadpool_clip_plane_skip
+  kDsCullBoth,  // pgr4-nx (2026-12-09): the draw-state keys read, and sasrt_gpu_skip_cull_both's
+  kDsInertDraws,  // pgr4-nx (2026-12-09): sasrt_gpu_skip_inert_draws' gpu_round answer
   kDsCount,
   // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
   // the table's last byte (192 bytes now: 127 entries filled its first two lines).
@@ -422,7 +424,16 @@ bool UploadCached();
 [[gnu::always_inline]] inline bool StoreCardsVerifyOn() {  // pgr4-nx (A/B 548)
   return DrawSwitchValue(kDsStoreCardsVerify, [] { return Latch().store_cards_verify; });
 }
-void CountCards(uint64_t bytes, bool clean);
+// pgr4-nx (2026-12-09, the inlining pass): inline (a call at every PagesClean, 0.15 % in e105).
+extern std::atomic<uint64_t> g_cards_clean, g_cards_clean_bytes, g_cards_dirty;
+inline void CountCards(uint64_t bytes, bool clean) {
+  if (clean) {
+    g_cards_clean.store(g_cards_clean.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    g_cards_clean_bytes.store(g_cards_clean_bytes.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
+  } else {
+    g_cards_dirty.store(g_cards_dirty.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+}
 void CountCardsMissed(uint64_t bytes);
 // banjo-nx (2026-10-23, batch 6, banjo_renut_kick_reuse): an earlier kick's fetch copy (kind 0) or converted stream (1)
 // of this frame drawn again instead of a new one; kind 2: verify mode found its bytes stale (not used).

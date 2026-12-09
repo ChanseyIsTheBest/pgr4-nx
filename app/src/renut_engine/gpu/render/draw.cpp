@@ -6751,7 +6751,9 @@ inline TextureSlotMemo *TextureMemoSet4(u32 texture_va, const TextureFetch &fetc
   k *= 0xBF58476D1CE4E5B9ull;
   return &g_texture_slot_memo[(k >> 53) << 2];
 }
-REXCVAR_DEFINE_BOOL(pgr4_memo_set_second_lines, true, "PGR4/Enhancements",
+// pgr4-nx (2026-12-09): off by default: A/B 569 on the line read +0.11 % (se 0.07 %): the four extra prefetches a slot
+// cost more than the hit test's wait they saved (as the look-ahead prefetches before it).
+REXCVAR_DEFINE_BOOL(pgr4_memo_set_second_lines, false, "PGR4/Enhancements",
                     "Renut's renderer: the texture memo set's prefetch asks for each way's second line too (its "
                     "frame, epochs and effects, which every hit reads). Prefetch only. In-run A/B 569")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -6761,7 +6763,8 @@ bool MemoSetSecondLinesOn_slow_() {
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMemoSetSecondLines,
                                             on && banjo::renut_gpu::g_ab_off_plain != 569);
 }
-inline void PrefetchTextureMemoSet4(u32 texture_va, const TextureFetch &fetch) {
+// pgr4-nx (2026-12-09, the inlining pass): always inline (569's code made it a call in e103: 0.21 ms a frame).
+[[gnu::always_inline]] inline void PrefetchTextureMemoSet4(u32 texture_va, const TextureFetch &fetch) {
   const TextureSlotMemo *const set = TextureMemoSet4(texture_va, fetch);
   for (u32 w = 0; w < 4; ++w)
     __builtin_prefetch(&set[w]);
@@ -7094,7 +7097,7 @@ inline bool SlotLastHolds(SlotLast &l, u32 va, const TextureFetch &fetch, const 
 
 // banjo-nx (2026-10-27, Phase A): the draw's objects when they apply (FillTextures), and the dimension the slot's
 // words give (the dimension's word is the one not a default).
-inline const DrawResources *memo_on_objects(const DrawResources *r) {
+[[gnu::always_inline]] inline const DrawResources *memo_on_objects(const DrawResources *r) {  // pgr4-nx: always inline
   return r && banjo::renut_gpu::CpuMemosOn() && FineTextureEpochs() ? r : nullptr;
 }
 inline u32 last_dim(const SharedConstants &sc, u32 r);
@@ -22117,7 +22120,8 @@ u32 OobTriangleCount(const u8 *device_state, const DrawCall &call) {
       }
     }
   }
-  const uint64_t proven = memo_on ? CardsInterval() : UINT64_MAX;  // (before the read: a store during it is seen)
+  // (before the read: a store during it is seen). pgr4-nx (2026-12-09): CardsInterval()'s value, read here.
+  const uint64_t proven = memo_on ? g_flush_serial : UINT64_MAX;
   oob::Verdict verdict;
   const u32 keep = oob::CutTriangles(triangles, base, limit, index, &verdict);  // render/oob_triangles.h (port 394)
   if (memo_on && verdict != oob::Verdict::kWhole) {  // (whole: its last triangle in range, nothing read past it)
@@ -22385,10 +22389,14 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kDrawState);  // blur-nx (2026-11-17)
   if (TileTwinsDiagOn()) [[unlikely]]  // banjo-nx (2026-11-23): before the fast path, every draw
     NoteAnyTwin(device_state, call, replay);
-  if (!g_ds_keys_ready) [[unlikely]]  // blur-nx (2026-11-17, audit #24)
-    ReadDrawStateKeys();
+  // pgr4-nx (2026-12-09): the keys' read and the cull-both key from one byte of the switch table (its slow path reads
+  // the keys first; a filled byte means they were read). Their own lines missed L1 at most draws.
+  const bool cull_both = ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsCullBoth, [] {
+    if (!g_ds_keys_ready)  // blur-nx (2026-11-17, audit #24)
+      ReadDrawStateKeys();
+    return g_ds_keys.cull_both;
+  });
   {  // sasrt-nx (2026-11-11, port 82; its GPU list's row 4; UNTESTED), sasrt_gpu_skip_cull_both: before everything else
-    const bool cull_both = g_ds_keys.cull_both;
     if (cull_both && SasrtCullBothLocked(device_state, call)) [[unlikely]]
       return true;
   }
@@ -22396,7 +22404,10 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // chain's next draw then finds no kept state of this one (its sequence number is not the last kept + 1): the full path.
   // Port 395 (Gears-NX, renut_occlusion_real): not between an occlusion query's BEGIN and END: UE3's query boxes write
   // no colour and no depth, and the GPU's samples-passed count is what they are drawn for (false outside real queries).
-  if (sasrt::gpu_round::On(sasrt::gpu_round::kInertDraws) && !native::g_occlusion_query_open) {
+  // pgr4-nx (2026-12-09): the item's answer from the switch table (filled again after each A/B switch).
+  if (::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsInertDraws,
+                                         [] { return sasrt::gpu_round::On(sasrt::gpu_round::kInertDraws); }) &&
+      !native::g_occlusion_query_open) {
     const GuestDevice inert_device(device_state);
     const u32 dc = inert_device.valid() ? u32(inert_device.dev().m_ControlPacket.DepthControl) : 6u;
     if ((dc & 6) != 6 && SasrtInertDrawLocked(device_state)) [[unlikely]] {

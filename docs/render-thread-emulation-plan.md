@@ -1477,6 +1477,27 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
 - **e102 (Ryujinx e102v: 4,017,001 draws checked, 0 differ; clean 13:56-14:00): 28.05 ms busy at 2,831 draws a frame,
   9.91 us a draw** (e101 28.65). **568** (pgr4_page_serial_supers: each 256 pages' newest serial, 2 KB, read before the
   16-page groups' by PagesCleanImpl's card-groups path; the line bench, 55 pairs): **-0.55 % (se 0.05 %), kept.**
+- **e103 (Ryujinx e103v: 2,417,525 draws checked, 0 differ; the line bench 14:30-14:41, two targets in turn):**
+  **569** (`pgr4_memo_set_second_lines`: the texture memo set's prefetch asks for each way's second line too): **+0.11 %
+  (se 0.07 %): off by default** (four more prefetches a slot cost more than the hit test's wait). **570** (the
+  give-back's sizes read with the capture's flags before the draw, handed to Give): **-0.17 % (se 0.06 %), kept.** The
+  run averaged ~28.95 ms busy, ~1 ms above e102's runs: e103's always-on change is TextureMemoSlot's hit search inline
+  (TextureMemoSlotHot); e105's clean run (e103 + e104 + 571) says whether that or the layout moved it.
+- **e105 (e103 + e104's inline compares and EDRAM-stencil test + 571; Ryujinx e105v: 3,073,549 draws, 0 differ):**
+  clean **28.35 ms** at 2,838 draws a frame (9.99 us a draw): e102 + 0.3 ms, with 569 on and its prefetch function
+  turned into a call (+0.20 ms; e111 puts both right). memcmp fell 0.16 -> 0.01 ms a frame. Give and
+  WholeGeometryTry move by 0.3-0.7 ms between builds with no code change of theirs: the layout. **571**
+  (`pgr4_profile_mark_kept`, the GPU profile's label marked without binding the targets again; the line, 54 pairs):
+  **-0.13 % (se 0.05 %), kept.**
+- **e107 (e106's 572 + 573; Ryujinx e107v: 3,690,931 draws, 0 differ; the line, 15:30-15:41, two targets in turn):**
+  **572** (the render thread's given-back list on its own cache line, away from the game thread's chain_taken_):
+  **-0.24 % (se 0.16 %), kept** (noisy, the right side). **573** (`pgr4_chunk_field_one`: a delta chunk's one field
+  from a 512-byte table): **-0.23 % (se 0.08 %), kept.** The run averaged ~27.9 ms busy at 2,835 draws a frame.
+- **e111-e113 (built, measured as e113):** 569 off by default and PrefetchTextureMemoSet4 always inline (e111);
+  memo_on_objects always inline, CountCards inline, the content check's interval read directly (e112);
+  DrawStateLockedInner's first tests (the draw-state keys' read with the cull-both key, kDsCullBoth; the inert draws'
+  gpu_round answer, kDsInertDraws) from the switch table, whose lines are warm by then: their own lines missed L1 at
+  most draws (0.37 % + 0.14 % in e105) (e113).
 
 ### Not done: the GOT (2026-12-09)
 
