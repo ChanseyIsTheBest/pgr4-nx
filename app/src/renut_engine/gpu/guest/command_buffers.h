@@ -42,6 +42,7 @@ namespace renut::gpu {
 u32 LastBindingOf(u32 shader_va);
 // ssasr-nx (2026-11-27, batch 5 H9): raised when a shader's last binding may have changed (d3d/hooks/shader.cpp).
 extern std::atomic<uint32_t> g_last_binding_gen;
+void NoteDrawBindingsChanged();  // pgr4-nx (2026-12-11, A/B 606): raised with it (backend/queued.cpp)
 void ApplyBindingLocked(u32 id);
 
 // After the original BeginCommandBuffer: drops what the buffer held before.

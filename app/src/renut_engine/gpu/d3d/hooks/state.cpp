@@ -96,7 +96,10 @@ void ViewportLogAfter(const char *what, u32 device) {
 
 template <u32 State>
 void SetRenderStateHook(u32 device, u32 value) {
-  if (::ssasr::host50::On(11)) {  // ssasr-nx (2026-11-26, batch 4 #11): the state's function at compile time
+  // ssasr-nx (2026-11-26, batch 4 #11): the state's function at compile time; pgr4-nx (A/B 610): the item from the
+  // setter line
+  const native::SetterHot &h = native::g_setter_hot;
+  if (h.on ? h.fixed_states : ::ssasr::host50::On(11)) {
     native::SetRenderStateFixed<State>(native::DeviceAt(device), value);
     return;
   }
@@ -105,7 +108,8 @@ void SetRenderStateHook(u32 device, u32 value) {
 
 template <u32 State>
 void SetSamplerStateHook(u32 device, u32 sampler, u32 value) {
-  if (::ssasr::host50::On(10)) {  // ssasr-nx (2026-11-26, batch 4 #10)
+  const native::SetterHot &h = native::g_setter_hot;  // pgr4-nx (A/B 610)
+  if (h.on ? h.fixed_samplers : ::ssasr::host50::On(10)) {  // ssasr-nx (2026-11-26, batch 4 #10)
     native::SetSamplerStateFixed<State>(native::DeviceAt(device), sampler, value);
     return;
   }

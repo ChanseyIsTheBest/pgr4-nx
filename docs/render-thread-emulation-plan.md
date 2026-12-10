@@ -1922,6 +1922,64 @@ removes it as well; ld.bfd does not relax the GOT loads. e142: FastDrawLocked 19
     (e149 29.6 %): -30.4 %, the user's goal.**
 - **Ryujinx e153v (every verify on): 4,195,445 draws checked, 0 differ** (e149-e153's changes; the XMO store's own
   verify reports every 16,384 frames, which this run's intro and menus did not reach: checked on the console).
+- **The main thread on e153 (the A/B run's null halves, 2,837 draws): 25.7 ms a frame against ~28.6 at the start
+  (e142-e143): the host code ~11.2 -> ~8.3 ms a frame (-26 %), 32.1 % of the thread.** What is left is mostly the
+  guest headers' misses in the setters (~2.5 ms) and each draw's capture and hand-over (~3.9 ms: the delta, the queue,
+  the push: its stores and their release to the render thread's core).
+- **ssasr_submit_worker on core 3 (e153, toml only, a null-only A/B run each way, 00:15-00:35): main thread 30.9 ms a
+  frame with it against 25.7 without, GPU 28.4 against 23.9 (its run stood at the 2,864-draw scene, the other at
+  2,833): far worse; stays off.**
+- **e154 (2026-12-11): 604-606.** Ryujinx e154v (every verify on): 3,891,846 draws checked, 0 differ.
+  - **604/605 (`pgr4_capture_reuse_older`): the chain's batch of captures taken 512 (605: against 128) before the free
+    list's end** (the newest given back were the most recently read on the render thread's core). Balanced A/B
+    (05:58-06:13, 1,200 s, 28-29 pairs): 512 against the end, **main thread +0.328 ms (se 0.012), render thread +0.129
+    ms**; 512 against 128, main +0.181 ms. The older, the slower: the newest captures are still in the shared L2, the
+    older ones in memory. Off (0) by default.
+  - **606 (`pgr4_draw_hot_line`): the switches every draw read (ssasr_host50's #2, #15 and H9 and their latch,
+    HookFastPathsOn's flag, DeltaPrefetchOn's latch and A/B word, the marks' failure flags, the mark check's period and
+    count, the binding generation and H9's kept answer) on one line (DrawHot), set at each frame's Swap; the marks'
+    failure flags clear its copy where they are set; the binding generation raised beside g_last_binding_gen. Main
+    thread -0.478 ms (se 0.010) = -1.81 %, render thread -0.071 ms (se 0.026);** null +0.004 ms. Kept: each of those
+    loads was a line of its own, mostly out of the A57's two-way L1 by the next draw.
+- **e155: 607-609.** 607 (`pgr4_set_texture_batch`) SetTexture's six fetch words worked out first and written as one
+  compared group (their lines marked once); 608 (`pgr4_setter_shadow_prefetch_off`) no chain shadow line asked for at
+  each setter write (H31); 609 (`pgr4_stack_headers_fast`) the stack header test with its switches from DrawHot. The
+  setters' A/B words (595, 598) and H72's item set once a frame (HeaderSeq's first line). Ryujinx e155v: 4,317,580
+  draws, 0 differ. **Balanced A/B (07:26-07:45, 1,200 s, 28-30 pairs), main thread: 607 -0.066 ms (se 0.008), 608
+  -0.044 ms (se 0.011), 609 -0.141 ms (se 0.010);** null -0.007 ms; render thread unchanged for all three. All kept.
+  The main thread's host share on the line: 30.2 % (e153 32.1 %).
+- **e157-e159: 610-612.** 610 (`pgr4_setter_hot_line`): copies of the setters' globals
+  (compare-on-set, tags apart and the chain's tags slot, the chain's prefetch slot and shadow, the setter log's slot)
+  and the render and sampler state hooks' items (#11, #10) on one line (SetterHot), the copies written at every write
+  of their globals (SyncSetterHot), each read through SetterField (the address chosen by the A/B half, then one load:
+  an empty asm keeps the compiler from loading both). 611 (`pgr4_push_hot_line`): the plain push's switches (#1,
+  LockfreeOn, RingDrawRunsOn, RingRunLimit) on one line once a frame, and the tile twin hook (FlushHeldTwin, set in
+  PGR4) called only while a draw is held (its armed flag, g_twin_holding): unarmed it returned at its first test, after
+  a t_render_thread read (a call) and an indirect call at every push. 612 (`pgr4_setter_device_cached`): DeviceAt
+  takes the drawing device's touch slot and bytes from SetterHot (set at PlaceDeltaShadow, cleared by
+  TrackDeviceTouches at that address), not the touch map's and the guest base's lines. Ryujinx e157v 4,286,870 and
+  e159v 4,018,249 draws, 0 differ. **Balanced A/B on e159 (08:11-08:30, 1,200 s, 28-30 pairs), main thread: 610
+  -0.145 ms (se 0.011), 611 -0.197 ms (se 0.021), 612 +0.014 ms (se 0.009);** null -0.014 ms; the render thread
+  unchanged. 610 and 611 kept; 612 off by default (no gain).
+- **The main thread's pin, tried and dropped (the user: "you can try pinning the main thread", then "just get rid of
+  the pin for main thread only makes sense for render thread").** A second block after the render thread's in
+  pgr4_switch.ld held the main thread's hottest host functions (CaptureDelta, SetTexture, QueueDraw, SetStreamSource,
+  SetPredication, SsFilter in 16 KB slots of their own, ~80 smaller setters, hooks and helpers in one pack; 320 KB),
+  planned by a model like pin_plan.py's that also scored the game's code where the build put it (the main thread's
+  core runs it too: 90 % of its game-code samples in 152 KB of lines, three times the L1 instruction cache, spread
+  evenly over the sets). The model's gain was small (e155 3,613, the plan 3,470), and e159 with the block read 26.01
+  ms a frame on the main thread against e155's 25.70 in its A/B's null halves, although 610 and 611 took 0.34 ms off
+  it, which first read as the block costing the main thread ~0.6 ms. Taken out (the user's word). **That reading was
+  wrong:** e160 (e159's code without the block, 612 off) read **27.18 ms** on the main thread (a null-only run,
+  08:52-08:58; the render thread level at 24.46 ms busy). The same code with the block was 1.2 ms faster; e155's
+  unpinned layout 0.3 ms faster still. **The main thread's time moves by more than 1 ms with where the game's code
+  lands in a build** (its core runs that code, 152 KB of hot lines in a 48 KB instruction cache): a run of one build
+  repeats within ~0.05 ms (e153: 25.74 and 25.74), builds do not. Cross-build figures for the main thread carry that
+  lottery; only the in-run A/Bs separate a change from it. The base's batch 1 brings a hot-function layout tool
+  (tools/hot_layout.py, idea 67), and PGO+LTO places the code again anyway.
+- **The line bench's launch:** the HOME menu's tile order follows the last played game, and other sessions' runs leave
+  the cursor anywhere; twice a run opened something else (the title check skipped it). lb_run2.sh now puts the cursor
+  on PGR4's tile from screenshots first (home_pgr4.py: the cursor's cyan border, PGR4's tile by its colour).
 - **Looked at, not changed:** the ring push's compare-and-swap at every draw (0.8 % of the main thread) is a release
   that waits for the draw's stores; runs average 10.5 draws and the render thread closes only 934 of 80,870 runs (10 s),
   so the line is not contended, and publishing less often would move the same wait to the chain lock's release. The

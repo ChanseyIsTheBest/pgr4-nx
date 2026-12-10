@@ -1265,6 +1265,7 @@ void NoteUnmarked(const u8 *device, const u8 *shadow, uint64_t chunks, OpKind ki
   }
   if (!verify && native::g_tags_apart) {
     native::g_tags_apart = false;
+    native::SyncSetterHot();  // pgr4-nx (2026-12-11, A/B 610)
     RGPU_ERROR("Recording from marks: a device chunk changed without a mark; the setters' tags go into the devices again "
                "from now on (banjo_renut_tags_apart)");
     return;

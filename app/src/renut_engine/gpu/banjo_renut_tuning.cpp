@@ -1498,6 +1498,15 @@ const char *AbName(int target) {
   case 601: return "the next draw's delta buffer asked for for writing at a draw's end (pgr4_next_delta_prefetch)";
   case 602: return "the stage's bindTextures asks for the newly bound textures' objects early (pgr4_stage_mark_prefetch)";
   case 603: return "the stage's peek cursor's second, further line asked for (pgr4_stage_peek_lead_far)";
+  case 604: return "the game thread's captures taken 512 before the free list's end, not from it (pgr4_capture_reuse_older)";
+  case 605: return "the game thread's captures taken 512 before the free list's end, not 128 (pgr4_capture_reuse_older)";
+  case 606: return "the draw's switches from one cache line, set once a frame (pgr4_draw_hot_line)";
+  case 607: return "SetTexture's six fetch words worked out first and written as a group (pgr4_set_texture_batch)";
+  case 608: return "no chain shadow line asked for at each setter write (pgr4_setter_shadow_prefetch_off)";
+  case 609: return "the stack header test with its switches from the draw's line (pgr4_stack_headers_fast)";
+  case 610: return "the setters' switches and globals from one cache line (pgr4_setter_hot_line)";
+  case 611: return "the draw push's switches from one line, the tile twin hook only when armed (pgr4_push_hot_line)";
+  case 612: return "the drawing device's slot and bytes from the setter line in DeviceAt (pgr4_setter_device_cached)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1581,6 +1590,7 @@ void AbApply(int target, bool on) {
     renut::gpu::native::g_touch_compare = on && REXCVAR_GET(banjo_renut_touch_compare);
   if (target == 27)
     renut::gpu::native::g_tags_apart = on && REXCVAR_GET(banjo_renut_tags_apart);
+  renut::gpu::native::SyncSetterHot();  // pgr4-nx (2026-12-11, A/B 610): the setter line's copies
 #if defined(PLUME_DEKO3D)
   if (target == 39)  // banjo-nx (2026-10-27): plume's flag
     plume::Deko3DSetTextureSkip(on && REXCVAR_GET(banjo_deko3d_texture_skip));
@@ -3105,6 +3115,7 @@ void BeforeDeviceCreated() {
   g_draw_switches.v[kDsWorkload] = 0;  // pgr4-nx (A/B 555): its table answer asked again from the latched flag
   renut::gpu::native::g_touch_compare = REXCVAR_GET(banjo_renut_touch_compare);  // banjo-nx (2026-10-26)
   renut::gpu::native::g_tags_apart = REXCVAR_GET(banjo_renut_tags_apart);
+  renut::gpu::native::SyncSetterHot();  // pgr4-nx (2026-12-11, A/B 610): the setter line's copies
   LoadTagsNarrowMap();  // ssasr-nx (941eac99, N18; port 388)
   // The two rules outside the enhancement table (no master switch), stated once.
   REXLOG_INFO("[renut] banjo_renut_exact_streams {}; banjo_renut_keep_gpu_written {}{}; banjo_renut_memory_policy {}{}",
