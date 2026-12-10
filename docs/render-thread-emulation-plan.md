@@ -1801,3 +1801,48 @@ table, Latch(), the epochs of surfaces.cpp and textures.cpp, ...), 4.9 % in Fast
 data load behind each, so hidden visibility (direct addressing) might save ~3-5 %. It is a compiler/visibility change
 of LTO's kind: asked, the user (~10:20): "Dont do pgo+lto unless I expressly say so". Not done; nor grouping the hot
 epochs into one block (layout, and no in-run A/B could measure it).
+(2026-12-10, tested on a two-file program with this toolchain's flags: `-fvisibility=hidden` alone changes nothing for
+an extern declaration; `#pragma GCC visibility push(hidden)` forced into every file removes the GOT load, and LTO
+removes it as well; ld.bfd does not relax the GOT loads. e142: FastDrawLocked 191 GOT loads, FillTextures 303.)
+
+### The game thread's host code (2026-12-10 evening; the user: cut it to 33-50 % of what it is)
+
+- **Where it stood (e142/e143 clean runs, the line's last 250 s, four runs pooled):** the game threads' running
+  samples 79.9 % guest code, 20.1 % host; the Main XThread (47 % of them) 38.7 % host, the other game threads 0.5-4.5 %.
+  The main thread's host time: the capture's delta (Lines64DifferMask 7.0 %, CaptureDelta 4.8 %, PrefetchDeltaLines
+  1.1 %), the native setters 9.1 % and their hook wrappers 2.0 % (SetTexture 2.3, SetStreamSource 2.0, ...), QueueDraw
+  5.4 %, the ring push 3.2 %, CapturePool 1.1 %, the rest 5.3 %. The bench runs at the game's own 30 fps (frame_cap
+  "Game": both A/B halves 30.00 fps); the profiler header's "game 33.8 fps" counts something else.
+- **Why the delta was so dear:** ssasr's marked deltas (ssasr_renut_host50 #2: only the chunks the setters marked and
+  the dirty tags name are compared) were off: at the first frame PGR4 changes device chunk +0x2F80 (+12191, the device's
+  own vertex declaration: A/B 543's boot finding) with no mark, the first sparse check (every 256 deltas) saw it, and
+  that turns the marked compare off for the whole run. Every delta then compared all 40 read chunks with the shadow and
+  copied every dirty constant group (1,821 bytes a draw: 4.3 chunks, 12.7 groups). A console run with
+  ssasr_renut_host50_verify (every delta checked whole; title, menus and the attract race, 518,953 draws): that one
+  change, once, and no other; the marked deltas then kept 262 bytes a draw (2.0 chunks, 1.5 groups: #5 leaves out the
+  groups the game wrote unchanged).
+- **593 (`pgr4_marks_learn`, e144):** that chunk compared at every marked delta (one line), and a chunk a later sparse
+  check finds changed with no mark joins it (logged) instead of turning the marks off (past 8 learned chunks they go
+  off as before). DeltaChain::marked: the chain's path decided at its rebase (every frame's first draw), as a chain
+  begun with every chunk compared keeps no shadow of the constant groups. **Ryujinx e144v (every verify on): 4,002,392
+  draws checked, 0 differ**, 279 bytes a draw, no chunk changed unmarked. **Balanced A/B on e144 (16:08-16:22, 900 s,
+  43 pairs): render thread -1.79 % (-0.44 ms, se 0.022 ms; the smaller deltas); all threads' CPU -2.47 ms a frame (se
+  0.06), -2.06 ms (se 0.04) of it off the render thread: the game thread's;** null 999 +0.01 ms.
+- **DrawCapture::narrow beside vertices/indices (e144):** CapturePool::Measure (each queued draw's held bytes) read it
+  on a line nothing else touches (offset 472): QueueDraw's most sampled instruction, 1.4 % of the main thread. Member
+  order only; not switchable.
+- **The A/B's game-thread figure:** each half now has "main thread X ms a frame" (the Swap thread's CPU ticks; e144's
+  first form looked the thread up by name and found none).
+- **e144 clean (16:32-16:36), the main thread by function:** host 34.6 % (was 38.7 %); CaptureDelta 9.6 % (MarkedDelta
+  inline in it): its most sampled line N16's write prefetch of the delta buffer (2.2 % of the thread: 8 lines asked for
+  at once for a ~280-byte delta), MarksLearnOn()'s static guard 0.45 %, the compares 1.2 %; QueueDraw 3.0 % (5.4 %
+  before the narrow move: Measure no longer misses); the native setters 10.3 % and their hook wrappers 2.4 %, mostly
+  the guest headers' misses (SetTexture's texture header, SetStreamSource's buffer header).
+- **594 (`pgr4_delta_out_prefetch_off`, e145):** N16's prefetch left out. The learned chunks, the learn switch and the
+  path (593) are now read from the chain's first line (DeltaChain::learned, learn, marked, out_prefetch; set at each
+  rebase), not through MarksLearnOn()'s guard.
+- **Balanced A/B on e145 (17:09-17:19, 1,200 s, 37-39 pairs each), with the main thread's figure:** **593: main thread
+  -2.36 ms (se 0.012) = -8.4 % of 28.1 ms; render thread -0.51 ms (se 0.029) = -2.1 %.** **594: main thread -0.48 ms
+  (se 0.013) = -1.8 %; render thread median -0.07 ms** (its mean is spoiled by one pair with a 140 ms hitch in its off
+  half; trimmed mean -0.10 ms). Null 999: main thread +0.002 ms (se 0.008), render thread -0.007 ms. Both kept. The
+  run's halves: main thread ~25.5 ms a frame, render thread ~23.2 ms, both under the game's 33.3 ms at 30 fps.

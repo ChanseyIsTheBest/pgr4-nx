@@ -52,6 +52,9 @@ namespace os::switch_cpu_profiler
     // banjo-nx (2026-10-28): the CPU time of every registered thread so far, summed, in system ticks (19.2 MHz): the A/B
     // halves' CPU a game frame (banjo_renut_tuning.cpp). Waits for the thread list.
     uint64_t TotalThreadTicks();
+    // pgr4-nx (2026-12-10, the game thread's host code): the calling thread's CPU time so far, in system ticks (the A/B
+    // halves' game thread a frame, read at the Swap by the thread that swaps). No lock, no list.
+    uint64_t CurrentThreadTicks();
 
     // The calling thread's registered name, for a crash report: false (and `out` untouched) when it has none or the
     // thread list is locked at the moment (the crash handler cannot wait for it).

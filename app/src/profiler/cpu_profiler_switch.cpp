@@ -893,6 +893,11 @@ uint64_t os::switch_cpu_profiler::TotalThreadTicks()
     return total;
 }
 
+uint64_t os::switch_cpu_profiler::CurrentThreadTicks()
+{
+    return ThreadTicks(threadGetCurHandle());
+}
+
 size_t os::switch_cpu_profiler::CopyThreads(ThreadInfo* out, size_t capacity)
 {
     size_t count = 0;

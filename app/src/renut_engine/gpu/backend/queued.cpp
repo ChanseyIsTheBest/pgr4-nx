@@ -233,6 +233,12 @@ struct DrawCapture {
   u32 held = 0;  // bangaio-nx (2026-10-29): the bytes it holds, set when it goes back to the pool (CapturePool::Give)
   u32 delta_bytes = 0;  // pgr4-nx (2026-12-08, A/B 519): a delta's length as made (the ring item's prefetch), else 0
   std::vector<u8> vertices, indices;
+  // blur-nx (2026-11-13, #13, banjo_renut_deferred_narrow): a narrowed whole capture's device (allocated once per
+  // pooled capture, not initialised: a narrowed capture writes every byte the render thread reads).
+  // pgr4-nx (2026-12-10, the game thread's host code): here, beside 'indices' (the line the pool's take reads in Fresh),
+  // not after the clear's and resolve's arguments: CapturePool::Measure reads it at every queued draw, and that line was
+  // otherwise cold (Measure's load of it was QueueDraw's most sampled instruction, 1.4 % of the main game thread).
+  std::unique_ptr<u8[]> narrow;
   // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers): the headers of the stack surfaces bound
   // as targets when this draw, clear or resolve was captured (render/surfaces.h); count 0 nearly always.
   StackHeaderSet stack_headers;
@@ -251,9 +257,6 @@ struct DrawCapture {
   d3d::TextureFetchConstant dest_format{};
   u32 resolve_targets[kResolveTargetWords] = {};  // blur-nx (2026-11-13, M-35): a resolve's device words (draw.h)
   float clear_viewport[4] = {};                    // blur-nx (2026-11-13, #55): a clear's viewport (draw.h)
-  // blur-nx (2026-11-13, #13, banjo_renut_deferred_narrow): a narrowed whole capture's device (allocated once per
-  // pooled capture, not initialised: a narrowed capture writes every byte the render thread reads).
-  std::unique_ptr<u8[]> narrow;
   // blur-nx (2026-11-13, #13's fix): the cache entries whose registers a narrowed capture holds (NarrowCheckLocked).
   const ShaderCacheEntry *narrow_vs = nullptr;
   const ShaderCacheEntry *narrow_ps = nullptr;
@@ -1655,6 +1658,16 @@ struct DeltaChain {
   // tell without the lock that a recorded op's device is not the chain's; written under the lock only.
   std::atomic<const d3d::Device *> device{nullptr};
   uint64_t vs = 0, ps = 0;              // groups whole captures consumed since its last draw: they follow
+  // pgr4-nx (2026-12-10, pgr4_marks_learn): the chunks compared at every marked delta though nothing marked them, and
+  // whether a missed one joins them (the key's answer), both set at the rebase: on this line, which every delta reads
+  // anyway (e144's MarksLearnOn() static guard was 0.45 % of the main game thread, on a line of its own).
+  uint64_t learned = 0;
+  bool learn = false;
+  // pgr4-nx (2026-12-10, A/B 593): the chain's deltas from the marks (MarkedDelta), decided at its rebase and kept until
+  // the next: a chain begun with every chunk compared keeps no shadow of the constant groups (the marked path's #5
+  // compares them with it), so the A/B's halves change the path only where the shadow is the whole device again.
+  bool marked = false;
+  bool out_prefetch = false;  // pgr4-nx (2026-12-10, A/B 594): MarkedDelta's N16 (decided at the rebase)
   uint64_t deltas = 0, rebases = 0, bytes = 0, chunks = 0, groups = 0;  // the 10 s report's
   uint64_t whole = 0;  // banjo-nx (from sa2-nx): whole captures outside the chain (Begin*Vertices draws), under the lock too
   uint64_t narrowed = 0, narrowed_bytes = 0;  // blur-nx (2026-11-13, #13): of those, narrowed, and the bytes they copied
@@ -2642,6 +2655,42 @@ void TakeDeltaMarks(u32 device_va) {
   if (::ssasr::host50::On(2) && DeltaMarksSink(device_va))
     DeltaMarksOf(device_va) = 0;
 }
+// pgr4-nx (2026-12-10, the game thread's host code; pgr4_marks_learn, A/B 593): PGR4 changes device chunk +0x2F80 at
+// its first frame with no mark (D3D's device set-up, which nothing hooked marks), so the first sparse check turned the
+// marked compare off for the whole run, and every delta compared all 40 read chunks (Lines64DifferMask was 7 % of the
+// main game thread on the line, CaptureDelta 4.8 % more; the deltas kept 1,821 bytes a draw, 4.3 chunks and 12.7
+// constant groups). A console run with ssasr_renut_host50_verify (every delta checked whole: title, menus, the attract
+// race; 518,953 draws) found that one change and no other: 262 bytes a draw, 2.0 chunks and 1.5 groups. That chunk is
+// now compared at every marked delta (one line), and a chunk a later sparse check finds changed with no mark joins it
+// (logged) instead of turning the marks off: past kMarksLearnedMost learned chunks they go off as before. Off: as before.
+REXCVAR_DEFINE_BOOL(pgr4_marks_learn, true, "PGR4/Enhancements",
+                    "Renut's renderer: the device chunk PGR4 writes unmarked at its first frame (+0x2F80) is compared "
+                    "at every marked delta, and a chunk the marks' sparse check finds changed with no mark is compared "
+                    "at every delta from then on, so the marked compare (ssasr_renut_host50 #2) stays on. Off: one "
+                    "change with no mark turns the marked compare off for the run, as before. In-run A/B 593 (its "
+                    "off half: every chunk compared)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool MarksLearnOn() {
+  static const bool on = REXCVAR_GET(pgr4_marks_learn);
+  return on;
+}
+// pgr4-nx (2026-12-10, the game thread's host code; A/B 594): MarkedDelta's first act (ssasr's N16) fetched the
+// capture's delta buffer for writing, up to 512 bytes (8 lines) at once, so its stores would not miss: with the marks
+// on (593) the deltas average ~280 bytes, and that loop's prefetches were the main thread's most sampled line of
+// CaptureDelta in e144 (2.2 % of the thread: the 8 write misses filling the A57's miss queue ahead of the compares'
+// own loads). On: not asked for (the stores take their misses where they are). Off: as before.
+REXCVAR_DEFINE_BOOL(pgr4_delta_out_prefetch_off, true, "PGR4/Enhancements",
+                    "Renut's renderer: a marked delta's buffer is not prefetched for writing before its chunks are "
+                    "compared (ssasr_renut_host50 N16's 512 bytes). In-run A/B 594")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool DeltaOutPrefetchOffKey() {
+  static const bool on = REXCVAR_GET(pgr4_delta_out_prefetch_off);
+  return on;
+}
+constexpr uint64_t kPgr4StartupChunk = native::TouchBit(0x2F80);
+static_assert(kPgr4StartupChunk != 0 && (kPgr4StartupChunk & kReadTouchBits) == kPgr4StartupChunk);
+uint64_t g_marks_learned = kPgr4StartupChunk;  // under the chain's lock: touch bits compared at every marked delta
+constexpr int kMarksLearnedMost = 8;
 // ssasr-nx (2026-11-27, batch 5): at a rebase (the shadow is about to be the whole device again): H32 the shadow's
 // place (see DeltaChain::shadow; the device's L1 set of each line known from its host address), and the drawing
 // device's slot for H2/H3 (the setters' tags kept out of it) and H31 (a new mark asks for its shadow line).
@@ -2762,12 +2811,25 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   return changed;
 }
 
+// pgr4-nx (2026-12-10, pgr4_marks_learn): a chunk the sparse check found changed with no mark, compared from now on.
+[[gnu::cold, gnu::noinline]] void LearnMarkMiss(u32 bit, uint64_t marks) {
+  g_marks_learned |= uint64_t(1) << bit;
+  g_delta.learned = g_marks_learned;  // (the chain's copy: under its lock, as this)
+  const int learned = std::popcount(g_marks_learned);
+  RGPU_WARN("[renut] pgr4_marks_learn: device chunk +{} (0x{:X}) changed with no mark (marks {:016X}): compared at "
+            "every marked delta from now on ({} chunks learned){}",
+            kTouchBit.at[bit], kTouchBit.at[bit], marks, learned,
+            learned > kMarksLearnedMost ? "; too many: the marked compare is off for the rest of the run" : "");
+  if (learned > kMarksLearnedMost)
+    ::ssasr::host50::g_marks_failed.store(true, std::memory_order_relaxed);
+}
+
 [[gnu::hot]] void MarkedDelta(u32 device_va, d3d::Device *device, const u8 *bytes, DrawCapture *capture) {
   namespace h50 = ::ssasr::host50;
   // ssasr-nx (2026-11-27, batch 5 N16): the delta's buffer (grown only: the pooled capture's last delta and more) fetched
   // for writing while the chunks are compared: the render thread read it last, on another core, and the push's release
   // (stlr) waits for every store before it, these misses among them. Up to 512 bytes (a delta is ~460 on average).
-  if (h50::On(h50::N(16))) {
+  if (g_delta.out_prefetch) {  // pgr4-nx (2026-12-10, A/B 594): N16, decided at the chain's rebase
     const u8 *const out_data = capture->state.data();
     const size_t ahead = std::min<size_t>(capture->state.capacity(), 512);
     for (size_t k = 0; k < ahead; k += 64)
@@ -2788,7 +2850,8 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
     mask = 0;
   const bool blind = h50::On(45);
   const uint64_t blind_take = blind ? touched : 0;
-  const uint64_t compare = (tagged | touched) & ~blind_take;
+  const uint64_t learned = c.learned;  // pgr4-nx (2026-12-10, pgr4_marks_learn: 0 with it off)
+  const uint64_t compare = ((tagged | touched) & ~blind_take) | learned;
   uint64_t take = blind_take | DifferingChunks(compare, bytes, c.shadow, neon);
   // The check: the chunks nothing named compared too (each a change the marks missed: taken, and counted).
   const int every = h50::MarkCheckEvery();
@@ -2797,9 +2860,13 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
     g_marked_deltas = 0;
     if (h50::CensusOn())
       h50::Add(h50::kMarkChecks);
-    const uint64_t missed = DifferingChunks(kReadTouchBits & ~(tagged | touched), bytes, c.shadow, neon);
-    for (uint64_t m = missed; m; m &= m - 1)
-      h50::MarksMissed(kTouchBit.at[std::countr_zero(m)], tagged | touched);
+    const uint64_t missed = DifferingChunks(kReadTouchBits & ~(tagged | touched | learned), bytes, c.shadow, neon);
+    for (uint64_t m = missed; m; m &= m - 1) {
+      if (c.learn && !h50::VerifyOn())  // pgr4-nx (2026-12-10): compared from now on, the marks kept on
+        LearnMarkMiss(u32(std::countr_zero(m)), tagged | touched);
+      else
+        h50::MarksMissed(kTouchBit.at[std::countr_zero(m)], tagged | touched);
+    }
     take |= missed;
   }
   if (h50::CensusOn())
@@ -3454,6 +3521,12 @@ void LayoutGuardInit() {
     NoteGrow(kGrowRebase, capture->state.capacity(), d3d::kDeviceSnapshotSize);  // ssasr-nx (the malloc census)
     capture->state.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
     PlaceDeltaShadow(device_va, bytes, staging);  // ssasr-nx (2026-11-27, batch 5 H3, H31, H32)
+    // pgr4-nx (2026-12-10, A/B 593): the path the chain keeps until its next rebase (see DeltaChain::marked).
+    c.marked = banjo::renut_gpu::g_ab_off_plain != 593;
+    c.learn = MarksLearnOn();
+    c.learned = c.learn ? g_marks_learned : 0;
+    c.out_prefetch = ::ssasr::host50::On(::ssasr::host50::N(16)) &&
+                     !(DeltaOutPrefetchOffKey() && banjo::renut_gpu::g_ab_off_plain != 594);  // pgr4-nx (A/B 594)
     if (staging) {  // (the thread batch T1: the worker places the shadow and copies the device in)
       capture->staged = true;
       capture->staged_va = device_va;
@@ -3465,7 +3538,7 @@ void LayoutGuardInit() {
     capture->snapshot = SnapshotKind::Rebase;
     ++c.rebases;
     c.bytes += d3d::kDeviceSnapshotSize;
-  } else if (MarkedDeltasOn(device_va)) {
+  } else if (c.marked && MarkedDeltasOn(device_va)) {  // pgr4-nx (A/B 593): c.marked
     if (staging)
       MarkedStage(device_va, device, bytes, capture);  // ssasr-nx (the thread batch T1)
     else
@@ -3701,7 +3774,8 @@ std::string SnapshotDeltaReport() {
   // ssasr-nx (2026-11-26, batch 4 #4): with the marked deltas (#2) MarkedDelta asks for the lines it compares itself,
   // all of them before its first compare (the console race of 22:50: this pass, which worked the marks and the tags out
   // a second time, took 0.28 ms a frame against the old 40 chunks' 0.20).
-  if (MarkedDeltasOn(device_va))
+  // pgr4-nx (A/B 593): the chain's path as decided at its rebase (a hint only: read outside the chain's lock).
+  if (g_delta.marked && MarkedDeltasOn(device_va))
     return;
   const DeltaRuns &runs = DeltasNarrowOn() ? kDeltaReadRuns : kDeltaAllRuns;
   if (DeltaCopiesOn()) {
