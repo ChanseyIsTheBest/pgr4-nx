@@ -1214,11 +1214,36 @@ void TagResourceFence(Device device, u32 resource, bool read_fence) {
     TagResourceFence(device, previous, false);
 }
 
+}  // namespace renut::gpu::native
+namespace banjo::renut_gpu {
+extern int g_ab_off_plain;
+}  // namespace banjo::renut_gpu
+// pgr4-nx (2026-12-10, the game thread's host code; A/B 595): SetStreamSource waits on two guest header lines one after
+// the other, the new buffer's (its address words: 1.0 % of the main game thread on that load in e144) and then the
+// previous buffer's (TagResourceFence's fence words, 0.3 %). With another buffer before, that one's header line is asked
+// for first (a hint), so the two misses overlap. Read once into a plain flag (-1: not read yet), not a static's guard.
+REXCVAR_DEFINE_BOOL(pgr4_stream_prev_prefetch, true, "PGR4/Enhancements",
+                    "Renut's renderer: SetStreamSource asks for the previous vertex buffer's header line before it "
+                    "reads the new one's, so the fence update's miss overlaps. A hint only. In-run A/B 595")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace renut::gpu::native {
+int8_t g_stream_prev_prefetch = -1;
+
 // void D3DDevice_SetStreamSource(D3DDevice*, UINT StreamNumber, D3DVertexBuffer*,
 //     UINT OffsetInBytes, UINT Stride, UINT64 PendingMask3) [0x821F9438]
 [[gnu::hot]] void SetStreamSource(Device device, u32 stream, u32 vertex_buffer, u32 offset, u32 stride) {
   if (!device || stream >= 16)
     return;
+  // pgr4-nx (2026-12-10, A/B 595): see pgr4_stream_prev_prefetch.
+  {
+    int8_t v = g_stream_prev_prefetch;
+    if (v < 0) [[unlikely]]
+      v = g_stream_prev_prefetch = REXCVAR_GET(pgr4_stream_prev_prefetch) ? 1 : 0;
+    const u32 previous = device.W(off::StreamSources + stream * 4);
+    if (v && previous && previous != vertex_buffer && banjo::renut_gpu::g_ab_off_plain != 595)
+      if (const auto *prev = GuestPtr<const u8>(previous))
+        __builtin_prefetch(prev + 8);
+  }
   if (const auto *buffer = GuestPtr<const be_u32>(vertex_buffer)) {
     // Stream n is VertexFetch[17 - n], in fetch constant (95 - n) / 3.
     const u32 fetch = off::VertexFetch + (17 - stream) * 8;

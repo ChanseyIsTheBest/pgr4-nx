@@ -1479,6 +1479,7 @@ const char *AbName(int target) {
   case 592: return "the render thread's captures given back to the pool 128 at a time (pgr4_capture_give_batch_128)";
   case 593: return "the deltas from the setters' marks, PGR4's startup chunk compared (pgr4_marks_learn)";
   case 594: return "a marked delta's buffer not prefetched for writing (pgr4_delta_out_prefetch_off)";
+  case 595: return "SetStreamSource asks for the previous buffer's header first (pgr4_stream_prev_prefetch)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

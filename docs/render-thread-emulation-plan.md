@@ -1846,3 +1846,25 @@ removes it as well; ld.bfd does not relax the GOT loads. e142: FastDrawLocked 19
   (se 0.013) = -1.8 %; render thread median -0.07 ms** (its mean is spoiled by one pair with a 140 ms hitch in its off
   half; trimmed mean -0.10 ms). Null 999: main thread +0.002 ms (se 0.008), render thread -0.007 ms. Both kept. The
   run's halves: main thread ~25.5 ms a frame, render thread ~23.2 ms, both under the game's 33.3 ms at 30 fps.
+- **e145 clean (17:30-17:34): render thread 23.05 ms busy at 2,836 draws a frame, 8.13 us a draw** (e142 25.11): the
+  smaller deltas. The main thread's host time 33.5 %: native setters 10.6 %, CaptureDelta 8.0 % (the compares and
+  copies themselves), the ring push 3.6 %, QueueDraw 3.0 %, hook wrappers 1.9 %, CapturePool 1.2 %, the rest a
+  scatter of 0.1-0.3 % items (memcpy 0.3 %, the kernel's object table 0.2 %, ...).
+- **e146: the acquire loads at every draw made plain** (each held every later load back while its line missed):
+  QueueDraw's backlog cap (a static's guard: a plain global now), CaptureDelta's layout guard set-up (a static's guard:
+  DeltaChain::guard_ready), the binding generation (relaxed, the acquire fence only before a lookup), the twin flag
+  (relaxed: a set flag goes on to the twin mutex, which orders what follows). Exact; not switchable. The null target's
+  halves read the main thread at 25.25 ms a frame in e146 against 25.77 in e145 (two builds: the placement differs too).
+- **595 (`pgr4_stream_prev_prefetch`, e146):** SetStreamSource asks for the previous buffer's header line (its fence
+  words) before it reads the new buffer's header, so the two misses overlap. **Balanced A/B (17:45-17:59, 900 s, 43
+  pairs): main thread -0.027 ms (se 0.011), render thread +0.009 ms (se 0.021); null -0.009 ms (se 0.006).** Small; kept
+  (a hint only).
+- **e147:** QueueDraw skips the PrefetchDeltaLines call when the chain is marked (it only returned: 0.6 % of the main
+  thread); CaptureDelta's verify test from DeltaChain::verify (set at the rebase), not the render thread's switch
+  table through the GOT (0.3 %); RingRunLimit and RingDrawRunsOn (every push) as plain flags, not statics' guards.
+  **Ryujinx e146's and e147's changes, e147v (every verify on): 3,710,275 draws checked, 0 differ.**
+- **Looked at, not changed:** the ring push's compare-and-swap at every draw (0.8 % of the main thread) is a release
+  that waits for the draw's stores; runs average 10.5 draws and the render thread closes only 934 of 80,870 runs (10 s),
+  so the line is not contended, and publishing less often would move the same wait to the chain lock's release. The
+  submit worker (ssasr_submit_worker) stages every dirty constant group raw (12.7 a draw) for the worker to compare:
+  more stores on the game thread than the marked delta's compare-then-copy (1.7 groups).

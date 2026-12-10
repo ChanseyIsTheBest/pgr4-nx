@@ -1668,6 +1668,8 @@ struct DeltaChain {
   // compares them with it), so the A/B's halves change the path only where the shadow is the whole device again.
   bool marked = false;
   bool out_prefetch = false;  // pgr4-nx (2026-12-10, A/B 594): MarkedDelta's N16 (decided at the rebase)
+  bool guard_ready = false;   // pgr4-nx (2026-12-10): LayoutGuardInit has run (CaptureDelta's first)
+  bool verify = false;        // pgr4-nx (2026-12-10): DeltasVerifyOn() (latched: init-only), set at the rebase
   uint64_t deltas = 0, rebases = 0, bytes = 0, chunks = 0, groups = 0;  // the 10 s report's
   uint64_t whole = 0;  // banjo-nx (from sa2-nx): whole captures outside the chain (Begin*Vertices draws), under the lock too
   uint64_t narrowed = 0, narrowed_bytes = 0;  // blur-nx (2026-11-13, #13): of those, narrowed, and the bytes they copied
@@ -2352,7 +2354,9 @@ void QueueTwinPair(DrawCapture *a, DrawCapture *b) {
 void FlushHeldTwin() {
   // ssasr-nx (2026-11-27, batch 5 H13): the held flag first (a load), the thread's flag (a call on the Switch,
   // __aarch64_read_tp) only when a draw is held: this hook runs before every push of the race.
-  if (!g_twin_holding.load(std::memory_order_acquire) || t_twin_queueing)
+  // pgr4-nx (2026-12-10, the game thread's host code): relaxed, was acquire (an acquire load holds every later load back
+  // until it completes, at every push): a set flag goes on to g_twin_mutex, whose lock orders what is read under it.
+  if (!g_twin_holding.load(std::memory_order_relaxed) || t_twin_queueing)
     return;
   std::lock_guard lock(g_twin_mutex);
   if (!g_twin_held.capture)
@@ -2390,7 +2394,7 @@ bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) 
                            capture->indices.empty() && banjo::renut_gpu::g_ab_off_plain != 204
                        ? TwinTileOf(device_va, tiles)
                        : -1;
-  if (tile < 0 && !g_twin_holding.load(std::memory_order_acquire))
+  if (tile < 0 && !g_twin_holding.load(std::memory_order_relaxed))  // pgr4-nx (2026-12-10): relaxed, as FlushHeldTwin's
     return false;
   // A tile run vivapinata_tiles_once holds (queued before this draw) goes first: at most one thing held at a time.
   if (tile >= 0) {
@@ -3481,8 +3485,12 @@ void LayoutGuardInit() {
   DeltaChain &c = g_delta;
   // Port 391: the layout guard, before any path below consumes the marks (a pointer compare, two ORs and a count; a
   // look every Nth capture; nothing once off or retired).
-  static const bool layout_guard_init = (LayoutGuardInit(), true);
-  (void)layout_guard_init;
+  // pgr4-nx (2026-12-10, the game thread's host code): set up once through a flag on the chain's first line (under its
+  // lock), not a static's guard: that guard's acquire load was 0.18 % of the main game thread, on a line of its own.
+  if (!c.guard_ready) [[unlikely]] {
+    LayoutGuardInit();
+    c.guard_ready = true;
+  }
   if (g_layout_guard.period != 0) {
     const layout_guard::Result r =
         g_layout_guard.Note(device, reinterpret_cast<const u8 *>(device) + kDeltaVertexF,
@@ -3525,6 +3533,7 @@ void LayoutGuardInit() {
     c.marked = banjo::renut_gpu::g_ab_off_plain != 593;
     c.learn = MarksLearnOn();
     c.learned = c.learn ? g_marks_learned : 0;
+    c.verify = DeltasVerifyOn();
     c.out_prefetch = ::ssasr::host50::On(::ssasr::host50::N(16)) &&
                      !(DeltaOutPrefetchOffKey() && banjo::renut_gpu::g_ab_off_plain != 594);  // pgr4-nx (A/B 594)
     if (staging) {  // (the thread batch T1: the worker places the shadow and copies the device in)
@@ -3630,7 +3639,9 @@ void LayoutGuardInit() {
     c.chunks += chunks;
     c.groups += uint64_t(std::popcount(vs) + std::popcount(ps));
   }
-  if (DeltasVerifyOn())
+  // pgr4-nx (2026-12-10, the game thread's host code): the chain's copy of the latched switch (set at its rebase, on its
+  // first line), not the render thread's switch table through the GOT at every capture (0.3 % of the main thread).
+  if (c.verify)
     capture->verify.assign(bytes, bytes + d3d::kDeviceSnapshotSize);
   // (off: never assigned this run, nothing to clear: M7)
   return capture;
@@ -3828,9 +3839,15 @@ REXCVAR_DEFINE_INT32(pgr4_ring_backlog_cap, 0, "PGR4/Enhancements",
   render_thread::NoteBacklogWait(uint64_t(
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
 }
+// pgr4-nx (2026-12-10, the game thread's host code): pgr4_ring_backlog_cap read once into a plain global (~0: not read
+// yet), not a static with a guard: the guard's acquire load at every draw was 0.11 % of the main game thread. Several
+// game threads may draw: each reads the same value.
+uint64_t g_backlog_cap = ~uint64_t(0);
 [[gnu::hot]] void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
   {
-    static const uint64_t cap = uint64_t(REXCVAR_GET(pgr4_ring_backlog_cap));
+    uint64_t cap = g_backlog_cap;
+    if (cap == ~uint64_t(0)) [[unlikely]]
+      cap = g_backlog_cap = uint64_t(REXCVAR_GET(pgr4_ring_backlog_cap));
     static u32 tick = 0;  // (several game threads may draw: a lost count only moves the look)
     if (cap && (++tick & 31u) == 0 && banjo::renut_gpu::g_ab_off_plain != 518 && render_thread::Backlog() > cap)
       WaitForBacklog(cap);
@@ -3859,7 +3876,9 @@ REXCVAR_DEFINE_INT32(pgr4_ring_backlog_cap, 0, "PGR4/Enhancements",
     }
   } h50_scope{h50::CensusOn() ? h50::Ticks() : 0};
   const bool deltas = DeltasOn();  // bangaio-nx (2026-10-29, ARM): its static's guard read once, not three times
-  if (deltas && DeltaPrefetchOn())
+  // pgr4-nx (2026-12-10, the game thread's host code): the marked chain's early return here, not in the call (with the
+  // marks on, PrefetchDeltaLines only returned: 0.6 % of the main game thread for the call and its device lookup).
+  if (deltas && DeltaPrefetchOn() && !(g_delta.marked && MarkedDeltasOn(device_va)))
     PrefetchDeltaLines(device_va);  // bangaio-nx (2026-10-29, v6)
   // ssasr-nx (2026-11-26, batch 4 #15): the two flushes' fast paths inline (their counts of this device: blur-nx's
   // blur_renut_flush_fast_local form), not two calls and their statics' guards at every draw.
@@ -3906,8 +3925,12 @@ REXCVAR_DEFINE_INT32(pgr4_ring_backlog_cap, 0, "PGR4/Enhancements",
     static u32 cached_vs = 0, cached_id = 0, cached_gen = ~0u;
     const u32 vs = __builtin_bswap32(vs_word);
     if (::ssasr::host50::On(::ssasr::host50::H(9))) {
-      const u32 gen = g_last_binding_gen.load(std::memory_order_acquire);
+      // pgr4-nx (2026-12-10, the game thread's host code): read relaxed, with the acquire fence only before a lookup
+      // (the same ordering for the lookup; a kept answer reads nothing after it): the acquire load at every draw was
+      // 0.2 % of the main game thread.
+      const u32 gen = g_last_binding_gen.load(std::memory_order_relaxed);
       if (vs != cached_vs || gen != cached_gen) {
+        std::atomic_thread_fence(std::memory_order_acquire);
         cached_id = LastBindingOf(vs);
         cached_vs = vs;
         cached_gen = gen;

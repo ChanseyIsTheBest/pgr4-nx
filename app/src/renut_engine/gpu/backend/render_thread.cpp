@@ -392,8 +392,13 @@ REXCVAR_DEFINE_BOOL(pgr4_ring_draw_runs_12, true, "PGR4/Enhancements",
                     "Renut's renderer, with pgr4_ring_draw_runs: runs of up to twelve draws, not six. In-run A/B 531")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 constexpr uint32_t kRingRunDraws = 12;
+// pgr4-nx (2026-12-10, the game thread's host code): the key read once into a plain flag (-1: not read yet), not a
+// static with a guard: RingRunAppend asks at every draw, and the guard's load is an acquire.
+inline int8_t g_ring_runs_12 = -1;
 inline uint32_t RingRunLimit() {
-  static const bool twelve = REXCVAR_GET(pgr4_ring_draw_runs_12);
+  int8_t twelve = g_ring_runs_12;
+  if (twelve < 0) [[unlikely]]
+    twelve = g_ring_runs_12 = REXCVAR_GET(pgr4_ring_draw_runs_12) ? 1 : 0;
   return twelve && banjo::renut_gpu::g_ab_off_plain != 531 ? 12u : 6u;
 }
 constexpr uint64_t kRunClosed = 1u << 7, kRunCount = 0x7Fu;
@@ -416,8 +421,12 @@ uint32_t g_run_open_count = 0;
 // The 10 s line's: runs published, their draws, and who closed them (full, the drawing thread before another push of
 // its own, another thread before its push, the render thread having caught up).
 std::atomic<uint64_t> g_ring_runs_done{0}, g_ring_run_draws{0}, g_ring_run_closes[4];
+// pgr4-nx (2026-12-10): a plain flag as RingRunLimit's (asked at every push).
+inline int8_t g_ring_draw_runs_on = -1;
 inline bool RingDrawRunsOn() {
-  static const bool on = REXCVAR_GET(pgr4_ring_draw_runs);
+  int8_t on = g_ring_draw_runs_on;
+  if (on < 0) [[unlikely]]
+    on = g_ring_draw_runs_on = REXCVAR_GET(pgr4_ring_draw_runs) ? 1 : 0;
   return on && banjo::renut_gpu::g_ab_off_plain != 530;
 }
 bool CloseRingRun(uint64_t pos, int who, bool wake);  // below
