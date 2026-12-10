@@ -1863,6 +1863,65 @@ removes it as well; ld.bfd does not relax the GOT loads. e142: FastDrawLocked 19
   thread); CaptureDelta's verify test from DeltaChain::verify (set at the rebase), not the render thread's switch
   table through the GOT (0.3 %); RingRunLimit and RingDrawRunsOn (every push) as plain flags, not statics' guards.
   **Ryujinx e146's and e147's changes, e147v (every verify on): 3,710,275 draws checked, 0 differ.**
+- **e147 clean (18:18-18:22): the main thread's host share 32.2 %** (e142 38.7 %); render thread 23.35 ms.
+- **The census (e147's code, BANJO_SWITCH_DIAG_CENSUS_RENDERER, new: the censuses in banjo_renut_gpu only; the whole
+  BANJO_SWITCH_DIAG_CENSUS compiles the renut target's four hot shards again at ~9 GB each and ran the PC out of
+  memory), the line, a second:** 86,042 deltas: 2.50 chunks marked, 3.50 compared, 2.37 taken; 2.7 % of the marked
+  deltas carried a state tag (so ssasr's narrowed tags, N18, have nothing to narrow here); 2.70 constant groups dirty,
+  31.4 % the same as the shadow; 300 bytes a delta. Setters 416,000 calls (~4.8 a draw): SetTexture 104,500 (206 ns,
+  43.9 % changing nothing), sampler states 150,000 (80 ns, 79.2 % nothing), render states 64,000 (167 ns), streams
+  98,000 (193 ns, 26.3 % nothing); draws 1,458 ns each, CaptureDelta 946 of them (the census's own timers included).
+  The setters' time is mostly the guest headers' misses (a texture's or buffer's header line, read to build its
+  fetch words): no host-side cache of them is exact without knowing the game left the header alone (the store cards
+  cover only the GPU's views, and Renut clears them as it reads).
+- **596 (`pgr4_marks_blind_take`, ssasr's #45) and 597 (`pgr4_groups_uncompared`, #5 off), e148, decided at each
+  rebase.** A compare is ~42 ns (both lines out of the L1 after the game's ~5.5 us between draws). **Balanced A/B
+  (20:51-21:10, 1,200 s, 37-39 pairs): 596: main thread -0.177 ms (se 0.009), render thread +0.046 ms (se 0.024):
+  kept on. 597: main thread -0.319 ms (se 0.007), render thread +0.269 ms (se 0.021, +1.1 %: it applies the groups the
+  compare left out): off by default.** Null: main thread -0.000 ms, render thread +0.014 ms.
+- **e149:** the draw hooks' Active() reads the shutdown flag relaxed (was acquire, at every draw); IsRecordingCommandBuffer
+  inline in command_buffers.h (a call into command_buffers.cpp at every draw hook); CaptureDelta calls
+  SasrtNoteKickStreams only when the key is on (DeltaChain::kick_notes; a rebase calls it either way). Exact.
+- **e149 clean (21:25-21:29): the main thread's host share 31.3 %**, render thread 23.25 ms.
+- **598 (`pgr4_header_prefetch_ahead`, e150):** the setters' guest header misses (SetTexture 206 ns, SetStreamSource
+  193 ns a call in the census, one memory miss each) predicted from the last frame: each SetTexture, SetStreamSource
+  and SetIndices on the drawing device notes the header line it reads (HeaderSeq: this frame's list and the last
+  one's, turned over at the Swap), finds itself in the last frame's list (a few entries either way when the sequence
+  drifts) and asks for the next entry's header. **Balanced A/B (21:49-21:59, 900 s, 43 pairs): main thread -0.347 ms
+  (se 0.008) = -1.35 %; render thread +0.013 ms (se 0.018);** null +0.001 ms. Kept: a change that helps any game whose
+  frames repeat their draws. e153: the two lists' lines asked for 16 entries ahead (SetTexture had waited on them).
+- **600 (the next call's previous resource's header too) and 601 (`pgr4_next_delta_prefetch`: the next draw's delta
+  buffer asked for for writing at a draw's end), e152:** main thread +0.016 ms (se 0.009) and +0.001 ms (se 0.008): no
+  gain; 600 taken out, 601 off by default. SetShaderConstantsB sets each word once (its bits gathered), not each bool.
+- **Core 3 (the user: its host code down 30 %; the stage 14.1 %, the XMA Decoder 13.5 %, the Audio Workers 2.1 % of
+  the core on the line, e149).** The A/B halves report the stage thread's ms a frame (its kernel handle kept, its
+  ticks read at the half switch).
+  - The stage: Play read OpCensusOn()'s static guard at every command (6 % of the stage thread, the census off): read
+    once a chunk now. **599 (`pgr4_stage_peek_lead`, e151): the stream line 384 bytes past the peek cursor asked for as
+    it moves on (its header loads were 14 % of the stage): stage thread -0.478 ms (se 0.004) = -11.4 %** (43 pairs,
+    22:12-22:26); main and render threads unchanged.
+  - The XMA Decoder (PGR4's sounds are Opus, XMO): DecodeXmoFrame's samples vector moved every kept sample to the
+    front at every frame and took each packet through a packet buffer (the thread's memcpy, 7.8 %): a buffer with a
+    read position (PcmBuffer), packets decoded in place; the frame's planes not zeroed whole. **`pgr4_xmo_pcm_store`:
+    a sound's Opus decoded once and kept.** First form (e151), keyed by the sound and served to contexts put at packet
+    0: 30 % of the packets (the loops go back to a loop start inside the sound, where a context's decoder is put
+    kXmoPreroll packets earlier). Second form (e152): chains keyed by the packet the decoder was put at (a context put at
+    packet q makes exactly the chain a fresh decoder makes from q), readers counted, the least recently read unread
+    chains evicted under pgr4_xmo_pcm_store_mb (48), a chain over 4 MB (music) decoded as before. **e152 on the line:
+    759,176 packets read from the chains, 15,229 decoded into them, 3,411 by contexts (99.5 % kept); the XMA Decoder
+    13.4 % -> 6.4 % of core 3.**
+  - **Core 3's host threads, e152: stage 12.6 %, XMA 6.4 %, Audio Workers 2.1 %: 21.2 % (e149 29.6 %, -28 %).**
+  - **602 (`pgr4_stage_mark_prefetch`, e153): bindTextures asks for each newly bound texture's object (its epochs) as
+    soon as its handle is known (markSampled loaded them cold, one after another: 6 % of the stage); the epochs written
+    only when they change. 603 (`pgr4_stage_peek_lead_far`): a second stream line, 768 bytes past the peek cursor.
+    Balanced A/B (23:35-23:54, 1,200 s, 39-40 pairs): 602 stage thread -0.026 ms (se 0.003) = -0.7 %; 603 -0.087 ms (se
+    0.002) = -2.3 %;** null +0.003 ms; main and render threads unchanged. Both kept.
+  - **The XMO store's verify on the console (pgr4_xmo_pcm_store_verify, the line, 00:03-00:06): 321,216 packets checked
+    against the context's own decoder, 0 differ.**
+  - **Core 3's host threads, e153 (the A/B run): stage 12.1 %, XMA 6.4 %, Audio Workers 2.1 %: 20.6 % of the core
+    (e149 29.6 %): -30.4 %, the user's goal.**
+- **Ryujinx e153v (every verify on): 4,195,445 draws checked, 0 differ** (e149-e153's changes; the XMO store's own
+  verify reports every 16,384 frames, which this run's intro and menus did not reach: checked on the console).
 - **Looked at, not changed:** the ring push's compare-and-swap at every draw (0.8 % of the main thread) is a release
   that waits for the draw's stores; runs average 10.5 draws and the render thread closes only 934 of 80,870 runs (10 s),
   so the line is not contended, and publishing less often would move the same wait to the chain lock's release. The

@@ -3810,9 +3810,7 @@ void SasrtNoteRunKickRanges(const BufferSet &buffers, const u8 *running) {
 
 } // namespace
 
-bool IsRecordingCommandBuffer(u32 device_va) {
-  return RecordingBuffer(device_va) != 0;
-}
+// (IsRecordingCommandBuffer: inline in command_buffers.h since 2026-12-10, pgr4-nx.)
 
 void BeginRecording(u32 device_va, u32 command_buffer_va) {
   std::lock_guard lock(g_record_mutex);

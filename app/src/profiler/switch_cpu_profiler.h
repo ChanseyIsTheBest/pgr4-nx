@@ -55,6 +55,10 @@ namespace os::switch_cpu_profiler
     // pgr4-nx (2026-12-10, the game thread's host code): the calling thread's CPU time so far, in system ticks (the A/B
     // halves' game thread a frame, read at the Swap by the thread that swaps). No lock, no list.
     uint64_t CurrentThreadTicks();
+    // pgr4-nx (2026-12-10, core 3's host threads): the calling thread's kernel handle, and a thread's CPU time so far by
+    // its handle (system ticks; 0 for none): the A/B halves' stage thread a frame (banjo_renut_record.cpp keeps its own).
+    uint32_t CurrentThreadHandle();
+    uint64_t ThreadTicksOfHandle(uint32_t handle);
 
     // The calling thread's registered name, for a crash report: false (and `out` untouched) when it has none or the
     // thread list is locked at the moment (the crash handler cannot wait for it).

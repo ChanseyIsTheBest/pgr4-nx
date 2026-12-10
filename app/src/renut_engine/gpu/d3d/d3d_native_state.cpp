@@ -1156,6 +1156,75 @@ void TagResourceFence(Device device, u32 resource, bool read_fence) {
   // buffers run on the host (command_buffers.h), so the list is left out.
 }
 
+}  // namespace renut::gpu::native
+REXCVAR_DECLARE(bool, pgr4_header_prefetch_ahead);  // (defined with pgr4_stream_prev_prefetch, below)
+namespace banjo::renut_gpu {
+extern int g_ab_off_plain;
+}  // namespace banjo::renut_gpu
+namespace renut::gpu::native {
+// pgr4-nx (2026-12-10, the game thread's host code; pgr4_header_prefetch_ahead, A/B 598). The census of e147c on the
+// line: SetTexture 104,500 calls a second at 206 ns, SetStreamSource 98,000 at 193 ns: each waits on one guest header
+// line from memory (the texture's or buffer's header, read to build its fetch words; SetIndices waits on the previous
+// index buffer's, for its fence). With ~1 us of game code between two setter calls, a header asked for one call ahead
+// lands in time. Which one: a frame repeats the last one's draws, and so its setters' headers, in order. Each such call
+// on the drawing device notes the header line it reads (a frame's list; the last frame's kept), finds itself in the
+// last frame's list (where the last call left off, or a few entries either way), and asks for the next entry's header.
+// A hint only (prfm): a wrong guess fetches a line nobody reads. The lists change places at the Swap (HeaderSeqFrame).
+struct HeaderSeq {
+  static constexpr u32 kMax = 16384;  // a frame's noted calls (~11,000 on the line)
+  u32 a[kMax] = {}, b[kMax] = {};
+  u32 *cur = a, *prev = b;
+  u32 n = 0, prev_n = 0, at = 0;
+};
+HeaderSeq g_header_seq;
+int8_t g_header_prefetch = -1;  // the key, read once (-1: not yet)
+[[gnu::always_inline]] inline void HeaderSeqNote(const Device &d, u32 va) {
+  if (d.slot < kTouchSlots)  // the drawing device only (a sink: no touch slot of its own)
+    return;
+  HeaderSeq &s = g_header_seq;
+  if (s.n < HeaderSeq::kMax) {
+    // pgr4-nx (2026-12-10): the two lists' lines 16 entries on asked for (the last frame's read in order, this one's
+    // written in order: e152's SetTexture waited on those loads at a new line every 16 calls).
+    __builtin_prefetch(s.cur + s.n + 16, 1);
+    __builtin_prefetch(s.prev + s.at + 16);
+    s.cur[s.n++] = va;
+  }
+  int8_t on = g_header_prefetch;
+  if (on < 0) [[unlikely]]
+    on = g_header_prefetch = REXCVAR_GET(pgr4_header_prefetch_ahead) ? 1 : 0;
+  if (!on)
+    return;
+  u32 i = s.at;
+  if (i >= s.prev_n || s.prev[i] != va) {  // not where the last call left off: look a little either way
+    const u32 lo = i > 4 ? i - 4 : 0;
+    const u32 hi = i + 12 < s.prev_n ? i + 12 : s.prev_n;
+    u32 j = lo;
+    while (j < hi && s.prev[j] != va)
+      ++j;
+    if (j >= hi) {
+      s.at = i + 1;  // lost here: no guess this time
+      return;
+    }
+    i = j;
+  }
+  s.at = i + 1;
+  if (i + 1 < s.prev_n && banjo::renut_gpu::g_ab_off_plain != 598) {
+    if (const auto *next = GuestPtr<const u8>(s.prev[i + 1])) {
+      __builtin_prefetch(next);       // the fence words (+8) and a buffer's address words (+24)
+      __builtin_prefetch(next + 48);  // a texture's fetch words end at +52 (a header may cross a line)
+    }
+  }
+}
+void HeaderSeqFrame() {
+  HeaderSeq &s = g_header_seq;
+  u32 *const t = s.prev;
+  s.prev = s.cur;
+  s.cur = t;
+  s.prev_n = s.n;
+  s.n = 0;
+  s.at = 0;
+}
+
 // void D3DDevice_SetTexture(D3DDevice*, DWORD Sampler, D3DBaseTexture*,
 //     UINT64 PendingMask3) [0x821FE558]. The fetch constant takes the texture's
 // header, keeping the sampler state bits; its mip range is narrowed by the
@@ -1163,6 +1232,7 @@ void TagResourceFence(Device device, u32 resource, bool read_fence) {
 [[gnu::hot]] void SetTexture(Device device, u32 sampler, u32 texture) {
   if (!device || sampler >= kTextureSamplers)
     return;
+  HeaderSeqNote(device, texture);  // pgr4-nx (2026-12-10, A/B 598)
   const u32 previous = device.W(off::Textures + sampler * 4);
   // ssasr-nx (2026-11-27, batch 5 H72): the previous texture's header line asked for now (TagResourceFence reads and
   // may write its fence words at the end: a miss on a random header line, behind this one's own work).
@@ -1226,6 +1296,13 @@ REXCVAR_DEFINE_BOOL(pgr4_stream_prev_prefetch, true, "PGR4/Enhancements",
                     "Renut's renderer: SetStreamSource asks for the previous vertex buffer's header line before it "
                     "reads the new one's, so the fence update's miss overlaps. A hint only. In-run A/B 595")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr4_header_prefetch_ahead, true, "PGR4/Enhancements",
+                    "Renut's renderer: each texture, vertex buffer and index buffer setter on the drawing device asks "
+                    "for the guest header the next such call will read, from the last frame's sequence of them. A hint "
+                    "only. In-run A/B 598")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// (pgr4-nx, 2026-12-10, A/B 600: the next call's previous resource's header asked for as well: e152's balanced A/B,
+// 39 pairs, main thread +0.016 ms (se 0.009): no gain, taken out.)
 namespace renut::gpu::native {
 int8_t g_stream_prev_prefetch = -1;
 
@@ -1234,6 +1311,7 @@ int8_t g_stream_prev_prefetch = -1;
 [[gnu::hot]] void SetStreamSource(Device device, u32 stream, u32 vertex_buffer, u32 offset, u32 stride) {
   if (!device || stream >= 16)
     return;
+  HeaderSeqNote(device, vertex_buffer);  // pgr4-nx (2026-12-10, A/B 598)
   // pgr4-nx (2026-12-10, A/B 595): see pgr4_stream_prev_prefetch.
   {
     int8_t v = g_stream_prev_prefetch;
@@ -1265,7 +1343,9 @@ int8_t g_stream_prev_prefetch = -1;
 [[gnu::hot]] void SetIndices(Device device, u32 index_buffer) {
   if (!device)
     return;
-  if (const u32 previous = device.W(off::IndexBuffer))
+  const u32 previous = device.W(off::IndexBuffer);
+  HeaderSeqNote(device, previous);  // pgr4-nx (2026-12-10, A/B 598): the header it reads is the previous buffer's
+  if (previous)
     TagResourceFence(device, previous, false);
   device.SetW(off::IndexBuffer, index_buffer);
 }

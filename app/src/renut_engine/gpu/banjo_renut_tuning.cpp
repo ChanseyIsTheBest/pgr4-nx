@@ -1169,6 +1169,7 @@ struct Stats {
     double render_ms = 0.0, gpu_ms = 0.0, seconds = 0.0;
     double cpu_ms = 0.0;  // banjo-nx (2026-10-28): every registered thread's CPU time in the half (Switch)
     double main_ms = 0.0;  // pgr4-nx (2026-12-10): the main game thread's CPU time in the half (Switch)
+    double stage_ms = 0.0;  // pgr4-nx (2026-12-10): the deko3d command stage's CPU time in the half (core 3)
     uint64_t draws = 0;   // sasrt-nx (2026-11-09; port 54): the half's draws (g_ab_draws)
   };
   Half total, halves[2];   // halves[1]: the part on, [0]: off
@@ -1184,6 +1185,7 @@ struct Stats {
   std::chrono::steady_clock::time_point half_start{};
   uint64_t cpu_mark = 0;  // banjo-nx (2026-10-28): TotalThreadTicks at the half's start
   uint64_t main_mark = 0;  // pgr4-nx (2026-12-10): the main game thread's ticks at the half's start
+  uint64_t stage_mark = 0;  // pgr4-nx (2026-12-10): the stage thread's ticks at the half's start
 };
 Stats g_stats;
 
@@ -1202,6 +1204,14 @@ double ProcessCpuMs() {
 uint64_t MainThreadTicks() {
 #if REX_PLATFORM_SWITCH
   return os::switch_cpu_profiler::CurrentThreadTicks();
+#else
+  return 0;
+#endif
+}
+// pgr4-nx (2026-12-10, core 3's host threads): the deko3d command stage's CPU ticks so far (0: no stage thread).
+uint64_t StageThreadTicks() {
+#if REX_PLATFORM_SWITCH
+  return os::switch_cpu_profiler::ThreadTicksOfHandle(record::StageThreadHandle());
 #else
   return 0;
 #endif
@@ -1480,6 +1490,14 @@ const char *AbName(int target) {
   case 593: return "the deltas from the setters' marks, PGR4's startup chunk compared (pgr4_marks_learn)";
   case 594: return "a marked delta's buffer not prefetched for writing (pgr4_delta_out_prefetch_off)";
   case 595: return "SetStreamSource asks for the previous buffer's header first (pgr4_stream_prev_prefetch)";
+  case 596: return "the setters' marked chunks taken without a compare (pgr4_marks_blind_take, #45)";
+  case 597: return "the dirty constant groups copied without a compare (pgr4_groups_uncompared, #5 off)";
+  case 598: return "the next setter's guest header asked for from the last frame's sequence (pgr4_header_prefetch_ahead)";
+  case 599: return "the deko3d stage's stream line ahead of the peek cursor asked for (pgr4_stage_peek_lead)";
+  case 600: return "the next setter's previous resource's header asked for too (pgr4_header_prefetch_old)";
+  case 601: return "the next draw's delta buffer asked for for writing at a draw's end (pgr4_next_delta_prefetch)";
+  case 602: return "the stage's bindTextures asks for the newly bound textures' objects early (pgr4_stage_mark_prefetch)";
+  case 603: return "the stage's peek cursor's second, further line asked for (pgr4_stage_peek_lead_far)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1656,6 +1674,10 @@ void StatsGameFrame() {
     if (g_stats.main_mark && main > g_stats.main_mark)
       g_stats.halves[OnHalfLocked()].main_ms += double(main - g_stats.main_mark) / 19200.0;
     g_stats.main_mark = main;
+    const uint64_t stage = StageThreadTicks();  // pgr4-nx (2026-12-10)
+    if (g_stats.stage_mark && stage > g_stats.stage_mark)
+      g_stats.halves[OnHalfLocked()].stage_ms += double(stage - g_stats.stage_mark) / 19200.0;
+    g_stats.stage_mark = stage;
     g_stats.half ^= 1;
     g_stats.half_start = now;
     // banjo-nx (2026-10-20, banjo_renut_ab_targets): after a target's off half (on, then off), the next target, on.
@@ -1671,6 +1693,7 @@ void StatsGameFrame() {
         to.seconds += from.seconds;
         to.cpu_ms += from.cpu_ms;
         to.main_ms += from.main_ms;  // pgr4-nx (2026-12-10)
+        to.stage_ms += from.stage_ms;
         to.draws += from.draws;  // sasrt-nx (2026-11-09; port 54)
         g_stats.halves[h] = {};
       }
@@ -1825,6 +1848,9 @@ void StatsGameFrame() {
                               : std::string()) +
                              (h.main_ms > 0.0 && h.game_frames  // pgr4-nx (2026-12-10)
                                   ? fmt::format(", main thread {:.2f} ms a frame", h.main_ms / double(h.game_frames))
+                                  : std::string()) +
+                             (h.stage_ms > 0.0 && h.game_frames  // pgr4-nx (2026-12-10): core 3's deko3d stage
+                                  ? fmt::format(", stage thread {:.2f} ms a frame", h.stage_ms / double(h.game_frames))
                                   : std::string()),
                          // sasrt-nx (2026-11-09; port 54): the half's load, so halves that caught different
                          // scenes can be compared per draw
@@ -1853,6 +1879,9 @@ void StatsGameFrame() {
                               : std::string()) +
                              (h.main_ms > 0.0 && h.game_frames  // pgr4-nx (2026-12-10)
                                   ? fmt::format(", main thread {:.2f} ms a frame", h.main_ms / double(h.game_frames))
+                                  : std::string()) +
+                             (h.stage_ms > 0.0 && h.game_frames  // pgr4-nx (2026-12-10): core 3's deko3d stage
+                                  ? fmt::format(", stage thread {:.2f} ms a frame", h.stage_ms / double(h.game_frames))
                                   : std::string()),
                          // sasrt-nx (2026-11-09; port 54): the half's load, so halves that caught different
                          // scenes can be compared per draw

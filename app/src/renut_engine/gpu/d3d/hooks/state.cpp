@@ -219,10 +219,20 @@ void SetShaderConstantsB(u32 device, u32 base, u32 start, mapped_u32 data, u32 c
   native::Device d = native::DeviceAt(device);
   if (!d || !data)
     return;
-  for (u32 i = 0; i < count; ++i, ++start) {
+  // pgr4-nx (2026-12-10, the main game thread's host code): each word's bits gathered and set once (SetW's
+  // compare-on-set and mark once a word, not once a bool). The same words, the same marks.
+  for (u32 i = 0; i < count;) {
+    const u32 first = start & 31;
+    const u32 n = std::min<u32>(32 - first, count - i);
+    u32 mask = 0, bits = 0;
+    for (u32 k = 0; k < n; ++k) {
+      mask |= 1u << (first + k);
+      bits |= (u32(data[i + k]) & 1) << (first + k);
+    }
     const u32 word = base + (start >> 5) * 4;
-    const u32 bit = 1u << (start & 31);
-    d.SetW(word, (d.W(word) & ~bit) | ((u32(data[i]) & 1) << (start & 31)));
+    d.SetW(word, (d.W(word) & ~mask) | bits);
+    i += n;
+    start += n;
   }
   d.Dirty(4, u64(1) << 56);
 }
