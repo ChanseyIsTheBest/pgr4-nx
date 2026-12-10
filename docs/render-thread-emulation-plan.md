@@ -1717,6 +1717,42 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
 - **Ryujinx e136v (08:50, a quiet PC, every verify on): 3,644,211 draws checked, 0 differ;** the usual warnings.
   pgr4_switch.ld holds the pooled plan (FastDrawLocked 0x0c00, WholeGeometryTry 0x3e00, FillTextures 0x3b00,
   DeviceForDraw 0x0080, PushFloatConstantsGroups 0x2580, DrawStateLockedInner 0x24c0, the pack 0x11c0).
+- **590 (`pgr4_zero_stream_once`, e137):** BindWholeStreams and BindStreams bound the zero stream (the missing vertex
+  inputs' defaults at kZeroStreamSlot) at every draw: its view built and SetVertexBuffer's five compares against
+  g_bound.streams[kZeroStreamSlot], a line of its own (~28 % of BindWholeStreams' samples in e123). Only those two
+  binds use the slot, both with the same view (g_bound.zero_stream, made once a command list): Bound::zero_bound, on
+  g_bound's first line and cleared with the list by ResetBound, skips it after the first. Exact. **Balanced A/B on
+  e137 (09:18-09:32, 900 s, 43 pairs): -1.40 % (se 0.09 %)**; null 999 -0.03 %. The run averaged 25.61 ms.
+- **The pin's layout 12 (tools/switch/pin_plan.py `--layout 12`):** the four big functions of the pack (BindStreams,
+  PrepareGeometry, UploadVertexFetchData, PushFloatConstants) at phases of their own, the rest split into a dense
+  pack (the hot small ones) and a sparse one. On eight pooled runs of e132's code: layout 7's best 8,072 (the
+  committed plan: 150 restarts find no better), layout 12's 7,548 (seed 2). e138 = e137's code in layout 12,
+  against e137, clean.
+- **e137 against e138 (clean, 09:45-10:11): e137 (layout 7) 25.53 ms; e138 (layout 12) 24.87 ms (8.78 us a draw),
+  -2.6 %, the first clean run under 25 ms.** e137 read above e136 (25.38) although 590 is -1.4 % in its own A/B: 590
+  made BindWholeStreams and BindStreams, members of layout 7's pack, a little larger, and every member after them in
+  the pack moved (the pack's tail back in the lottery). Hence the packs' fixed slots: pin_plan.py now puts each pack
+  member at its own offset from the pack's start with room to grow (its size and a seventh, at least 256 bytes), from
+  the build to be linked (`--target-elf`); a member that outgrows its room fails the link (plan again). e139: e137's
+  code in layout 12 with slots (a plan of ten pooled runs).
+- **Lost runs (10:22-10:40):** e137's second run ended in a career menu (the navigation misread: 2,782 draws a frame,
+  22.55 ms, void); the next one's NRO swap failed on an FTP 451 after setting e137 aside (the card without its NRO for
+  a while: e138 put in place by hand). lb_run2.sh now tries each rename four times.
+- **The bench's own costs:** the bench toml times the GPU (renut_gpu_profile = 10, masseffect_gpu_marks_categories):
+  timed frames work out per-draw labels and marks; with the counts of the 10 s lines (Latch().counts, logs on), a
+  release build (logs off) pays neither. Equal in both A/B halves.
+- **The layouts, clean (10:37-11:25): e138 (layout 12) 24.61 and 24.95 ms more (mean of three 24.81); e137 (layout 7)
+  25.67 (mean of two 25.60); e139 (layout 12 with the slots) 24.88.** Layout 12 -3.1 %; the slots cost nothing and keep
+  the packs' members still when code grows: **pgr4_switch.ld is now e139's plan** (FastDrawLocked 0x0400,
+  WholeGeometryTry 0x3640, FillTextures 0x3540, DeviceForDraw 0x18c0, PushFloatConstantsGroups 0x1fc0,
+  DrawStateLockedInner 0x1d40, BindStreams 0x3a00, PrepareGeometry 0x0440, UploadVertexFetchData 0x1040,
+  PushFloatConstants 0x2180, the dense pack 0x34c0, the sparse pack 0x1a00). **Ryujinx e137v (590): 3,317,278 draws
+  checked, 0 differ;** the usual warnings.
+- **e138's profile (three runs pooled):** FastDrawLocked 31 %, WholeGeometryTry 8.6 % (MeshObjectHit 3.2 % of it, its
+  entry's first load 1.2 %: the prefetch is issued a few instructions before), DeviceForDraw 6.8 %,
+  PushFloatConstantsGroups 4.4 %, FillTextures 4.3 %, memcpy 4.2 %, PagesCleanImpl 2.6 % (CardGroupsClean's group
+  loads 1.5 %). 64 % of the mesh objects' hits prove their copies again (429,348 of 666,658 in 10 s): the interval
+  ends at each kick (FinishRecordingLocked, ~52 a frame).
 - **Where the render thread's memcpy goes (the profiler's lrleaf lines, e121's line):** FlushVertexFillsLocked's fetch
   data copies at the kick ~38 % (~1.1 MB a frame of buffers the game rewrites each frame: the copy is the snapshot,
   kept), ResetBound ~17 %, the recorder's setVertexBuffers ~13 %, the rest scattered.

@@ -1463,6 +1463,7 @@ const char *AbName(int target) {
   case 585: return "the bound state reset in place (pgr4_reset_bound_in_place)";
   case 588: return "the draws' and binds' commands emitted inline (pgr4_record_ops_inline)";
   case 589: return "the upload model's replay fields cleared only after it ran (Bound::upload_replay_set)";
+  case 590: return "the zero stream bound once a command list (pgr4_zero_stream_once)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

@@ -984,6 +984,9 @@ struct Bound {
   // pgr4-nx (2026-12-09, A/B 589): UploadFloatConstants ran since FastDrawLocked last cleared vs_constants' and
   // ps_constants' replay (only it sets them).
   bool upload_replay_set = false;
+  // pgr4-nx (2026-12-10, A/B 590): the zero stream (zero_stream at kZeroStreamSlot) is bound in this list: only the
+  // two zero binds use that slot, both with the same view.
+  bool zero_bound = false;
   UploadAllocation zero_stream;
   UploadAllocation empty_stream;  // deadpool-nx (deadpool_whole_sparse_streams): kEmptyStreamSize zeros
   ConstantUpload vs_constants, ps_constants;
@@ -3201,6 +3204,17 @@ REXCVAR_DEFINE_BOOL(pgr4_reset_bound_in_place, true, "PGR4/Enhancements",
                     "copied (25 KB). The same state. In-run A/B 585")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 static_assert(std::is_trivially_destructible_v<Bound>, "ResetBound's placement new ends the old one's lifetime");
+// pgr4-nx (2026-12-10, A/B 590): see Bound::zero_bound.
+REXCVAR_DEFINE_BOOL(pgr4_zero_stream_once, true, "PGR4/Enhancements",
+                    "Renut's renderer: the zero stream (the missing vertex inputs' defaults) bound once a command "
+                    "list, not looked at at every draw. Exact. In-run A/B 590")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+PGR4_SWITCH_HOT(ZeroStreamOnceOn, ::banjo::renut_gpu::kDsZeroStreamOnce)  // pgr4-nx (A/B 590)
+bool ZeroStreamOnceOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr4_zero_stream_once);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsZeroStreamOnce,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 590);
+}
 [[gnu::cold, gnu::noinline]] void ResetBound(uint64_t generation) {
   static const bool in_place = REXCVAR_GET(pgr4_reset_bound_in_place);
   if (in_place && banjo::renut_gpu::g_ab_off_plain != 585)
@@ -11236,15 +11250,18 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
     const plume::RenderInputSlot slot(stream, hs.host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
     BindHashed(cmd, view, slot);
   }
-  if (!g_bound.zero_stream) {
-    g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
-    if (!g_bound.zero_stream)
-      return false;
-    FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+  if (!(g_bound.zero_bound && ZeroStreamOnceOn())) {  // pgr4-nx (A/B 590): once a list
+    if (!g_bound.zero_stream) {
+      g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
+      if (!g_bound.zero_stream)
+        return false;
+      FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+    }
+    const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
+    const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
+    SetVertexBuffer(cmd, zero_view, zero_slot);
+    g_bound.zero_bound = true;
   }
-  const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
-  const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
-  SetVertexBuffer(cmd, zero_view, zero_slot);
   if (place >= 0) {
     *vertex_offset = int32_t(place);
     ++g_chunk_stream_draws;
@@ -11395,15 +11412,18 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     BindHashed(cmd, view, slot);
   }
 
-  if (!g_bound.zero_stream) {
-    g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
-    if (!g_bound.zero_stream)
-      return false;
-    FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+  if (!(g_bound.zero_bound && ZeroStreamOnceOn())) {  // pgr4-nx (A/B 590): once a list
+    if (!g_bound.zero_stream) {
+      g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
+      if (!g_bound.zero_stream)
+        return false;
+      FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+    }
+    const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
+    const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
+    SetVertexBuffer(cmd, zero_view, zero_slot);
+    g_bound.zero_bound = true;
   }
-  const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
-  const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
-  SetVertexBuffer(cmd, zero_view, zero_slot);
   return true;
 }
 
