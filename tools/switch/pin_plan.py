@@ -79,6 +79,14 @@ F = {
     'Recorder::Publish': '_ZN5banjo9renut_gpu6record12_GLOBAL__N_18Recorder7Publish',
     'render_thread::Run': '_ZN5renut3gpu13render_thread12_GLOBAL__N_1L3RunEv',
     'memcpy': 'memcpy', 'memset': 'memset', 'memcmp': 'memcmp',
+    # (2026-12-10, layout 13) the per-draw functions e139's profile found outside the pinned block.
+    'FastDrawLocked lambdas': '_ZZN5renut3gpu12_GLOBAL__N_1L14FastDrawLocked',
+    'SetSampleMaskLocked lambdas': '_ZZN5renut3gpu12_GLOBAL__N_1L19SetSampleMaskLocked',
+    'CheckBoundFetchEndians': '_ZN5renut3gpu12_GLOBAL__N_1L22CheckBoundFetchEndians',
+    'UploadRing::Allocate': '_ZN5renut3gpu10UploadRing8Allocate',
+    'StreamKey map': '_ZNKSt10_HashtableIN5renut3gpu12_GLOBAL__N_19StreamKey',
+    'PendingExportSlotsMemo': '_ZN5renut3gpu12_GLOBAL__N_1L22PendingExportSlotsMemo',
+    'ExpandElement<2>': '_ZN5renut3gpu12_GLOBAL__N_1L13ExpandElementILj2E',
 }
 _SMALL7 = ['RunRingDraws', 'RunCaptureItem', 'DrawStateLocked', 'PushSharedConstants', 'PushFloatConstants', 'Give',
            'PagesCleanImpl', 'PartClean', 'CardsProve', 'BindWholeStreams', 'BindStreams', 'PrepareGeometry',
@@ -109,6 +117,14 @@ LAYOUTS = {
                              'render_thread::Run']),
     ],
 }
+# '13' (2026-12-10): '12' and the per-draw functions still outside the block (~2 % of e139's render thread): the small
+# ones in the dense pack, ExpandElement<2> (9 KB, a few hot lines) in the sparse one.
+_L13_DENSE_MORE = ['FastDrawLocked lambdas', 'SetSampleMaskLocked lambdas', 'CheckBoundFetchEndians',
+                   'PendingExportSlotsMemo', 'UploadRing::Allocate', 'StreamKey map']
+LAYOUTS['13'] = LAYOUTS['12'][:-2] + [
+    (LAYOUTS['12'][-2][0], LAYOUTS['12'][-2][1][:-3] + _L13_DENSE_MORE + LAYOUTS['12'][-2][1][-3:]),
+    (LAYOUTS['12'][-1][0], LAYOUTS['12'][-1][1] + ['ExpandElement<2>']),
+]
 LIBC = {'memcpy': 'libc_a-memcpy.o', 'memset': 'libc_a-memset.o', 'memcmp': 'libc_a-memcmp.o'}
 
 THREAD = re.compile(r'^-- thread \d+ "renut render": CPU ([\d.]+)%')
@@ -140,18 +156,26 @@ def functions(elf):
     syms = []
     for l in out.split('\n'):
         f = l.split()
-        if len(f) == 4 and f[2] in 'tT':
+        if len(f) == 4 and f[2] in 'tTW':  # (W: a template's instance, as the StreamKey map's)
             syms.append((int(f[0], 16), int(f[1], 16), f[3]))
     return syms
 
 
-def find(syms, pat):
+def find_all(syms, pat):
     if pat in ('memcpy', 'memset', 'memcmp'):
-        c = [s for s in syms if s[2] == pat]
-    else:
-        c = [s for s in syms if s[2].startswith(pat) and '_ZGV' not in s[2]]
-    c.sort(key=lambda s: -s[1])
+        return [s for s in syms if s[2] == pat]
+    return [s for s in syms if s[2].startswith(pat) and '_ZGV' not in s[2]]
+
+
+def find(syms, pat):
+    c = sorted(find_all(syms, pat), key=lambda s: -s[1])
     return c[0] if c else None
+
+
+def span(syms, pat):
+    # (2026-12-10) Every section the linker script's pattern takes lands in the member's slot (a prefix can match a
+    # function's clones and a template's instances): their sizes, each to a line.
+    return sum((s[1] + LINE - 1) // LINE * LINE for s in find_all(syms, pat))
 
 
 def lines_of(pcs, sym):
@@ -260,7 +284,7 @@ def main():
                     sys.exit('not in the target build: %s' % m)
                 continue
             offsets[u][m] = at
-            at += t[1] if len(members) == 1 else slot_bytes(t[1])
+            at += t[1] if len(members) == 1 else slot_bytes(span(target, F[m]))
         sizes[u] = (at + LINE - 1) // LINE
     ends = [n * LINE for n in sizes]
     for elf, prof in zip(elfs, a.profile):

@@ -1753,6 +1753,37 @@ change: the profiles' shares on the calls taken out, and clean line runs, are th
   PushFloatConstantsGroups 4.4 %, FillTextures 4.3 %, memcpy 4.2 %, PagesCleanImpl 2.6 % (CardGroupsClean's group
   loads 1.5 %). 64 % of the mesh objects' hits prove their copies again (429,348 of 666,658 in 10 s): the interval
   ends at each kick (FinishRecordingLocked, ~52 a frame).
+- **591 (`pgr4_mesh_probe_ahead`, e140):** a mesh object hit's first load of its entry (MeshObjectHit's key compare,
+  draw.cpp's `p.entry->hash`) was the largest single line of WholeGeometryTry (1.2 % of the render thread in e138's
+  three runs): MeshProbeMake asks for the entry's lines a few instructions before the compare. The entry's index is
+  the key's hash before the index buffer's words go in: the draw's device words (each used stream's fetch words, its
+  source and stride), its call (base, count, start index, indexed) and the shaders' and declaration's records. Right
+  after DeviceForDraw applies the draw's delta (RunCaptureItem), PrefetchMeshAhead makes that hash with the last fast
+  draw's vertex shader and declaration (~82 % of the race's draws keep their pipeline: 154,663 pipeline lookups for
+  846,283 fast draws in 10 s) and asks for the entry's lines (MeshProbeMake's own set), about the fast path's checks
+  (~3 % of the thread, ~270 ns a draw) before the compare. Prefetches only; a wrong guess fetches lines no one reads.
+  Not tried first: the hint by sequence (507, the last frame's order) re-measured +3.15 %.
+  **Balanced A/B on e140 (11:56-12:05, 900 s, 43 pairs at 2,865 draws): +4.12 % (+1.04 ms, se 0.019 ms)**; null 999
+  +0.00 %. ~360 ns a draw, far more than its own work: the call out of the pinned block (instruction-cache misses on
+  the pinned code's sets) and six lines a draw asked for, the guesses' among them. Taken out (not kept off): a third
+  mesh look-ahead that loses (507 +3.15 %, 569 +0.11 %).
+- **Looked at, not changed:** the re-proofs are about one per distinct mesh a frame (1,431 a frame of 2,222 hits),
+  so fewer intervals would save little; CardGroupsClean's group loads come to ~25 ns each (L2 hits, 4 views a part).
+  PushFloatConstantsGroups' hot lines are its entry and the summary's first line (`summary.used`, `groups`), not the
+  literal runs.
+- **592 (`pgr4_capture_give_batch_128`, e141/e142):** the render thread gave its drawn captures back to the pool 32
+  at a time; the pool's lock (its line last the game thread's, which takes captures under it) was CapturePool::Give's
+  hottest line (~0.5 % of the thread, ~88 locks a frame). Now 128 at a time (a quarter of the trips; the game
+  thread's takes stay 32). **Balanced A/B on e141 (12:33-12:47, 900 s, 42 pairs, 591 off by its toml): -0.26 %
+  (se 0.08 %)**; null 999 +0.16 %. Small; kept. Ryujinx e142v (592): 4,041,551 draws checked, 0 differ; the usual warnings.
+- **e140 clean (591 on): 26.06 ms** (e139 24.88): 591's cost again.
+- **Pin layout 13 (pin_plan.py `--layout 13`):** layout 12 and the per-draw functions e139's profile still found
+  outside the block (~2 %: FastDrawLocked's and SetSampleMaskLocked's lambdas, CheckBoundFetchEndians,
+  PendingExportSlotsMemo, UploadRing::Allocate and the StreamKey map's find in the dense pack, ExpandElement<2> in the
+  sparse one). pin_plan.py now reads weak symbols (template instances) and sizes a member's slot by every section its
+  pattern takes (a prefix can take a function's clones). e143 = e142's code in layout 13 (ten pooled runs): **clean
+  25.58 and 25.37 ms against e142's 25.11 (same 2,833-draw scene): +1.5 %, not taken.** e142's second run stood at
+  the 2,864-draw scene (25.83 ms, 9.02 us a draw): the start line has two scenes; compare runs of one scene only.
 - **Where the render thread's memcpy goes (the profiler's lrleaf lines, e121's line):** FlushVertexFillsLocked's fetch
   data copies at the kick ~38 % (~1.1 MB a frame of buffers the game rewrites each frame: the copy is the snapshot,
   kept), ResetBound ~17 %, the recorder's setVertexBuffers ~13 %, the rest scattered.

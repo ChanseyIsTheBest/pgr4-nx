@@ -270,6 +270,7 @@ struct DrawCapture {
 // by the render thread (Give), on two cores: its cache line went back and forth about 1,800 times a City Escape frame.
 // Each thread now keeps a few captures of its own and goes to the pool kBatch at a time.
 bool CaptureBatchesOn();
+bool GiveBatchBigOn();  // pgr4-nx (A/B 592): see CapturePool::Give
 bool SmallCapturesOn();
 // ssasr-nx (2026-11-27, loads batch M7): banjo_renut_snapshot_deltas_verify, latched at the start (init-only): with it
 // off no capture's 'verify' is ever assigned, so it is empty for the whole run and nothing reads, clears or counts it.
@@ -473,7 +474,14 @@ public:
           given.push_back({capture, hint->held, hint->big});
         else
           given.push_back({capture, capture->held, capture->big});
-        if (given.size() < kBatch)
+        // pgr4-nx (2026-12-10, pgr4_capture_give_batch_128, A/B 592): the render thread's give-back 128 at a time:
+        // the pool's lock (its line last the game thread's, which takes captures under it) was Give's hottest line in
+        // e138 (~0.5 % of the render thread at ~88 locks a frame); a quarter as many.
+        const size_t give_batch =
+            ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsGiveBatchBig, [] { return GiveBatchBigOn(); })
+                ? kGiveBatchBig
+                : kBatch;
+        if (given.size() < give_batch)
           return;
         const bool small = SmallCapturesOn();  // its guard and the A/B word read once, not under the lock a capture
         {
@@ -522,6 +530,7 @@ private:
     return v;
   }
   static constexpr size_t kBatch = 32;      // banjo-nx (from sa2-nx): captures a thread takes or gives back at once
+  static constexpr size_t kGiveBatchBig = 128;  // pgr4-nx (A/B 592): the render thread's give-back (Give)
 
   static u32 HeldBytes(const DrawCapture &c) {
     return u32(sizeof(DrawCapture) + c.state.capacity() + c.vertices.capacity() + c.indices.capacity() +
@@ -1770,6 +1779,15 @@ bool ChainConstantsOn() {
 // statics: each static's guard was a load-acquire at every draw on the game thread (the v4 console profile).
 bool CaptureBatchesOn() {
   return banjo::renut_gpu::Latch().capture_batches;
+}
+// pgr4-nx (2026-12-10): see CapturePool::Give.
+REXCVAR_DEFINE_BOOL(pgr4_capture_give_batch_128, true, "PGR4/Enhancements",
+                    "Renut's renderer: the render thread gives its drawn captures back to the pool 128 at a time, not "
+                    "32 (a quarter of the pool lock's trips between the game thread's core and its own). In-run A/B 592")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool GiveBatchBigOn() {
+  static const bool on = REXCVAR_GET(pgr4_capture_give_batch_128);
+  return on && banjo::renut_gpu::g_ab_off_plain != 592;
 }
 bool SmallCapturesOn() {
   return banjo::renut_gpu::Latch().small_captures && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 82;  // 70 in bangaio-nx
