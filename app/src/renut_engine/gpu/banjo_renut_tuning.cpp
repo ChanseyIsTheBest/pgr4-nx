@@ -493,6 +493,12 @@ REXCVAR_DEFINE_DOUBLE(renut_fsr_sharpness, 0.25, "Renut",
                       "FSR 1's sharpening (RCAS) with banjo_renut_upscale_filter 2, in stops: 0 the sharpest, each stop "
                       "half as sharp (AMD's scale); 0.25 by default")
     .range(0.0, 2.0);
+// pgr4-nx (2026-12-11, the user: FSR 1 at 2.5-3.0 ms): FSR 1 in three passes (render/ui_scale.cpp): the bilinear sample
+// everywhere with a depth mask of the pixels EASU and RCAS change (shaders/host/fsr_flat_ps.hlsl), then each where the
+// mask says (the depth test drops the rest before they are shaded). The same image; at an upscale only.
+REXCVAR_DEFINE_BOOL(renut_fsr_masked, false, "Renut",
+                    "FSR 1 (banjo_renut_upscale_filter 2) in three passes: a flat pass marks the pixels EASU and RCAS "
+                    "change, then each runs there alone. The same image");
 // pgr4-nx (2026-12-11, the user: "could we implement FXAA as an anti aliasing option so instead of SMAA handheld/docked
 // it will say Handheld anti-aliasing with No SMAA or FXAA as an option"): each console mode's anti-aliasing of the 3D
 // image, the game menu's two rows: "Off", "SMAA" (banjo_renut_smaa's passes) or "FXAA" (render/fxaa.cpp: one pass,
@@ -500,11 +506,12 @@ REXCVAR_DEFINE_DOUBLE(renut_fsr_sharpness, 0.25, "Renut",
 // banjo_renut_smaa): on is "SMAA", off "Off" (LatchAaKeys writes that into the key at start, so the menu shows it).
 // pgr4-nx (2026-12-11, the user: the console runs shorter): settings taken in turn during one run, so one boot measures
 // several (the GPU profile's labels per phase). Phases separated by ',': "aa:off", "aa:smaa", "aa:fxaa" (the anti-
-// aliasing), "up:N" (banjo_renut_upscale_filter N), "msaa:N" (msaa_level N), "fu:N" / "su:N" (renut_fxaa_fused / renut_smaa_fused); each holds for
+// aliasing), "up:N" (banjo_renut_upscale_filter N), "msaa:N" (msaa_level N), "fu:N" / "su:N" (renut_fxaa_fused / renut_smaa_fused), "fc:N" (renut_fxaa_copy),
+// "fm:N" (renut_fsr_masked); each holds for
 // renut_diag_bench_cycle_reports GPU profile reports (renut_gpu_profile on), then the next, round. Each report's line
 // names its phase ("[cycle aa:smaa]"); the first of a phase mixes the two (frames in flight): the reader skips it.
 REXCVAR_DEFINE_STRING(renut_diag_bench_cycle, "", "Renut/Diagnostics",
-                      "Diagnostics: settings in turn at the GPU profile's reports (aa:off|smaa|fxaa, up:N, msaa:N, fu:N, su:N, "
+                      "Diagnostics: settings in turn at the GPU profile's reports (aa:off|smaa|fxaa, up:N, msaa:N, fu:N, su:N, fc:N, fm:N, "
                       "separated by commas); empty off")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(renut_diag_bench_cycle_reports, 4, "Renut/Diagnostics",
@@ -2343,7 +2350,7 @@ void NoteConsoleMode(bool docked) {
   g_aa_mode.store(AaModeNow(docked), std::memory_order_relaxed);
 }
 namespace {
-// renut_diag_bench_cycle: its phases (kind 0 aa, 1 up, 2 msaa, 3 fu, 4 su; value), the current phase's overrides (-1 none).
+// renut_diag_bench_cycle: its phases (kind 0 aa, 1 up, 2 msaa, 3 fu, 4 su, 5 fc, 6 fm; value), the current phase's overrides (-1 none).
 struct BenchPhase {
   int kind, value;
   std::string name;
@@ -2366,8 +2373,9 @@ std::vector<BenchPhase> &BenchPhases() {
       const std::string key = item.substr(0, colon), val = item.substr(colon + 1);
       if (key == "aa")
         out.push_back({0, SameText(val, "SMAA") ? kAaSmaa : SameText(val, "FXAA") ? kAaFxaa : kAaOff, item});
-      else if (key == "up" || key == "msaa" || key == "fu" || key == "su")
-        out.push_back({key == "up" ? 1 : key == "msaa" ? 2 : key == "fu" ? 3 : 4, std::atoi(val.c_str()), item});
+      else if (key == "up" || key == "msaa" || key == "fu" || key == "su" || key == "fc" || key == "fm")
+        out.push_back({key == "up" ? 1 : key == "msaa" ? 2 : key == "fu" ? 3 : key == "su" ? 4 : key == "fc" ? 5 : 6,
+                       std::atoi(val.c_str()), item});
     }
     return out;
   }();
@@ -2375,6 +2383,7 @@ std::vector<BenchPhase> &BenchPhases() {
 }
 std::atomic<int32_t> g_bench_aa{-1}, g_bench_up{-1}, g_bench_msaa{-1}, g_bench_fused{-1};  // (kind 3 "fu")
 std::atomic<int32_t> g_bench_smaa_fused{-1};  // (kind 4 "su")
+std::atomic<int32_t> g_bench_fxaa_copy{-1}, g_bench_fsr_masked{-1};  // (kind 5 "fc", 6 "fm")
 std::atomic<int32_t> g_bench_phase{-1};
 void ApplyBenchPhase(int32_t index) {
   const std::vector<BenchPhase> &phases = BenchPhases();
@@ -2386,6 +2395,8 @@ void ApplyBenchPhase(int32_t index) {
   g_bench_msaa.store(p.kind == 2 ? p.value : -1, std::memory_order_relaxed);
   g_bench_fused.store(p.kind == 3 ? p.value : -1, std::memory_order_relaxed);
   g_bench_smaa_fused.store(p.kind == 4 ? p.value : -1, std::memory_order_relaxed);
+  g_bench_fxaa_copy.store(p.kind == 5 ? p.value : -1, std::memory_order_relaxed);
+  g_bench_fsr_masked.store(p.kind == 6 ? p.value : -1, std::memory_order_relaxed);
   g_bench_phase.store(int32_t(size_t(index) % phases.size()), std::memory_order_relaxed);
 }
 }  // namespace
@@ -2418,6 +2429,12 @@ bool FxaaFusedOn() {
   const int32_t b = g_bench_fused.load(std::memory_order_relaxed);  // renut_diag_bench_cycle "fu:N"
   return b >= 0 ? b != 0 : REXCVAR_GET(renut_fxaa_fused);
 }
+int32_t BenchFxaaCopy() { return g_bench_fxaa_copy.load(std::memory_order_relaxed); }
+bool FsrMaskedOn() {
+  const int32_t b = g_bench_fsr_masked.load(std::memory_order_relaxed);  // renut_diag_bench_cycle "fm:N"
+  return b >= 0 ? b != 0 : REXCVAR_GET(renut_fsr_masked);
+}
+int32_t BenchFsrMasked() { return g_bench_fsr_masked.load(std::memory_order_relaxed); }
 bool SmaaFusedOn() {
   if (UpscaleFilter() != 0)
     return false;  // (the bilinear upscale only)

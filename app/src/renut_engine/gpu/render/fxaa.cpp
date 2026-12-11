@@ -32,17 +32,20 @@
 #include <rex/cvar.h>
 
 #include "host_shaders/fxaa_inplace_ps.spirv.h"
+#include "host_shaders/fxaa_mark_ps.spirv.h"
 #include "host_shaders/fxaa_ps.spirv.h"
 #include "host_shaders/smaa_vs.spirv.h"
 #include "host_shaders/ui_upscale_ps.spirv.h"
 #if defined(PLUME_DEKO3D)
 #include "host_shaders/fxaa_inplace_ps.deko3d.h"
+#include "host_shaders/fxaa_mark_ps.deko3d.h"
 #include "host_shaders/fxaa_ps.deko3d.h"
 #include "host_shaders/smaa_vs.deko3d.h"
 #include "host_shaders/ui_upscale_ps.deko3d.h"
 #endif
 #if defined(_WIN32)
 #include "host_shaders/fxaa_inplace_ps.dxil.h"
+#include "host_shaders/fxaa_mark_ps.dxil.h"
 #include "host_shaders/fxaa_ps.dxil.h"
 #include "host_shaders/smaa_vs.dxil.h"
 #include "host_shaders/ui_upscale_ps.dxil.h"
@@ -58,8 +61,10 @@ REXCVAR_DEFINE_INT32(renut_fxaa_copy, 3, "Renut",
                      "reads the target and writes its edge pixels into a texture of its own with a depth mask, and a "
                      "second pass copies only those back (SMAA's mask: the GPU's coarse depth test skips the rest), 3 "
                      "no copy: FXAA draws the target into the UI target and the HUD goes there, as after the upscale "
-                     "(render/ui_scale.cpp FxaaToUiLocked; a menu's composite, or failing that, takes 1)")
-    .range(0, 3);
+                     "(render/ui_scale.cpp FxaaToUiLocked; a menu's composite, or failing that, takes 1), 4 as 3 in "
+                     "two passes: the pixels copied and the edges marked in a depth mask, then FXAA's edge path on the "
+                     "marked pixels alone")
+    .range(0, 4);
 
 namespace renut::gpu {
 namespace {
@@ -68,6 +73,7 @@ struct Fxaa {
   bool failed = false;  // a shader or pipeline could not be made: FXAA stays off
   std::unique_ptr<plume::RenderShader> vs, ps[2];  // [0] into its texture, [1] in place
   std::unique_ptr<plume::RenderShader> copy_ps;      // renut_fxaa_copy 1: the copy as a draw (ui_upscale_ps at 1:1)
+  std::unique_ptr<plume::RenderShader> mark_ps;      // renut_fxaa_copy 4: the copy and the edge mask (fxaa_mark_ps)
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> pipelines;  // by format << 1 | in place
   // The texture: FXAA's result (the upscale's source) or the composite's copy (in place), at the target's host size
   // and format; made on first use and again when those change.
@@ -106,7 +112,8 @@ bool MakeShaders(VideoState &s) {
   f.ps[0] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(fxaa_ps), "fxaa_ps");
   f.ps[1] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(fxaa_inplace_ps), "fxaa_inplace_ps");
   f.copy_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(ui_upscale_ps), "ui_upscale_ps");
-  if (!f.vs || !f.ps[0] || !f.ps[1] || !f.copy_ps) {
+  f.mark_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(fxaa_mark_ps), "fxaa_mark_ps");
+  if (!f.vs || !f.ps[0] || !f.ps[1] || !f.copy_ps || !f.mark_ps) {
     f.failed = true;
     RGPU_WARN("[renut] FXAA's shaders could not be made: FXAA stays off");
     return false;
@@ -115,7 +122,8 @@ bool MakeShaders(VideoState &s) {
 }
 
 // 'kind': 0 FXAA into its texture, 1 FXAA in place, 2 the copy (into FXAA's texture); renut_fxaa_copy 2: 3 FXAA's
-// edge pixels into its texture with the mask written, 4 those copied back into the target where the mask is set.
+// edge pixels into its texture with the mask written, 4 those copied back into the target where the mask is set;
+// renut_fxaa_copy 4 (pgr4-nx): 5 the copy with the edges marked (the mask written always), 6 FXAA where marked.
 plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint32_t kind) {
   Fxaa &f = g_fxaa;
   const bool in_place = kind == 1 || kind == 3;  // (the in-place shader: discards the pixels it leaves)
@@ -124,7 +132,7 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint3
     plume::RenderGraphicsPipelineDesc desc;
     desc.pipelineLayout = s.utility_layout.get();
     desc.vertexShader = f.vs.get();
-    desc.pixelShader = kind == 2 || kind == 4 ? f.copy_ps.get() : f.ps[in_place ? 1 : 0].get();
+    desc.pixelShader = kind == 5 ? f.mark_ps.get() : kind == 2 || kind == 4 ? f.copy_ps.get() : f.ps[in_place ? 1 : 0].get();
     desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
     desc.cullMode = plume::RenderCullMode::NONE;
     desc.renderTargetCount = 1;
@@ -135,7 +143,17 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint3
                                                         uint8_t(plume::RenderColorWriteEnable::GREEN) |
                                                         uint8_t(plume::RenderColorWriteEnable::BLUE);
     desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
-    if (kind == 3) {  // the mask: 1 (the viewport's depth) wherever FXAA wrote
+    if (kind == 5) {  // the mask from the shader (SV_Depth: 1 an edge, 0 not)
+      desc.depthTargetFormat = kFxaaMaskFormat;
+      desc.depthEnabled = true;
+      desc.depthWriteEnabled = true;
+      desc.depthFunction = plume::RenderComparisonFunction::ALWAYS;
+    } else if (kind == 6) {  // only where marked: drawn at 0.5, LESS
+      desc.depthTargetFormat = kFxaaMaskFormat;
+      desc.depthEnabled = true;
+      desc.depthWriteEnabled = false;
+      desc.depthFunction = plume::RenderComparisonFunction::LESS;
+    } else if (kind == 3) {  // the mask: 1 (the viewport's depth) wherever FXAA wrote
       desc.depthTargetFormat = kFxaaMaskFormat;
       desc.depthEnabled = true;
       desc.depthWriteEnabled = true;
@@ -152,7 +170,8 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint3
       RGPU_WARN("[renut] FXAA's pipeline could not be made: FXAA stays off");
       return nullptr;
     }
-    pipeline->setName(kind == 2 ? "renut FXAA copy" : kind == 3 ? "renut FXAA (masked)" : kind == 4 ? "renut FXAA copy back"
+    pipeline->setName(kind == 5 ? "renut FXAA copy and mark" : kind == 6 ? "renut FXAA (marked)"
+                      : kind == 2 ? "renut FXAA copy" : kind == 3 ? "renut FXAA (masked)" : kind == 4 ? "renut FXAA copy back"
                       : in_place ? "renut FXAA (in place)" : "renut FXAA");
   }
   return pipeline.get();
@@ -230,7 +249,61 @@ plume::RenderFramebuffer *TargetFramebuffer(VideoState &s, HostSurface *surface,
 
 int FxaaCopyMode() {
   static const int32_t mode = REXCVAR_GET(renut_fxaa_copy);
-  return mode;
+  const int32_t bench = banjo::renut_gpu::BenchFxaaCopy();  // renut_diag_bench_cycle "fc:N"
+  return bench >= 0 ? bench : mode;
+}
+
+// pgr4-nx (2026-12-11, renut_fxaa_copy 4, the user: FXAA at half SMAA's cost at least): FXAA from the composite
+// ('source_slot', in the shader-read layout) into 'ui' (in the colour-write layout; the caller's bookkeeping) in two
+// passes over the UI target with FXAA's D16 mask: the copy with the edges marked (fxaa_mark_ps), then FXAA's edge path
+// where marked (fxaa_ps at depth 0.5, LESS). False and nothing recorded when its pipelines, mask or framebuffer cannot be
+// made.
+bool FxaaMaskedLocked(HostSurface *ui, uint32_t source_slot) {
+  VideoState &s = State();
+  Fxaa &f = g_fxaa;
+  if (f.failed || !ui || !ui->texture || !s.command_list || !MakeShaders(s))
+    return false;
+  const uint32_t width = ui->scale.Size(ui->width), height = ui->scale.Size(ui->height);
+  plume::RenderPipeline *mark = Pipeline(s, ui->format, 5u);
+  plume::RenderPipeline *edges = mark ? Pipeline(s, ui->format, 6u) : nullptr;
+  if (!edges || !MakeTexture(s, width, height, ui->format))  // (MakeTexture: the mask at this size)
+    return false;
+  plume::RenderFramebuffer *framebuffer = TargetFramebuffer(s, ui, true);  // the UI target with the mask
+  if (!framebuffer)
+    return false;
+  plume::RenderCommandList *cmd = s.command_list;
+  if (f.mask_layout != plume::RenderTextureLayout::DEPTH_WRITE) {
+    const plume::RenderTextureBarrier to_depth(f.mask.get(), plume::RenderTextureLayout::DEPTH_WRITE);
+    cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_depth, 1);
+    f.mask_layout = plume::RenderTextureLayout::DEPTH_WRITE;
+  }
+  UtilityPush push{};
+  push.scale[0] = 1.0f / float(width);
+  push.scale[1] = 1.0f / float(height);
+  push.translate[0] = float(width);
+  push.translate[1] = float(height);
+  push.texture_index = source_slot;
+  push.sampler_index = kLinearClampSamplerSlot;
+  push.param0 = banjo::renut_gpu::FxaaThreshold();
+  push.param1 = banjo::renut_gpu::FxaaThresholdMin();
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setFramebuffer(framebuffer);
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+  cmd->setPipeline(mark);
+  BindUtilityTextures(cmd, push, 1);
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  static const uint32_t kEdgesLabel = gpu_profile::Label("FXAA (edges)");
+  gpu_profile::Mark(s, kEdgesLabel);
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height), 0.5f, 0.5f));
+  cmd->setPipeline(edges);
+  BindUtilityTextures(cmd, push, 1);
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  return true;
 }
 
 plume::RenderPipeline *FxaaFullPipelineLocked(plume::RenderFormat format) {
@@ -257,7 +330,7 @@ bool FxaaRunLocked(HostSurface *surface, bool into_texture, uint32_t *slot) {
   plume::RenderPipeline *pipeline = Pipeline(s, surface->format, into_texture ? 0u : 1u);
   if (!pipeline)
     return false;
-  const int32_t copy_mode = FxaaCopyMode() == 3 ? 1 : FxaaCopyMode();  // (3 here: its fallback, the draw's copy)
+  const int32_t copy_mode = FxaaCopyMode() >= 3 ? 1 : FxaaCopyMode();  // (3, 4 here: their fallback, the draw's copy)
   plume::RenderPipeline *copy_pipeline = !into_texture && copy_mode == 1 ? Pipeline(s, surface->format, 2u) : nullptr;
   if (!into_texture && copy_mode == 1 && !copy_pipeline)
     return false;

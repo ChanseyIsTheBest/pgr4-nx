@@ -24,6 +24,9 @@ bool FxaaRunLocked(HostSurface *surface, bool into_texture, uint32_t *slot);
 // pgr4-nx (2026-12-11, renut_fxaa_copy 3): the cvar, and FXAA's pass that writes every pixel (its pass into a texture)
 // for a target of 'format' (render/ui_scale.cpp's FxaaToUiLocked draws it into the UI target), or nullptr.
 int FxaaCopyMode();
+// pgr4-nx (2026-12-11, renut_fxaa_copy 4): FXAA into the UI target in two passes (the copy with the edges marked, then
+// the edge path where marked); the caller (FxaaToUiLocked) transitions and books the target. False: nothing recorded.
+bool FxaaMaskedLocked(HostSurface *ui, uint32_t source_slot);
 plume::RenderPipeline *FxaaFullPipelineLocked(plume::RenderFormat format);
 
 }  // namespace renut::gpu

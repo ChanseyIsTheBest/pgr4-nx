@@ -775,6 +775,10 @@ namespace plume {
         static_cast<Deko3DCommandList *>(cmd)->blitScaled(dst, src, srcW, srcH, dstW, dstH, linear);
     }
 
+    void Deko3DResolveLayer(RenderCommandList *cmd, const RenderTexture *dst, uint32_t layer, const RenderTexture *src) {
+        static_cast<Deko3DCommandList *>(cmd)->resolveTextureLayer(dst, layer, src);
+    }
+
     void Deko3DSetMarkPrefetch(bool on) {
         g_markPrefetch = on;
     }
@@ -2187,6 +2191,26 @@ namespace plume {
         flushBarriers();
         GetDeko3DStats().copyResolve.store(GetDeko3DStats().copyResolve.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
         workSinceFragmentWait = true;  // sasrt-nx (2026-11-08, leanBarrierSkip)
+        dkCmdBufResolveImage(cmd, &sv, &dv);
+        invalidateZcullAfterCopy(dt);
+    }
+
+    // pgr4-nx (2026-12-11, the user: "work on reducing the MSAA ms resolves by as much as possible make sure pixel
+    // identical"): resolveTexture into one layer of dst (a cube's face, an array's layer): dkCmdBufResolveImage through a
+    // view of that layer, the resolve resolveTexture does into layer 0. Renut resolved such a face into a staging image
+    // and copied it in with the copy engine (Deko3DResolveLayer).
+    void Deko3DCommandList::resolveTextureLayer(const RenderTexture *dst, uint32_t layer, const RenderTexture *src) {
+        const Deko3DTexture *dt = static_cast<const Deko3DTexture *>(dst);
+        const Deko3DTexture *st = static_cast<const Deko3DTexture *>(src);
+        markUsed(dst);
+        markUsed(src);
+        if (!dt || !st || !dt->valid || !st->valid || layer >= std::max<uint32_t>(dt->desc.arraySize, 1u))
+            return;
+        DkImageView dv = subresourceView(dt, 0, layer);
+        DkImageView sv = st->defaultView();
+        flushBarriers();
+        GetDeko3DStats().copyResolve.store(GetDeko3DStats().copyResolve.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        workSinceFragmentWait = true;
         dkCmdBufResolveImage(cmd, &sv, &dv);
         invalidateZcullAfterCopy(dt);
     }

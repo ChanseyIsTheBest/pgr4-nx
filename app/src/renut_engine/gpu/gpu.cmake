@@ -338,7 +338,7 @@ function(renut_gpu_setup TARGET)
     # BOUND ones (render/bound_textures.h: every draw of them binds the push's slots, render/smaa.cpp's Draw and
     # render/fxaa.cpp): uam's short texture forms, 15-18 % fewer instructions, the same samples.
     set(RENUT_DEKO3D_BOUND_HOST_SHADERS smaa_edge_ps smaa_edge_quad_ps smaa_weights_ps smaa_weights_high_ps smaa_blend_ps
-        fxaa_ps fxaa_inplace_ps fxaa_upscale_ps smaa_upscale_ps)
+        fxaa_ps fxaa_inplace_ps fxaa_upscale_ps smaa_upscale_ps fxaa_mark_ps)
     # banjo-nx (2026-10-21, banjo_renut_smaa): SMAA 1x (render/smaa.cpp; app/thirdparty/smaa, MIT).
     renut_host_shader(${TARGET} smaa_vs vs_6_0)
     renut_host_shader(${TARGET} smaa_edge_ps ps_6_0)
@@ -359,6 +359,8 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} fxaa_inplace_ps ps_6_0)
     renut_host_shader(${TARGET} fsr_easu_ps ps_6_0 ffx/ffx_a.h ffx/ffx_fsr1.h)
     renut_host_shader(${TARGET} fsr_rcas_ps ps_6_0 ffx/ffx_a.h ffx/ffx_fsr1.h)
+    renut_host_shader(${TARGET} fsr_flat_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fsr_masked)
+    renut_host_shader(${TARGET} fxaa_mark_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fxaa_copy 4)
     renut_host_shader(${TARGET} ui_depth_upscale_ps ps_6_0)
     renut_host_shader(${TARGET} rectangle_list_gs gs_6_0)
     renut_host_shader(${TARGET} point_sprite_gs gs_6_0)

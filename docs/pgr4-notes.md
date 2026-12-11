@@ -455,6 +455,29 @@ The console's GPU time a frame in handheld mode (renut_gpu_profile's labels, the
   AA of its 2x2 footprint's edge texels, ~5.5 times each at 612p to 720p. FXAA 4.23 ms against 1.80 (FXAA 1.22 + the
   upscale 0.58); SMAA 2.91 against 2.57, though its edge pass without the colour copy was 0.12 ms cheaper.
 - **MSAA 2x adds 5.1 ms** (resolves +1.8, depth resolves 1.2, the scene's draws about +2); 4x measured as 2x.
+- **Masks and depth-tested passes did not pay** (e174; off): FXAA in two passes (renut_fxaa_copy 4: the copy with the
+  edges marked in a D16 mask, then the edge path where marked) 1.19 + 1.21 = 2.40 ms against one pass's 1.76; FSR 1 in
+  three (renut_fsr_masked: a flat pass writing the bilinear sample and a two-level mask, then EASU and RCAS where
+  marked) 2.00 + 1.71 + 1.37 = 5.07 ms against 2.61 + 1.30 = 3.92: a mask pass costs nearly what the pass it spares
+  did, and RCAS did not get cheaper where masked. Fewer loads did not pay either (e177; reverted): FXAA and RCAS with
+  a 2x2 quad's texels shared through the warp's shuffle (ARB_shader_ballot's readInvocationARB, SHFL; one gather a
+  pixel where FXAA had two, three loads where RCAS had five) were slower, FXAA 1.77 -> 2.18 ms and RCAS 1.30 -> 1.66:
+  the shuffles and their moves cost more than the loads they saved. FSR at the same image stays about 3.9 ms; EASU
+  alone is 2.6.
+- **MSAA 2x's resolves and clears, each** (e174, sasrt_gpu_diag_profile_vs + _resolve_split; 1x -> 2x, ms a frame):
+  the scene's colour (RGBA16F, resolved in two strips 0-480 and 480-720 by the 2D engine) 0.63 drawn at 1x -> 0.91,
+  about the bandwidth of reading 14.7 MB and writing 7.4; the depth resolve's draw 0.36 -> 0.80 and its barriers
+  0.10 -> 0.40 (plume decompresses the compressed depth before the shader reads it); depth clears 0.29 -> 0.83
+  (they scale with the samples: no fast clear); the reflection cube (six 256x256 faces, each resolved and cleared)
+  0.31 -> 0.79 (at 2x into a staging image and copied into the face by the copy engine); the clears after the
+  resolves 0.10 -> 0.39.
+- **MSAA: the cube faces straight into their layer** (pgr4_ms_layer_resolve, on; plume::Deko3DResolveLayer, the
+  record op kD3ResolveLayer): the same dkCmdBufResolveImage through a view of the face, no staging image and copy.
+  The cube's resolves and clears at 2x 0.79 -> 0.36 ms (e175). Tried and dropped: the scene's colour resolve drawn
+  by a shader instead of the 2D engine, 0.914 -> 0.889 ms (it moves 22 MB a frame either way; not worth proving the
+  2D engine's rounding); depth compression off (banjo_deko3d_depth_compression false: lossless, so the same image),
+  which spares the 0.41 ms decompression before the depth resolve but doubles the depth clears (0.83 -> 1.76 ms):
+  1.46 ms a frame worse.
 - **The console runs** (the scratchpad's lb_run4.sh): nav_fast.py polls the screen (reference crops of each menu's
   heading) and presses + from the launch until the title (the movies skipped): START RACE in about 105 s instead of
   5 min. renut_diag_bench_cycle takes settings in turn at the GPU profile's reports (aa:, up:, msaa:, fu:, su:), so one

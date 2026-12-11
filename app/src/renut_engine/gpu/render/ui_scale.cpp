@@ -33,6 +33,7 @@
 #include "renut_engine/gpu/render/surfaces.h"
 
 #include "host_shaders/fsr_easu_ps.spirv.h"
+#include "host_shaders/fsr_flat_ps.spirv.h"
 #include "host_shaders/fsr_rcas_ps.spirv.h"
 #include "host_shaders/smaa_vs.spirv.h"
 #include "host_shaders/ui_depth_upscale_ps.spirv.h"
@@ -42,6 +43,7 @@
 #include "host_shaders/ui_upscale_ps.spirv.h"
 #if defined(PLUME_DEKO3D)
 #include "host_shaders/fsr_easu_ps.deko3d.h"
+#include "host_shaders/fsr_flat_ps.deko3d.h"
 #include "host_shaders/fsr_rcas_ps.deko3d.h"
 #include "host_shaders/smaa_vs.deko3d.h"
 #include "host_shaders/ui_depth_upscale_ps.deko3d.h"
@@ -52,6 +54,7 @@
 #endif
 #if defined(_WIN32)
 #include "host_shaders/fsr_easu_ps.dxil.h"
+#include "host_shaders/fsr_flat_ps.dxil.h"
 #include "host_shaders/fsr_rcas_ps.dxil.h"
 #include "host_shaders/smaa_vs.dxil.h"
 #include "host_shaders/ui_depth_upscale_ps.dxil.h"
@@ -86,8 +89,8 @@ struct UiScalePass {
   // pgr4-nx (2026-12-11, banjo_renut_upscale_filter 2): FSR 1. EASU into 'fsr' (at the UI target's size and format),
   // then RCAS from it into the UI target. Failed: the bilinear filter instead.
   bool fsr_failed = false;
-  std::unique_ptr<plume::RenderShader> easu_ps, rcas_ps;
-  std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> fsr_pipelines;  // by format << 1 | RCAS
+  std::unique_ptr<plume::RenderShader> easu_ps, rcas_ps, flat_ps;
+  std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> fsr_pipelines;  // by format << 3 | FsrKind
   uint32_t fsr_width = 0, fsr_height = 0;
   plume::RenderFormat fsr_format = plume::RenderFormat::UNKNOWN;
   std::unique_ptr<plume::RenderTexture> fsr;
@@ -95,6 +98,13 @@ struct UiScalePass {
   uint32_t fsr_slot = kInvalidDescriptor;
   plume::RenderTextureLayout fsr_layout = plume::RenderTextureLayout::UNKNOWN;
   std::unique_ptr<plume::RenderFramebuffer> fsr_framebuffer;
+  // pgr4-nx (2026-12-11, renut_fsr_masked): the mask (D16 at the UI target's size: 1 EASU and RCAS, 0.5 RCAS, 0 none),
+  // EASU's texture with it; the UI target with it and with both (for the target and generation they were made for).
+  std::unique_ptr<plume::RenderTexture> fsr_mask;
+  plume::RenderTextureLayout fsr_mask_layout = plume::RenderTextureLayout::UNKNOWN;
+  std::unique_ptr<plume::RenderFramebuffer> fsr_mask_framebuffer, fsr_ui_mask_framebuffer, fsr_both_framebuffer;
+  const HostSurface *fsr_ui_target = nullptr;
+  uint64_t fsr_ui_generation = 0;
 };
 UiScalePass g_pass;
 
@@ -135,8 +145,12 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint3
   return pipeline.get();
 }
 
-// pgr4-nx (2026-12-11): FSR 1's pipelines (EASU, RCAS) for the UI target's format, or nullptr (FSR off for the run).
-plume::RenderPipeline *FsrPipeline(VideoState &s, plume::RenderFormat format, bool rcas) {
+// pgr4-nx (2026-12-11): FSR 1's pipelines for the UI target's format, or nullptr (FSR off for the run): EASU, RCAS; and
+// renut_fsr_masked's: EASU and RCAS tested against the mask (LESS, at 0.75 and 0.25), the flat pass (two targets, the
+// mask written from the shader).
+enum FsrKind : uint32_t { kFsrEasu, kFsrRcas, kFsrEasuMasked, kFsrRcasMasked, kFsrFlat };
+constexpr plume::RenderFormat kFsrMaskFormat = plume::RenderFormat::D16_UNORM;  // renut_fsr_masked's mask
+plume::RenderPipeline *FsrPipeline(VideoState &s, plume::RenderFormat format, uint32_t kind) {
   UiScalePass &p = g_pass;
   if (p.fsr_failed)
     return nullptr;
@@ -145,31 +159,41 @@ plume::RenderPipeline *FsrPipeline(VideoState &s, plume::RenderFormat format, bo
       p.vs = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(smaa_vs), "smaa_vs");
     p.easu_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(fsr_easu_ps), "fsr_easu_ps");
     p.rcas_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(fsr_rcas_ps), "fsr_rcas_ps");
-    if (!p.vs || !p.easu_ps || !p.rcas_ps) {
+    p.flat_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(fsr_flat_ps), "fsr_flat_ps");
+    if (!p.vs || !p.easu_ps || !p.rcas_ps || !p.flat_ps) {
       p.fsr_failed = true;
       RGPU_WARN("[renut] FSR 1's shaders could not be made: the bilinear upscale instead");
       return nullptr;
     }
   }
-  auto &pipeline = p.fsr_pipelines[uint32_t(format) << 1 | (rcas ? 1u : 0u)];
+  auto &pipeline = p.fsr_pipelines[uint32_t(format) << 3 | kind];
   if (!pipeline) {
+    const bool rcas = kind == kFsrRcas || kind == kFsrRcasMasked;
     plume::RenderGraphicsPipelineDesc desc;
     desc.pipelineLayout = s.utility_layout.get();
     desc.vertexShader = p.vs.get();
-    desc.pixelShader = rcas ? p.rcas_ps.get() : p.easu_ps.get();
+    desc.pixelShader = kind == kFsrFlat ? p.flat_ps.get() : rcas ? p.rcas_ps.get() : p.easu_ps.get();
     desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
     desc.cullMode = plume::RenderCullMode::NONE;
-    desc.renderTargetCount = 1;
-    desc.renderTargetFormat[0] = format;
-    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.renderTargetCount = kind == kFsrFlat ? 2 : 1;
+    for (uint32_t i = 0; i < desc.renderTargetCount; ++i) {
+      desc.renderTargetFormat[i] = format;
+      desc.renderTargetBlend[i] = plume::RenderBlendDesc::Copy();
+    }
     desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    if (kind >= kFsrEasuMasked) {  // renut_fsr_masked
+      desc.depthTargetFormat = kFsrMaskFormat;
+      desc.depthEnabled = true;
+      desc.depthWriteEnabled = kind == kFsrFlat;
+      desc.depthFunction = kind == kFsrFlat ? plume::RenderComparisonFunction::ALWAYS : plume::RenderComparisonFunction::LESS;
+    }
     pipeline = s.device->createGraphicsPipeline(desc);
     if (!pipeline) {
       p.fsr_failed = true;
       RGPU_WARN("[renut] FSR 1's pipeline could not be made: the bilinear upscale instead");
       return nullptr;
     }
-    pipeline->setName(rcas ? "renut FSR 1 RCAS" : "renut FSR 1 EASU");
+    pipeline->setName(kind == kFsrFlat ? "renut FSR 1 flat" : rcas ? "renut FSR 1 RCAS" : "renut FSR 1 EASU");
   }
   return pipeline.get();
 }
@@ -202,6 +226,17 @@ bool FsrTexture(VideoState &s, uint32_t width, uint32_t height, plume::RenderFor
   p.fsr_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(colors, 1, nullptr));
   if (!p.fsr_framebuffer)
     return false;
+  // renut_fsr_masked: the mask and EASU's texture with it (the UI target's framebuffers with it are made at their use).
+  p.fsr_mask_framebuffer.reset();
+  p.fsr_ui_mask_framebuffer.reset();
+  p.fsr_both_framebuffer.reset();
+  p.fsr_ui_target = nullptr;
+  p.fsr_mask = s.device->createTexture(plume::RenderTextureDesc::DepthTarget(width, height, kFsrMaskFormat));
+  p.fsr_mask_layout = plume::RenderTextureLayout::UNKNOWN;
+  if (p.fsr_mask) {
+    p.fsr_mask->setName("renut FSR 1 mask");
+    p.fsr_mask_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(colors, 1, p.fsr_mask.get()));
+  }
   p.fsr_width = width;
   p.fsr_height = height;
   p.fsr_format = format;
@@ -392,8 +427,8 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
     return false;
   plume::RenderPipeline *easu = nullptr, *rcas = nullptr;
   if (filter_key == 2) {
-    easu = FsrPipeline(s, ui->format, false);
-    rcas = easu ? FsrPipeline(s, ui->format, true) : nullptr;
+    easu = FsrPipeline(s, ui->format, kFsrEasu);
+    rcas = easu ? FsrPipeline(s, ui->format, kFsrRcas) : nullptr;
     if (rcas && !FsrTexture(s, ui->scale.Size(ui->width), ui->scale.Size(ui->height), ui->format)) {
       RGPU_WARN("[renut] FSR 1's texture could not be made: the bilinear upscale this frame");
       rcas = nullptr;
@@ -503,7 +538,7 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
     // (FsrEasuCon's con0.xy), the flat threshold (renut_fsr_flat); RCAS's: its sharpness and the same threshold.
     static const uint32_t kEasuLabel = gpu_profile::Label("FSR 1 EASU");
     static const uint32_t kRcasLabel = gpu_profile::Label("FSR 1 RCAS");
-    gpu_profile::Mark(s, kEasuLabel);
+    static const uint32_t kFlatLabel = gpu_profile::Label("FSR 1 flat");
     UtilityPush easu_push{};
     easu_push.scale[0] = 1.0f / float(source_width);
     easu_push.scale[1] = 1.0f / float(source_height);
@@ -512,38 +547,102 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
     easu_push.param0 = banjo::renut_gpu::FsrFlat();  // (the shader works con0.zw out from translate)
     easu_push.texture_index = source_slot;
     easu_push.sampler_index = kLinearClampSamplerSlot;  // (the gathers filter nothing; the flat pixels' sample)
-    cmd->setFramebuffer(p.fsr_framebuffer.get());
-    cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
-    cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
-    cmd->setPipeline(easu);
-#if defined(PLUME_DEKO3D)
-    // pgr4-nx (2026-12-11, uam's packed halves): the deko3d forms (shaders/host/fsr_*_ps.deko3d.glsl) read their source
-    // as a BOUND texture, binding 0 (its handle with sampler 0, the linear clamp one): uam's short gathers and loads
-    // (TLD4S, TLDS) where the bindless ones wanted three moves each.
-    if (IsDeko3D())
-      banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &source_slot, 1);
-#endif
-    cmd->setGraphicsPushConstants(0, &easu_push, 0, sizeof(easu_push));
-    cmd->drawInstanced(3, 1, 0, 0);
-    gpu_profile::Mark(s, kRcasLabel);
-    const plume::RenderTextureBarrier to_read(p.fsr.get(), plume::RenderTextureLayout::SHADER_READ);
-    cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_read, 1);
-    p.fsr_layout = plume::RenderTextureLayout::SHADER_READ;
     UtilityPush rcas_push{};
     rcas_push.texture_index = p.fsr_slot;
     rcas_push.sampler_index = kPointClampSamplerSlot;
     rcas_push.param0 = banjo::renut_gpu::FsrSharpnessLinear();
     rcas_push.param1 = banjo::renut_gpu::FsrFlat();
-    cmd->setFramebuffer(p.framebuffer.get());
-    cmd->setPipeline(rcas);
-#if defined(PLUME_DEKO3D)
-    if (IsDeko3D()) {
-      const uint32_t fsr_slot = p.fsr_slot;
-      banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &fsr_slot, 1);
+    // pgr4-nx (2026-12-11, renut_fsr_masked): the flat pass (shaders/host/fsr_flat_ps.hlsl: the bilinear sample into
+    // EASU's texture and the UI target, the mask), then EASU and RCAS where the mask says; failing its pipelines or
+    // framebuffers, the two passes below.
+    plume::RenderPipeline *flat = nullptr, *easu_masked = nullptr, *rcas_masked = nullptr;
+    // (At an upscale only: fsr_flat_ps.hlsl's RCAS test needs each neighbour's taps among the pixel's 12.)
+    if (banjo::renut_gpu::FsrMaskedOn() && p.fsr_mask && p.fsr_mask_framebuffer && source_width <= width &&
+        source_height <= height) {
+      flat = FsrPipeline(s, ui->format, kFsrFlat);
+      easu_masked = flat ? FsrPipeline(s, ui->format, kFsrEasuMasked) : nullptr;
+      rcas_masked = easu_masked ? FsrPipeline(s, ui->format, kFsrRcasMasked) : nullptr;
+      if (rcas_masked && (p.fsr_ui_target != ui || p.fsr_ui_generation != ui->generation || !p.fsr_both_framebuffer ||
+                          !p.fsr_ui_mask_framebuffer)) {
+        const plume::RenderTexture *both[2] = {p.fsr.get(), ui->texture.get()};
+        p.fsr_both_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(both, 2, p.fsr_mask.get()));
+        const plume::RenderTexture *one[1] = {ui->texture.get()};
+        p.fsr_ui_mask_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(one, 1, p.fsr_mask.get()));
+        p.fsr_ui_target = ui;
+        p.fsr_ui_generation = ui->generation;
+      }
+      if (!p.fsr_both_framebuffer || !p.fsr_ui_mask_framebuffer)
+        rcas_masked = nullptr;
     }
+    if (rcas_masked) {
+      gpu_profile::Mark(s, kFlatLabel);
+      if (p.fsr_mask_layout != plume::RenderTextureLayout::DEPTH_WRITE) {
+        const plume::RenderTextureBarrier to_depth(p.fsr_mask.get(), plume::RenderTextureLayout::DEPTH_WRITE);
+        cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_depth, 1);
+        p.fsr_mask_layout = plume::RenderTextureLayout::DEPTH_WRITE;
+      }
+      cmd->setFramebuffer(p.fsr_both_framebuffer.get());
+      cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+      cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
+      cmd->setPipeline(flat);
+      BindUtilityTextures(cmd, easu_push, 1);  // (its deko3d form reads the source bound)
+      cmd->setGraphicsPushConstants(0, &easu_push, 0, sizeof(easu_push));
+      cmd->drawInstanced(3, 1, 0, 0);
+      gpu_profile::Mark(s, kEasuLabel);  // where the mask is 1 (drawn at 0.75, LESS)
+      cmd->setFramebuffer(p.fsr_mask_framebuffer.get());
+      cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height), 0.75f, 0.75f));
+      cmd->setPipeline(easu_masked);
+#if defined(PLUME_DEKO3D)
+      if (IsDeko3D())
+        banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &source_slot, 1);
 #endif
-    cmd->setGraphicsPushConstants(0, &rcas_push, 0, sizeof(rcas_push));
-    cmd->drawInstanced(3, 1, 0, 0);
+      cmd->setGraphicsPushConstants(0, &easu_push, 0, sizeof(easu_push));
+      cmd->drawInstanced(3, 1, 0, 0);
+      gpu_profile::Mark(s, kRcasLabel);  // where it is 0.5 or 1 (drawn at 0.25, LESS)
+      const plume::RenderTextureBarrier fsr_to_read(p.fsr.get(), plume::RenderTextureLayout::SHADER_READ);
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &fsr_to_read, 1);
+      p.fsr_layout = plume::RenderTextureLayout::SHADER_READ;
+      cmd->setFramebuffer(p.fsr_ui_mask_framebuffer.get());
+      cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height), 0.25f, 0.25f));
+      cmd->setPipeline(rcas_masked);
+#if defined(PLUME_DEKO3D)
+      if (IsDeko3D()) {
+        const uint32_t fsr_slot = p.fsr_slot;
+        banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &fsr_slot, 1);
+      }
+#endif
+      cmd->setGraphicsPushConstants(0, &rcas_push, 0, sizeof(rcas_push));
+      cmd->drawInstanced(3, 1, 0, 0);
+    } else {
+      gpu_profile::Mark(s, kEasuLabel);
+      cmd->setFramebuffer(p.fsr_framebuffer.get());
+      cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+      cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
+      cmd->setPipeline(easu);
+#if defined(PLUME_DEKO3D)
+      // pgr4-nx (2026-12-11, uam's packed halves): the deko3d forms (shaders/host/fsr_*_ps.deko3d.glsl) read their source
+      // as a BOUND texture, binding 0 (its handle with sampler 0, the linear clamp one): uam's short gathers and loads
+      // (TLD4S, TLDS) where the bindless ones wanted three moves each.
+      if (IsDeko3D())
+        banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &source_slot, 1);
+#endif
+      cmd->setGraphicsPushConstants(0, &easu_push, 0, sizeof(easu_push));
+      cmd->drawInstanced(3, 1, 0, 0);
+      gpu_profile::Mark(s, kRcasLabel);
+      const plume::RenderTextureBarrier to_read(p.fsr.get(), plume::RenderTextureLayout::SHADER_READ);
+      cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_read, 1);
+      p.fsr_layout = plume::RenderTextureLayout::SHADER_READ;
+      cmd->setFramebuffer(p.framebuffer.get());
+      cmd->setPipeline(rcas);
+#if defined(PLUME_DEKO3D)
+      if (IsDeko3D()) {
+        const uint32_t fsr_slot = p.fsr_slot;
+        banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &fsr_slot, 1);
+      }
+#endif
+      cmd->setGraphicsPushConstants(0, &rcas_push, 0, sizeof(rcas_push));
+      cmd->drawInstanced(3, 1, 0, 0);
+    }
   } else {
     cmd->setFramebuffer(p.framebuffer.get());
     cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
@@ -613,26 +712,30 @@ bool FxaaToUiLocked(HostSurface *surface) {
   }
   if (count)
     cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, barriers, count);
-  const uint32_t width = ui->scale.Size(ui->width), height = ui->scale.Size(ui->height);
-  UtilityPush push{};
-  push.scale[0] = 1.0f / float(width);
-  push.scale[1] = 1.0f / float(height);
-  push.translate[0] = float(width);
-  push.translate[1] = float(height);
-  push.texture_index = source_slot;
-  push.sampler_index = kLinearClampSamplerSlot;
-  push.param0 = banjo::renut_gpu::FxaaThreshold();
-  push.param1 = banjo::renut_gpu::FxaaThresholdMin();
-  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
-  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
-  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
-  cmd->setFramebuffer(p.framebuffer.get());
-  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
-  cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
-  cmd->setPipeline(pipeline);
-  BindUtilityTextures(cmd, push, 1);
-  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
-  cmd->drawInstanced(3, 1, 0, 0);
+  // pgr4-nx (2026-12-11, renut_fxaa_copy 4): the copy with the edges marked, then FXAA where marked (render/fxaa.cpp);
+  // failing that, the one pass below.
+  if (!(FxaaCopyMode() == 4 && FxaaMaskedLocked(ui, source_slot))) {
+    const uint32_t width = ui->scale.Size(ui->width), height = ui->scale.Size(ui->height);
+    UtilityPush push{};
+    push.scale[0] = 1.0f / float(width);
+    push.scale[1] = 1.0f / float(height);
+    push.translate[0] = float(width);
+    push.translate[1] = float(height);
+    push.texture_index = source_slot;
+    push.sampler_index = kLinearClampSamplerSlot;
+    push.param0 = banjo::renut_gpu::FxaaThreshold();
+    push.param1 = banjo::renut_gpu::FxaaThresholdMin();
+    cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+    cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+    cmd->setFramebuffer(p.framebuffer.get());
+    cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+    cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
+    cmd->setPipeline(pipeline);
+    BindUtilityTextures(cmd, push, 1);
+    cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    cmd->drawInstanced(3, 1, 0, 0);
+  }
   ++ui->writes;  // banjo_renut_resolve_skip: the target changed
   ui->write_seq = ++g_surface_write_seq;  // blur-nx (2026-11-18): written whole now (UiScaleAfterCompositeLocked says why)
   g_blur_color_write_last = ui->write_seq;

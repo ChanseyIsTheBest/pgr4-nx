@@ -662,10 +662,15 @@ bool FxaaOn();  // FXAA on the final composite (render/fxaa.cpp)
 bool FxaaFusedOn();
 // pgr4-nx (2026-12-11, renut_smaa_fused): SMAA's blend folded into the bilinear upscale (render/ui_scale.cpp).
 bool SmaaFusedOn();
+// pgr4-nx (2026-12-11, renut_diag_bench_cycle "fc:N" / "fm:N"): the phase's renut_fxaa_copy / renut_fsr_masked, -1 none.
+int32_t BenchFxaaCopy();
+int32_t BenchFsrMasked();
 // FSR 1's sharpening (banjo_renut_upscale_filter 2): renut_fsr_sharpness's stops as RCAS's linear factor.
 float FsrSharpnessLinear();
 // pgr4-nx (2026-12-11): renut_fsr_flat (EASU's and RCAS's flat test), renut_fxaa_threshold / _min (FXAA's edge test).
 float FsrFlat();
+// pgr4-nx (2026-12-11): renut_fsr_masked (or renut_diag_bench_cycle "fm:N"): FSR 1 in three passes, its mask.
+bool FsrMaskedOn();
 float FxaaThreshold();
 float FxaaThresholdMin();
 // Port 540 (pgr3-nx): MSAA and SMAA per console mode. MsaaPerMode / SmaaPerMode: the per-mode keys (msaa_level_handheld /

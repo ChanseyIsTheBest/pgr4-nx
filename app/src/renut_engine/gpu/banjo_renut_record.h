@@ -163,6 +163,7 @@ void DiscardNextDraw();
 void InvalidateZcull();  // port 426
 void BlitScaled(const plume::RenderTexture *dst, const plume::RenderTexture *src, uint32_t src_w, uint32_t src_h,
                 uint32_t dst_w, uint32_t dst_h, bool linear);  // pgr4-nx (2026-12-11)
+void ResolveLayer(const plume::RenderTexture *dst, uint32_t layer, const plume::RenderTexture *src);  // pgr4-nx
 void SetSampleMask(uint32_t mask);
 void SetNextPrimitive(uint32_t primitive);
 void BufferWait(uint32_t invalidate, bool countsAsBufferWait);
@@ -309,6 +310,15 @@ inline void BlitScaled(plume::RenderCommandList *cmd, const plume::RenderTexture
     detail::BlitScaled(dst, src, src_w, src_h, dst_w, dst_h, linear);
   else
     plume::Deko3DBlitScaled(cmd, dst, src, src_w, src_h, dst_w, dst_h, linear);
+}
+// pgr4-nx (2026-12-11, MSAA resolves): plume::Deko3DResolveLayer (a whole resolve into one layer of dst) on the list or
+// through the stage.
+inline void ResolveLayer(plume::RenderCommandList *cmd, const plume::RenderTexture *dst, uint32_t layer,
+                         const plume::RenderTexture *src) {
+  if (cmd == g_proxy)
+    detail::ResolveLayer(dst, layer, src);
+  else
+    plume::Deko3DResolveLayer(cmd, dst, layer, src);
 }
 inline void InvalidateZcull(plume::RenderCommandList *cmd) {
   if (cmd == g_proxy)
