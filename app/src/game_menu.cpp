@@ -492,7 +492,20 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     add(T_BRIGHTNESS, "ssasr_brightness", false, std::move(steps), 5, Tr(H_BRIGHTNESS));  // 0
   }
   add(T_RUMBLE, "input_rumble", false, on_off(), 0, Tr(H_RUMBLE), /*always_in_file=*/false);
-  add(T_SMAA, "banjo_renut_smaa", false, on_off(), 0, Tr(H_SMAA));
+  // pgr4-nx (2026-12-11, the user: "instead of SMAA handheld/docked it will say Handheld anti-aliasing with No SMAA or
+  // FXAA as an option", "also in the ingame config let users choose between a Bilinear upscale like we have now or
+  // FSR1"): each console mode's anti-aliasing (renut_aa_handheld / _docked: Off, SMAA, or FXAA, the cheaper one), and the
+  // upscale of an internal resolution below the display's (banjo_renut_upscale_filter: bilinear 0, FSR 1 2). SMAA by
+  // default (the base's banjo_renut_smaa); a build without the keys keeps the SMAA row.
+  if (rex::cvar::GetFlagInfo("renut_aa_handheld") && rex::cvar::GetFlagInfo("renut_aa_docked")) {
+    const auto aa = [] { return std::vector<Choice>{Q(Tr(C_OFF), "Off"), Q("SMAA", "SMAA"), Q("FXAA", "FXAA")}; };
+    add(T_AA_HANDHELD, "renut_aa_handheld", false, aa(), 1, Tr(H_AA_HANDHELD));
+    add(T_AA_DOCKED, "renut_aa_docked", false, aa(), 1, Tr(H_AA_DOCKED));
+    add(T_UPSCALE, "banjo_renut_upscale_filter", false,
+        {C("Nearest", "3", "3"), C("Bilinear", "0", "0"), C("FSR 1", "2", "2")}, 1, Tr(H_UPSCALE));
+  } else {
+    add(T_SMAA, "banjo_renut_smaa", false, on_off(), 0, Tr(H_SMAA));
+  }
   // katamari-nx (2026-11-24, the user: "Make sure 4xmsaa is on by default"): Katamari's default is 4x (its toml and
   // built-in settings), so the menu's reset gives 4x there; the base's default stays off (port 118).
 #if defined(KATAMARI_BUILTIN_CONFIG)

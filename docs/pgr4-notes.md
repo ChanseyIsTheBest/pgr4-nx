@@ -422,3 +422,40 @@ tomls with pgr4.toml the play settings; the DKSH cache of the Ryujinx runs, 18.6
   .xexp as they are, 391 files under 64 KB as they are, `Welcome_Career.bik` (kept Bink) plain, every other file
   LZ4-packed (HC 9, 256 KB blocks) whether it saves or not: 512 files 5,049.9 -> 4,908.1 MB. **The folder: 6.19 GB ->
   5.49 GB** (700 MB smaller). The web installer packs the same way (game.json's lz4 `.*`, the banks' `min_saving` 0).
+
+## Anti-aliasing, upscaling and uam's half precision (2026-12-11)
+
+The console's GPU time a frame in handheld mode (renut_gpu_profile's labels, the start line of Tokyo's Time Attack).
+
+- **The menu**: "Handheld anti-aliasing" / "Docked anti-aliasing" (renut_aa_handheld / _docked: Off, SMAA, FXAA) and
+  "Upscale" (banjo_renut_upscale_filter: Nearest 3, Bilinear 0, FSR 1 2). FXAA (render/fxaa.cpp, shaders/host/fxaa.hlsli)
+  is the published FXAA 3.11 console form written here (green as luma; two GatherGreen and an early exit). FSR 1 is
+  AMD's (shaders/host/ffx, MIT): EASU into a texture at the display's size, RCAS into the UI target.
+- **uam patch 15, packed half precision** (app/thirdparty/uam/PATCHES.md): GLSL's dk_h2op (HADD2 / HMUL2 / HFMA2 /
+  HSET2 on two halves in a uint, the encodings from Ryujinx's decoder), and a PACK whose gathers uam turns into TLD4S.F16.
+  The 51 host shaders compiled byte-identical before and after. The game's own shaders cannot use it and stay
+  pixel-identical: the 360 computes in 32-bit floats, and halves round differently (every pair of 8-bit inputs: a * b
+  1.6 % of results a level off, (a + b) / 2 22 %; only a copy exact).
+- **FSR 1's deko3d forms are hand-written** (shaders/host/fsr_easu_ps.deko3d.glsl, fsr_rcas_ps.deko3d.glsl; the tool's
+  --glsl): bound source textures, EASU's taps two at a time in packed halves, its gathers as halves, a tap's rotated
+  offset one add from its neighbour's, the clamp as a free saturate. 612p to 720p: EASU 4.97 -> 3.34 ms (the rearranged
+  f32 form) -> 2.52 (half precision); FSR 6.13 -> 3.84 ms (RCAS 1.3). The flat test on the four nearest taps' R, G and B
+  (bounds EASU's difference from the bilinear sample by the threshold in each channel) costs 0.11 ms over green alone.
+  A NumPy emulation against AMD's f32 FsrEasuF: 74 dB, 0.024 levels on average.
+- **Bound textures for the host shaders** (tools/deko3d_host_shader.py --bound, render/bound_textures.h): SMAA's three
+  passes and FXAA read the push's textures as bound ones (uam's TEXS / TLD4S, no moves into a register quad): 15-18 %
+  fewer instructions, the same samples. SMAA's time hardly moved (2.74 -> 2.72 ms at 720p): it is bound by memory, not
+  arithmetic. The game's shaders were bound already (1,004 shaders, all 5,436 texture calls).
+- **A full-screen pass costs about 0.7 ms at 720p whatever it does**: the bilinear upscale 0.69 ms, nearest 0.69, the
+  2D engine's blit 0.67 (through record::BlitScaled: e163 called plume with the proxy list and the game closed), a copy
+  as a draw 0.73. So the upscale cannot be halved, and a pass removed is worth more than a shader tuned.
+- **FXAA at 720p**: copied first then in place 2.12 ms (renut_fxaa_copy 1), with a depth mask 2.02 (2), into the UI
+  target with the HUD sent there, no copy at all, 1.76 (3, the default; 1.64 at threshold 0.166). SMAA 2.72: FXAA 65 %.
+- **Folding the AA into the upscale was slower** (renut_fxaa_fused, renut_smaa_fused, off): every output pixel redoes the
+  AA of its 2x2 footprint's edge texels, ~5.5 times each at 612p to 720p. FXAA 4.23 ms against 1.80 (FXAA 1.22 + the
+  upscale 0.58); SMAA 2.91 against 2.57, though its edge pass without the colour copy was 0.12 ms cheaper.
+- **MSAA 2x adds 5.1 ms** (resolves +1.8, depth resolves 1.2, the scene's draws about +2); 4x measured as 2x.
+- **The console runs** (the scratchpad's lb_run4.sh): nav_fast.py polls the screen (reference crops of each menu's
+  heading) and presses + from the launch until the title (the movies skipped): START RACE in about 105 s instead of
+  5 min. renut_diag_bench_cycle takes settings in turn at the GPU profile's reports (aa:, up:, msaa:, fu:, su:), so one
+  boot measures several; the first report of each phase is left out (frames in flight).

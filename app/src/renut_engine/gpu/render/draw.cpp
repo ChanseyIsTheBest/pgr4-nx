@@ -7,6 +7,7 @@
 #include "renut_engine/gpu/stage_census.h"  // blur-nx (2026-11-17, the Renut audit's census)
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
 #include "renut_engine/gpu/render/smaa.h"
+#include "renut_engine/gpu/render/fxaa.h"  // pgr4-nx (2026-12-11, FXAA: renut_aa_*)
 #include "renut_engine/gpu/render/ui_scale.h"  // banjo-nx (2026-10-21, internal resolution)  // banjo-nx (2026-10-21): banjo_renut_smaa
 
 #include <algorithm>
@@ -24079,12 +24080,31 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   if (ps && targets.color_count >= 1 && !export_count && DrawSummaryOf(*ps).composite) {
     // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa): a texture still sharing the target's image gets its resolve
     // drawn before SMAA writes the image (the composite draw settled them already; this keeps SMAA safe on its own).
-    if (targets.colors[0]->handed && SmaaAfterPs(ps->hash))
+    // pgr4-nx (2026-12-11): FXAA where the console mode's anti-aliasing is FXAA (renut_aa_*: render/fxaa.cpp), as SMAA.
+    const bool smaa_after = SmaaAfterPs(ps->hash);
+    const bool fxaa_after = !smaa_after && FxaaAfterPs(ps->hash);
+    if (targets.colors[0]->handed && (smaa_after || fxaa_after))
       DepthHandOverBeforeBindLocked(targets.colors[0], nullptr, 0);
-    const bool smaa = SmaaAfterPs(ps->hash) && SmaaRunLocked(targets.colors[0]);
     // ssasr-nx (2026-12-01, banjo_renut_smaa_also_after_ps): a menu's composite is SMAA's alone (not gameplay: no upscale).
-    const bool scaled = !DrawSummaryOf(*ps).smaa_only && UiScaleAfterCompositeLocked(targets.colors[0]);
-    if (smaa || scaled) {
+    const bool upscale = !DrawSummaryOf(*ps).smaa_only && UiScaleWillRunLocked(targets.colors[0]);
+    // pgr4-nx (2026-12-11, renut_smaa_fused): with the bilinear upscale after it, SMAA's blend in that same pass.
+    uint32_t smaa_weights = kInvalidDescriptor;
+    const bool smaa_fused = smaa_after && upscale && banjo::renut_gpu::SmaaFusedOn();
+    const bool smaa = smaa_after && SmaaRunLocked(targets.colors[0], smaa_fused, &smaa_weights);
+    // FXAA into its own texture when the upscale follows (it reads that, so no copy), else back into the target.
+    uint32_t fxaa_slot = kInvalidDescriptor;
+    // pgr4-nx (2026-12-11, renut_fxaa_copy 3): at the display's resolution, into the UI target (no copy), not for a menu.
+    bool fxaa = fxaa_after && !upscale && FxaaCopyMode() == 3 && !DrawSummaryOf(*ps).smaa_only &&
+                FxaaToUiLocked(targets.colors[0]);
+    // pgr4-nx (2026-12-11, renut_fxaa_fused): with the bilinear upscale after it, FXAA in that same pass.
+    const bool fxaa_fused = fxaa_after && upscale && banjo::renut_gpu::FxaaFusedOn();
+    if (!fxaa && !fxaa_fused)
+      fxaa = fxaa_after && FxaaRunLocked(targets.colors[0], upscale, &fxaa_slot);
+    const bool scaled = !DrawSummaryOf(*ps).smaa_only &&
+                        UiScaleAfterCompositeLocked(targets.colors[0], fxaa && upscale ? fxaa_slot : kInvalidDescriptor,
+                                                    fxaa_fused, smaa ? smaa_weights : kInvalidDescriptor);
+    fxaa = fxaa || (fxaa_fused && scaled);
+    if (smaa || fxaa || scaled) {
       g_bound.framebuffer = nullptr;
       g_bound.pipeline = nullptr;
       g_bound.layout = false;
@@ -26417,7 +26437,7 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   bool kind_on = s->depth ? banjo::renut_gpu::DepthHandOverOn() && !words
                           : HandOverSizeEnough(d->width, d->height, min_texels) &&
                                       banjo::renut_gpu::ColorHandOverOn() &&
-                                      (!banjo::renut_gpu::SmaaOn() ||  // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa)
+                                      (!(banjo::renut_gpu::SmaaOn() || banjo::renut_gpu::FxaaOn()) ||  // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa); pgr4-nx: FXAA too
                                        sasrt::gpu_round::On(sasrt::gpu_round::kHandoverSmaa)) &&
                                       ResolveCopyPossible(s, d) &&
                                       !(IsFixed16Surface(s) && banjo::renut_gpu::Fixed16ClampOn()) &&  // its resolve clamps
