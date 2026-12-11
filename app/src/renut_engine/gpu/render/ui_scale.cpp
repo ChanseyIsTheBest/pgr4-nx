@@ -410,7 +410,8 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
       banjo::renut_gpu::CountUiUpscale(false);
     return false;
   }
-  // 0 bilinear, 1 bicubic, 2 FSR 1 (pgr4-nx, 2026-12-11: its EASU and RCAS pipelines; failing those, bilinear),
+  // 0 bilinear, 1 bicubic, 2 FSR 1 (pgr4-nx, 2026-12-11: its EASU and RCAS pipelines; failing those, bilinear), 5 FSR 1
+  // Lite (EASU alone, straight into the UI target; failing its pipeline, bilinear),
   // 3 nearest (the bilinear pass with the point sampler), 4 the 2D engine's linear blit (deko3d; elsewhere, or with
   // FXAA's texture as the source, the bilinear pass).
   // pgr4-nx (2026-12-11, renut_fxaa_fused): 'fxaa', FXAA folded into the bilinear pass (fxaa_upscale_ps.hlsl), as filter 0.
@@ -426,14 +427,18 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
   if (!ui || source_slot == kInvalidDescriptor)
     return false;
   plume::RenderPipeline *easu = nullptr, *rcas = nullptr;
-  if (filter_key == 2) {
+  // pgr4-nx (2026-12-11, the user: "In the menu give option for FSR Full which is current implementation and FSR Lite
+  // which will lack RCAS"): FSR 1 Lite (filter 5) draws EASU straight into the UI target: no EASU texture, no RCAS pass
+  // (e174: EASU 2.61 ms of FSR 1's 3.92 at 612p to 720p).
+  const bool fsr_lite = filter_key == 5;
+  if (filter_key == 2 || fsr_lite) {
     easu = FsrPipeline(s, ui->format, kFsrEasu);
-    rcas = easu ? FsrPipeline(s, ui->format, kFsrRcas) : nullptr;
+    rcas = easu && !fsr_lite ? FsrPipeline(s, ui->format, kFsrRcas) : nullptr;
     if (rcas && !FsrTexture(s, ui->scale.Size(ui->width), ui->scale.Size(ui->height), ui->format)) {
       RGPU_WARN("[renut] FSR 1's texture could not be made: the bilinear upscale this frame");
       rcas = nullptr;
     }
-    if (!rcas)
+    if (!rcas && !fsr_lite)
       easu = nullptr;
   }
   // banjo-nx (2026-11-24, banjo_renut_ui_scale_handover): the pass writes every pixel of the UI target, so a resolve
@@ -497,7 +502,7 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
     barriers[count++] = plume::RenderTextureBarrier(ui->texture.get(), plume::RenderTextureLayout::COLOR_WRITE);
     ui->layout = plume::RenderTextureLayout::COLOR_WRITE;
   }
-  if (easu && g_pass.fsr_layout != plume::RenderTextureLayout::COLOR_WRITE) {
+  if (rcas && g_pass.fsr_layout != plume::RenderTextureLayout::COLOR_WRITE) {  // (FSR 1 Lite has no EASU texture)
     barriers[count++] = plume::RenderTextureBarrier(g_pass.fsr.get(), plume::RenderTextureLayout::COLOR_WRITE);
     g_pass.fsr_layout = plume::RenderTextureLayout::COLOR_WRITE;
   }
@@ -557,7 +562,7 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
     // framebuffers, the two passes below.
     plume::RenderPipeline *flat = nullptr, *easu_masked = nullptr, *rcas_masked = nullptr;
     // (At an upscale only: fsr_flat_ps.hlsl's RCAS test needs each neighbour's taps among the pixel's 12.)
-    if (banjo::renut_gpu::FsrMaskedOn() && p.fsr_mask && p.fsr_mask_framebuffer && source_width <= width &&
+    if (!fsr_lite && banjo::renut_gpu::FsrMaskedOn() && p.fsr_mask && p.fsr_mask_framebuffer && source_width <= width &&
         source_height <= height) {
       flat = FsrPipeline(s, ui->format, kFsrFlat);
       easu_masked = flat ? FsrPipeline(s, ui->format, kFsrEasuMasked) : nullptr;
@@ -574,7 +579,20 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
       if (!p.fsr_both_framebuffer || !p.fsr_ui_mask_framebuffer)
         rcas_masked = nullptr;
     }
-    if (rcas_masked) {
+    if (fsr_lite) {
+      // FSR 1 Lite: EASU into the UI target, as FSR 1 draws it into its texture.
+      gpu_profile::Mark(s, kEasuLabel);
+      cmd->setFramebuffer(p.framebuffer.get());
+      cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+      cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
+      cmd->setPipeline(easu);
+#if defined(PLUME_DEKO3D)
+      if (IsDeko3D())
+        banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &source_slot, 1);
+#endif
+      cmd->setGraphicsPushConstants(0, &easu_push, 0, sizeof(easu_push));
+      cmd->drawInstanced(3, 1, 0, 0);
+    } else if (rcas_masked) {
       gpu_profile::Mark(s, kFlatLabel);
       if (p.fsr_mask_layout != plume::RenderTextureLayout::DEPTH_WRITE) {
         const plume::RenderTextureBarrier to_depth(p.fsr_mask.get(), plume::RenderTextureLayout::DEPTH_WRITE);

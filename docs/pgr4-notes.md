@@ -428,7 +428,7 @@ tomls with pgr4.toml the play settings; the DKSH cache of the Ryujinx runs, 18.6
 The console's GPU time a frame in handheld mode (renut_gpu_profile's labels, the start line of Tokyo's Time Attack).
 
 - **The menu**: "Handheld anti-aliasing" / "Docked anti-aliasing" (renut_aa_handheld / _docked: Off, SMAA, FXAA) and
-  "Upscale" (banjo_renut_upscale_filter: Nearest 3, Bilinear 0, FSR 1 2). FXAA (render/fxaa.cpp, shaders/host/fxaa.hlsli)
+  "Upscale" (banjo_renut_upscale_filter: Nearest 3, Bilinear 0, FSR Full 2, FSR Lite 5). FXAA (render/fxaa.cpp, shaders/host/fxaa.hlsli)
   is the published FXAA 3.11 console form written here (green as luma; two GatherGreen and an early exit). FSR 1 is
   AMD's (shaders/host/ffx, MIT): EASU into a texture at the display's size, RCAS into the UI target.
 - **uam patch 15, packed half precision** (app/thirdparty/uam/PATCHES.md): GLSL's dk_h2op (HADD2 / HMUL2 / HFMA2 /
@@ -462,8 +462,10 @@ The console's GPU time a frame in handheld mode (renut_gpu_profile's labels, the
   did, and RCAS did not get cheaper where masked. Fewer loads did not pay either (e177; reverted): FXAA and RCAS with
   a 2x2 quad's texels shared through the warp's shuffle (ARB_shader_ballot's readInvocationARB, SHFL; one gather a
   pixel where FXAA had two, three loads where RCAS had five) were slower, FXAA 1.77 -> 2.18 ms and RCAS 1.30 -> 1.66:
-  the shuffles and their moves cost more than the loads they saved. FSR at the same image stays about 3.9 ms; EASU
-  alone is 2.6.
+  the shuffles and their moves cost more than the loads they saved. FSR at the same image stays about 3.9 ms.
+- **FSR Lite** (the user: "In the menu give option for FSR Full which is current implementation and FSR Lite which
+  will lack RCAS"; banjo_renut_upscale_filter 5): EASU alone, drawn straight into the UI target (no EASU texture, no
+  RCAS pass). 612p to 720p: 2.64 ms against FSR Full's 3.92 (e180); a little softer, no sharpening.
 - **MSAA 2x's resolves and clears, each** (e174, sasrt_gpu_diag_profile_vs + _resolve_split; 1x -> 2x, ms a frame):
   the scene's colour (RGBA16F, resolved in two strips 0-480 and 480-720 by the 2D engine) 0.63 drawn at 1x -> 0.91,
   about the bandwidth of reading 14.7 MB and writing 7.4; the depth resolve's draw 0.36 -> 0.80 and its barriers

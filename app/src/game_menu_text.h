@@ -23,7 +23,7 @@ enum MenuText : int {
   // ssasr-nx (2026-11-28, the user: "an option in the games config in game menu to adjust the gamma"):
   // ssasr_brightness
   T_BRIGHTNESS, H_BRIGHTNESS,
-  // pgr4-nx (2026-12-11): each mode's anti-aliasing (Off / SMAA / FXAA) and the upscale (Bilinear / FSR 1)
+  // pgr4-nx (2026-12-11): each mode's anti-aliasing (Off / SMAA / FXAA) and the upscale (Bilinear / FSR Full / FSR Lite)
   T_AA_HANDHELD, T_AA_DOCKED, T_UPSCALE, H_AA_HANDHELD, H_AA_DOCKED, H_UPSCALE,
   kMenuTextCount
 };
@@ -94,7 +94,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Upscaling",
         "Edge smoothing on the 3D image in handheld mode. SMAA: the smoothest. FXAA: cheaper, a little softer. Off: the game's own picture.",
         "Edge smoothing on the 3D image on the TV. SMAA: the smoothest. FXAA: cheaper, a little softer. Off: the game's own picture.",
-        "How the 3D image is scaled to the screen when it is drawn below 720p (handheld) or 1080p (TV). Nearest: the cheapest, blocky. Bilinear: cheap and smooth. FSR 1: AMD's edge-aware upscale and sharpening, sharper, costs more GPU time.",
+        "How the 3D image is scaled to the screen when it is drawn below 720p (handheld) or 1080p (TV). Nearest: the cheapest, blocky. Bilinear: cheap and smooth. FSR Full: AMD's edge-aware upscale and sharpening, the sharpest, costs the most GPU time. FSR Lite: the same upscale without the sharpening, cheaper.",
     },
     {  // French
         "Paramètres", "Succès", "Commandes J%d",
@@ -152,7 +152,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Mise à l'échelle",
         "Lissage des contours de l'image 3D en mode portable. SMAA : le plus lisse. FXAA : moins coûteux, un peu plus doux. Désactivé : l'image d'origine du jeu.",
         "Lissage des contours de l'image 3D sur la TV. SMAA : le plus lisse. FXAA : moins coûteux, un peu plus doux. Désactivé : l'image d'origine du jeu.",
-        "Comment l'image 3D est agrandie à l'écran quand elle est rendue sous 720p (portable) ou 1080p (TV). Plus proche : le moins coûteux, pixelisé. Bilinéaire : peu coûteux et lisse. FSR 1 : l'agrandissement et l'accentuation d'AMD, plus net, coûte plus de temps GPU.",
+        "Comment l'image 3D est agrandie à l'écran quand elle est rendue sous 720p (portable) ou 1080p (TV). Plus proche : le moins coûteux, pixelisé. Bilinéaire : peu coûteux et lisse. FSR Full : l'agrandissement et l'accentuation d'AMD, le plus net, coûte le plus de temps GPU. FSR Lite : le même agrandissement sans l'accentuation, moins coûteux.",
     },
     {  // German
         "Einstellungen", "Erfolge", "Steuerung S%d",
@@ -211,7 +211,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Hochskalierung",
         "Kantenglättung des 3D-Bilds im Handheld-Modus. SMAA: am glattesten. FXAA: günstiger, etwas weicher. Aus: das Originalbild des Spiels.",
         "Kantenglättung des 3D-Bilds am Fernseher. SMAA: am glattesten. FXAA: günstiger, etwas weicher. Aus: das Originalbild des Spiels.",
-        "Wie das 3D-Bild auf den Bildschirm skaliert wird, wenn es unter 720p (Handheld) oder 1080p (TV) gerendert wird. Nächster Nachbar: am günstigsten, pixelig. Bilinear: günstig und weich. FSR 1: AMDs kantenbewusste Hochskalierung mit Schärfung, schärfer, kostet mehr GPU-Zeit.",
+        "Wie das 3D-Bild auf den Bildschirm skaliert wird, wenn es unter 720p (Handheld) oder 1080p (TV) gerendert wird. Nächster Nachbar: am günstigsten, pixelig. Bilinear: günstig und weich. FSR Full: AMDs kantenbewusste Hochskalierung mit Schärfung, am schärfsten, kostet die meiste GPU-Zeit. FSR Lite: dieselbe Hochskalierung ohne Schärfung, günstiger.",
     },
     {  // Italian
         "Impostazioni", "Obiettivi", "Comandi G%d",
@@ -270,7 +270,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Ridimensionamento",
         "Smussatura dei bordi dell'immagine 3D in modalità portatile. SMAA: la più morbida. FXAA: più leggero, un po' più sfocato. Disattivato: l'immagine originale del gioco.",
         "Smussatura dei bordi dell'immagine 3D sulla TV. SMAA: la più morbida. FXAA: più leggero, un po' più sfocato. Disattivato: l'immagine originale del gioco.",
-        "Come l'immagine 3D viene ingrandita sullo schermo quando è disegnata sotto i 720p (portatile) o i 1080p (TV). Più vicino: il più leggero, a blocchi. Bilineare: leggero e morbido. FSR 1: l'ingrandimento con nitidezza di AMD, più nitido, costa più tempo GPU.",
+        "Come l'immagine 3D viene ingrandita sullo schermo quando è disegnata sotto i 720p (portatile) o i 1080p (TV). Più vicino: il più leggero, a blocchi. Bilineare: leggero e morbido. FSR Full: l'ingrandimento con nitidezza di AMD, il più nitido, costa più tempo GPU. FSR Lite: lo stesso ingrandimento senza nitidezza, più leggero.",
     },
     {  // Spanish
         "Ajustes", "Logros", "Controles J%d",
@@ -328,7 +328,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Escalado",
         "Suavizado de bordes de la imagen 3D en modo portátil. SMAA: el más suave. FXAA: más barato, algo más blando. Desactivado: la imagen original del juego.",
         "Suavizado de bordes de la imagen 3D en la TV. SMAA: el más suave. FXAA: más barato, algo más blando. Desactivado: la imagen original del juego.",
-        "Cómo se amplía la imagen 3D a la pantalla cuando se dibuja por debajo de 720p (portátil) o 1080p (TV). Más cercano: el más barato, pixelado. Bilineal: barato y suave. FSR 1: el escalado con nitidez de AMD, más nítido, cuesta más tiempo de GPU.",
+        "Cómo se amplía la imagen 3D a la pantalla cuando se dibuja por debajo de 720p (portátil) o 1080p (TV). Más cercano: el más barato, pixelado. Bilineal: barato y suave. FSR Full: el escalado con nitidez de AMD, el más nítido, cuesta más tiempo de GPU. FSR Lite: el mismo escalado sin la nitidez, más barato.",
     },
     {  // Polish
         "Ustawienia", "Osiągnięcia", "Sterowanie G%d",
@@ -385,7 +385,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Skalowanie",
         "Wygładzanie krawędzi obrazu 3D w trybie przenośnym. SMAA: najgładsze. FXAA: tańsze, nieco bardziej miękkie. Wyłączone: oryginalny obraz gry.",
         "Wygładzanie krawędzi obrazu 3D na telewizorze. SMAA: najgładsze. FXAA: tańsze, nieco bardziej miękkie. Wyłączone: oryginalny obraz gry.",
-        "Jak obraz 3D jest powiększany na ekran, gdy jest rysowany poniżej 720p (przenośny) lub 1080p (TV). Najbliższy sąsiad: najtańsze, kanciaste. Dwuliniowe: tanie i gładkie. FSR 1: skalowanie z wyostrzaniem od AMD, ostrzejsze, kosztuje więcej czasu GPU.",
+        "Jak obraz 3D jest powiększany na ekran, gdy jest rysowany poniżej 720p (przenośny) lub 1080p (TV). Najbliższy sąsiad: najtańsze, kanciaste. Dwuliniowe: tanie i gładkie. FSR Full: skalowanie z wyostrzaniem od AMD, najostrzejsze, kosztuje najwięcej czasu GPU. FSR Lite: to samo skalowanie bez wyostrzania, tańsze.",
     },
     {  // Russian
         "Настройки", "Достижения", "Управление И%d",
@@ -442,7 +442,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Масштабирование",
         "Сглаживание краёв 3D-изображения в портативном режиме. SMAA: самое гладкое. FXAA: дешевле, чуть мягче. Выкл.: исходная картинка игры.",
         "Сглаживание краёв 3D-изображения на телевизоре. SMAA: самое гладкое. FXAA: дешевле, чуть мягче. Выкл.: исходная картинка игры.",
-        "Как 3D-изображение растягивается на экран, когда оно рисуется ниже 720p (портативный) или 1080p (ТВ). Ближайший сосед: самое дешёвое, пиксельное. Билинейное: дешёвое и гладкое. FSR 1: масштабирование с повышением резкости от AMD, чётче, требует больше времени GPU.",
+        "Как 3D-изображение растягивается на экран, когда оно рисуется ниже 720p (портативный) или 1080p (ТВ). Ближайший сосед: самое дешёвое, пиксельное. Билинейное: дешёвое и гладкое. FSR Full: масштабирование с повышением резкости от AMD, самое чёткое, требует больше всего времени GPU. FSR Lite: то же масштабирование без повышения резкости, дешевле.",
     },
     {  // Portuguese
         "Configurações", "Conquistas", "Controles J%d",
@@ -500,7 +500,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "Ampliação",
         "Suavização das arestas da imagem 3D no modo portátil. SMAA: a mais suave. FXAA: mais leve, um pouco mais suave. Desligado: a imagem original do jogo.",
         "Suavização das arestas da imagem 3D na TV. SMAA: a mais suave. FXAA: mais leve, um pouco mais suave. Desligado: a imagem original do jogo.",
-        "Como a imagem 3D é ampliada para o ecrã quando é desenhada abaixo de 720p (portátil) ou 1080p (TV). Mais próximo: a mais leve, pixelizada. Bilinear: leve e suave. FSR 1: a ampliação com nitidez da AMD, mais nítida, custa mais tempo de GPU.",
+        "Como a imagem 3D é ampliada para o ecrã quando é desenhada abaixo de 720p (portátil) ou 1080p (TV). Mais próximo: a mais leve, pixelizada. Bilinear: leve e suave. FSR Full: a ampliação com nitidez da AMD, a mais nítida, custa mais tempo de GPU. FSR Lite: a mesma ampliação sem a nitidez, mais leve.",
     },
     {  // Japanese
         "設定", "実績", "P%d 操作",
@@ -550,7 +550,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "アップスケーリング",
         "携帯モードで3D映像の輪郭を滑らかにします。SMAA：最も滑らか。FXAA：より軽く、やや柔らかい。オフ：ゲーム本来の映像。",
         "TVモードで3D映像の輪郭を滑らかにします。SMAA：最も滑らか。FXAA：より軽く、やや柔らかい。オフ：ゲーム本来の映像。",
-        "3D映像が720p（携帯モード）または1080p（TVモード）未満で描画されるときに画面へ拡大する方法。ニアレストネイバー：最も軽いが、ドットが目立つ。バイリニア：軽く、滑らか。FSR 1：AMDの輪郭を考慮した拡大とシャープ化。よりくっきりしますが、GPU時間を多く使います。",
+        "3D映像が720p（携帯モード）または1080p（TVモード）未満で描画されるときに画面へ拡大する方法。ニアレストネイバー：最も軽いが、ドットが目立つ。バイリニア：軽く、滑らか。FSR Full：AMDの輪郭を考慮した拡大とシャープ化。最もくっきりしますが、GPU時間を最も多く使います。FSR Lite：シャープ化なしの同じ拡大。より軽量です。",
     },
     {  // Korean
         "설정", "도전 과제", "P%d 조작",
@@ -600,7 +600,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "업스케일링",
         "휴대 모드에서 3D 화면의 가장자리를 부드럽게 합니다. SMAA: 가장 부드러움. FXAA: 더 가볍고 조금 더 흐림. 끄기: 게임 본래의 화면.",
         "TV 모드에서 3D 화면의 가장자리를 부드럽게 합니다. SMAA: 가장 부드러움. FXAA: 더 가볍고 조금 더 흐림. 끄기: 게임 본래의 화면.",
-        "3D 화면이 720p(휴대 모드) 또는 1080p(TV 모드)보다 낮게 그려질 때 화면에 맞게 키우는 방법. 최근접 이웃: 가장 가볍지만 각짐. 바이리니어: 가볍고 부드러움. FSR 1: AMD의 가장자리 인식 업스케일과 선명화로 더 선명하며 GPU 시간이 더 듭니다.",
+        "3D 화면이 720p(휴대 모드) 또는 1080p(TV 모드)보다 낮게 그려질 때 화면에 맞게 키우는 방법. 최근접 이웃: 가장 가볍지만 각짐. 바이리니어: 가볍고 부드러움. FSR Full: AMD의 가장자리 인식 업스케일과 선명화로 가장 선명하며 GPU 시간이 가장 많이 듭니다. FSR Lite: 선명화 없이 같은 업스케일로 더 가볍습니다.",
     },
     {  // Chinese (Simplified)
         "设置", "成就", "P%d 操作",
@@ -647,7 +647,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "放大方式",
         "在掌机模式下平滑3D画面的边缘。SMAA：最平滑。FXAA：开销更低，稍软。关闭：游戏原本的画面。",
         "在电视模式下平滑3D画面的边缘。SMAA：最平滑。FXAA：开销更低，稍软。关闭：游戏原本的画面。",
-        "当3D画面以低于720p（掌机）或1080p（电视）的分辨率绘制时放大到屏幕的方式。最近邻：开销最低，有锯齿感。双线性：开销低且平滑。FSR 1：AMD的边缘自适应放大与锐化，更清晰，占用更多GPU时间。",
+        "当3D画面以低于720p（掌机）或1080p（电视）的分辨率绘制时放大到屏幕的方式。最近邻：开销最低，有锯齿感。双线性：开销低且平滑。FSR Full：AMD的边缘自适应放大与锐化，最清晰，占用最多GPU时间。FSR Lite：同样的放大但不锐化，开销更低。",
     },
     {  // Chinese (Traditional)
         "設定", "成就", "P%d 操作",
@@ -694,7 +694,7 @@ inline const char* const kMenuTextTable[kMenuLanguages][kMenuTextCount] = {
         "放大方式",
         "在掌上模式下平滑3D畫面的邊緣。SMAA：最平滑。FXAA：開銷更低，稍軟。關閉：遊戲原本的畫面。",
         "在電視模式下平滑3D畫面的邊緣。SMAA：最平滑。FXAA：開銷更低，稍軟。關閉：遊戲原本的畫面。",
-        "當3D畫面以低於720p（掌上）或1080p（電視）的解析度繪製時放大到螢幕的方式。最近鄰：開銷最低，有鋸齒感。雙線性：開銷低且平滑。FSR 1：AMD的邊緣自適應放大與銳化，更清晰，佔用更多GPU時間。",
+        "當3D畫面以低於720p（掌上）或1080p（電視）的解析度繪製時放大到螢幕的方式。最近鄰：開銷最低，有鋸齒感。雙線性：開銷低且平滑。FSR Full：AMD的邊緣自適應放大與銳化，最清晰，佔用最多GPU時間。FSR Lite：同樣的放大但不銳化，開銷更低。",
     },
 };
 

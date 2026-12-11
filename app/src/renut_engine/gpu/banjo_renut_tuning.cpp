@@ -468,9 +468,10 @@ REXCVAR_DEFINE_INT32(banjo_renut_upscale_filter, 0, "Banjo/Enhancements",
                      "1 = bicubic Catmull-Rom (five bilinear samples a pixel, sharper), 2 = AMD FidelityFX Super "
                      "Resolution 1 (pgr4-nx 2026-12-11: EASU's edge-adaptive upscale, then RCAS's sharpening, "
                      "renut_fsr_sharpness; render/ui_scale.cpp), 3 = nearest (the nearest texel: the cheapest pass, "
-                     "blocky), 4 = the Switch GPU's 2D engine scaling linearly (no shader). The game menu's Upscaling "
-                     "row: 3, 0 or 2")
-    .range(0, 4);
+                     "blocky), 4 = the Switch GPU's 2D engine scaling linearly (no shader), 5 = FSR 1 Lite (pgr4-nx "
+                     "2026-12-11: EASU alone, no RCAS: cheaper, a little softer). The game menu's Upscaling row: 3, 0, "
+                     "2 (FSR Full) or 5 (FSR Lite)")
+    .range(0, 5);
 // pgr4-nx (2026-12-11, the user: "could we also add FSR1 as an upscaling option ... also optimise as much as possible"):
 // RCAS's sharpness in stops (AMD's scale: 0 the sharpest, each stop halves it), with banjo_renut_upscale_filter 2.
 // pgr4-nx (2026-12-11, the user: FXAA at 40-45 % of SMAA's cost, FSR 1 at 40-45 % of its first form's): the thresholds
