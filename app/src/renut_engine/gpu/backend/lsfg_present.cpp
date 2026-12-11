@@ -67,6 +67,18 @@ REXCVAR_DEFINE_INT32(pgr4_lsfg_dump, 0, "PGR4/Diagnostics",
 REXCVAR_DEFINE_INT32(pgr4_lsfg_max_height, 720, "PGR4/Graphics",
                      "The generator works at the output size up to this many lines (docked 1080p: 1280x720, blitted)")
     .range(360, 1080);
+// pgr4-nx (2026-12-11, the user through the base's session: "me and naga want to make sdmc:config/lsfg/ the default
+// folder so you dont need multiple copies for ports / emus", "Tell pgr4 to do the same please"; the base's port 732):
+// the shader cache from <folder>/Cache/Deko3D/{Performance,Quality} first, then from this port's own folder
+// (sdmc:/switch/pgr4-nx/lsfg/Cache/{Performance,Quality}, where it was), so an install with either works. "" = this
+// port's folder only. The Deko3D level (the user and naga, as Cemu-nx lays it out: its Cache/Drako3D holds the Switch 2
+// shaders; the loader cannot tell the two apart, so each has its own folder): sdmc:/config/lsfg/Lossless.dll,
+// sdmc:/config/lsfg/Cache/Deko3D/Performance, sdmc:/config/lsfg/Cache/Deko3D/Quality.
+REXCVAR_DEFINE_STRING(pgr4_lsfg_folder, "sdmc:/config/lsfg", "PGR4/Graphics",
+                      "LSFG's shared folder: its shader cache is read from <folder>/Cache/Deko3D/Performance and "
+                      "<folder>/Cache/Deko3D/Quality first, then from sdmc:/switch/pgr4-nx/lsfg/Cache; \"\" = that one "
+                      "only")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
 
 namespace blur {
 extern std::atomic<bool> g_pgr4_game_menu_open;  // game_menu.cpp: Renut's menu open (LSFG pauses)
@@ -89,9 +101,18 @@ constexpr uint64_t kMemoryBudget = 128ull * 1024 * 1024;  // Cemu-nx's
 constexpr uint8_t kHazardRead = 1, kHazardWritten = 2;
 constexpr uint32_t kSlices = 4, kSliceSize = 256 * 1024;  // command memory: one slice per present, fenced
 
-const char *CacheDirectory(bool performance) {
-  return performance ? "sdmc:/switch/pgr4-nx/lsfg/Cache/Performance"
-                     : "sdmc:/switch/pgr4-nx/lsfg/Cache/Quality";
+// The folders the shader cache is read from, in order: pgr4_lsfg_folder's, then this port's own.
+std::vector<std::string> CacheDirectories(bool performance) {
+  const char *mode = performance ? "/Cache/Performance" : "/Cache/Quality";
+  const char *shared_mode = performance ? "/Cache/Deko3D/Performance" : "/Cache/Deko3D/Quality";
+  std::vector<std::string> dirs;
+  std::string shared = REXCVAR_GET(pgr4_lsfg_folder);
+  while (!shared.empty() && (shared.back() == '/' || shared.back() == '\\'))
+    shared.pop_back();
+  if (!shared.empty())
+    dirs.push_back(shared + shared_mode);
+  dirs.push_back(std::string("sdmc:/switch/pgr4-nx/lsfg") + mode);
+  return dirs;
 }
 
 [[noreturn]] void Fail(const std::string &why) { throw std::runtime_error(why); }
@@ -173,9 +194,23 @@ class FrameGen {
     config_.flow_numerator = 1;
     config_.flow_denominator = flow >= 3 ? 4u : flow >= 2 ? 2u : 1u;
 
-    if (const auto code = ::lsfg::cache::read(CacheDirectory(performance), cache_); !::lsfg::succeeded(code))
-      Fail("shader cache not readable (" + Name(code) + "): prepare it from your own Lossless.dll into "
-           "sdmc:/switch/pgr4-nx/lsfg/Cache (docs/pgr4-notes.md, frame generation)");
+    {
+      std::string tried, used;
+      ::lsfg::ErrorCode last{};
+      for (const std::string &dir : CacheDirectories(performance)) {
+        cache_ = ::lsfg::cache::Loaded{};
+        last = ::lsfg::cache::read(dir, cache_);
+        if (::lsfg::succeeded(last)) {
+          used = dir;
+          break;
+        }
+        tried += (tried.empty() ? "" : ", ") + dir;
+      }
+      if (used.empty())
+        Fail("shader cache not readable (" + Name(last) + "; tried " + tried + "): prepare it from your own "
+             "Lossless.dll into sdmc:/config/lsfg/Cache/Deko3D (docs/pgr4-notes.md, frame generation)");
+      REXLOG_INFO("[lsfg] shader cache from {}", used);
+    }
     if (const auto code = graph::build(config_, cache_.graph); !::lsfg::succeeded(code))
       Fail("no chain for this configuration (" + Name(code) + ")");
     ::lsfg::cache::describe(cache_.header, cache_.graph);

@@ -1,10 +1,11 @@
 // pgr4-nx (2026-12-11, the user: "please add this" (blacklight_reswitch's LSFG frame generation), "my dll is here ..."):
-// the LSFG shader cache from the player's own Lossless.dll (Lossless Scaling), for sdmc:/switch/pgr4-nx/lsfg/Cache. It
+// the LSFG shader cache from the player's own Lossless.dll (Lossless Scaling), for sdmc:/config/lsfg/Cache/Deko3D (the
+// shared folder every port and emulator reads, Cemu-nx's layout; sdmc:/switch/pgr4-nx/lsfg/Cache still works). It
 // runs blacklight_reswitch's preparer (installer/wasm/lsfgprep-bundle.js of https://github.com/lemasterxar5/blacklight_reswitch:
 // lsfg-deko3d + SPIRV-Cross + uam built to WebAssembly, GPL-3.0) as its installer runs it in the browser, but in an empty
 // Node VM context (no require, no process, no file system, no network): this script hands it the DLL's bytes and writes
 // the files it returns. Neither the bundle, the DLL nor the cache belongs in this repository; the cache is the player's.
-//   node tools/lsfg_prepare.mjs <lsfgprep-bundle.js> <Lossless.dll> <OUT>    (then copy OUT to sdmc:/switch/pgr4-nx/lsfg/Cache)
+//   node tools/lsfg_prepare.mjs <lsfgprep-bundle.js> <Lossless.dll> <OUT>    (then copy OUT to sdmc:/config/lsfg/Cache/Deko3D)
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import vm from 'node:vm';

@@ -508,5 +508,12 @@ combination", "make sure you can change the frame cap in increments of 5 from 30
 - **The shader cache** is Lossless Scaling's shaders, from the player's own Lossless.dll: never in this repository,
   never distributed. `tools/lsfg_prepare.mjs` runs blacklight_reswitch's preparer (its installer's
   `lsfgprep-bundle.js`) in an empty Node VM context and writes `Performance/` and `Quality/` (26 shaders each:
-  165 KB and 362 KB; 2 s and 19 s) for `sdmc:/switch/pgr4-nx/lsfg/Cache`. Without the cache LSFG logs
-  "[lsfg] unavailable" and shows the real frames only.
+  165 KB and 362 KB; 2 s and 19 s). Without the cache LSFG logs "[lsfg] unavailable" and shows the real frames only.
+- **Where the cache lives** (the user, through the base's session: "me and naga want to make sdmc:config/lsfg/ the
+  default folder so you dont need multiple copies for ports / emus", "Tell pgr4 to do the same please"; the base's port
+  732): `pgr4_lsfg_folder` (default `sdmc:/config/lsfg`, read at start): the cache is read from
+  `<folder>/Cache/Deko3D/{Performance,Quality}` first (Cemu-nx's layout, the user and naga: its `Cache/Drako3D` holds the
+  Switch 2 shaders, which the loader cannot tell apart; the DLL itself at `sdmc:/config/lsfg/Lossless.dll`), then from
+  `sdmc:/switch/pgr4-nx/lsfg/Cache/{Performance,Quality}` (where it was); the log
+  says "[lsfg] shader cache from ..." for the one read; "" = this port's folder only. The dumps stay in
+  `sdmc:/switch/pgr4-nx/lsfgdump`.
