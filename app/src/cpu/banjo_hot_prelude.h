@@ -28,6 +28,9 @@
 // behind a store barrier, as rex_card_mark_ and renut_pch.h's rex_card_gen_ do. Renut reads a range's groups before
 // its cards (CardGroupsClean): a card zeroed with its group left set read as clean, so a vertex or index copy of that
 // page could be drawn stale after a compare-and-swap wrote it.
+// The groups (rex/system/xmemory.h's rex::memory::rex_card_groups, C linkage: the same object), declared here as
+// renut_pch.h declares them: the PC's shard compiles reach this prelude without that declaration in scope.
+extern "C" unsigned char rex_card_groups[];
 [[gnu::always_inline]] static inline void rex_card_clear_(uint8_t* base, u32 page) {
   u8* const card = (u8*)(base + page);
   *card = 0;

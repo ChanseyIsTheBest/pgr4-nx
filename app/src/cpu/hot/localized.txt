@@ -1,2 +1,22 @@
 # pgr4-nx: the localized native copies (tools/localize_native.py --list; banjo-nx's method, docs/optimising-functions.md).
 # Katamari's list taken out; this game's come from its own profiles.
+# pgr4-nx (2026-12-08): the audio natives of hand.txt that were on the bulk list keep a copy and hook of their own here
+# (hand.txt functions leave the bulk list: localize_native.py's warning).
+8280B878 the mixer's biquad (hand native n_8280B878)
+827E3D10 the mixer's 1 KB gain ramp (hand native n_827E3D10)
+8280DBD8 the XAudio submix upmix and level meter (hand native n_8280DBD8)
+8280C500 the effect stage's block check (hand native n_8280C500)
+# pgr4-nx (2026-12-08): two audio natives of 2026-12-04 that had lost their copies the same way and ran as generated
+# code in the e50 race (sub_82929768 34 samples on XT@8291DA20, sub_8280F230 27 on XT@827FF688).
+82929768 the audio deinterleave with a gain ramp (hand native n_82929768)
+8280F230 the 1 KB block clears of an object's buffer (hand native n_8280F230)
+# pgr4-nx (2026-12-08, round 2): the new audio natives of hand.txt, a copy and hook each (they were on the bulk list).
+8290FFA8 XAudio's reverb (hand native n_8290FFA8)
+82912960 XAudio's ramped channel mix (hand native n_82912960)
+826A4B88 XMemCpy (hand native n_826A4B88)
+82818178 the mixer's int16 to float (hand native n_82818178)
+# pgr4-nx (2026-12-08, round 3): the new audio natives of hand.txt, a copy and hook each (sub_82816A40 and
+# sub_82805FC0 were on the bulk list; sub_828057D0, reached through a virtual call, had no copy).
+82816A40 a stream buffer's 1 KB copies out and 5 KB clear (hand native n_82816A40)
+82805FC0 a voice's play position step (hand native n_82805FC0)
+828057D0 a voice's pitch clamp (hand native n_828057D0)

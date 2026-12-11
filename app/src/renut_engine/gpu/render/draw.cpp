@@ -2466,7 +2466,17 @@ bool PageSerialGroupsOn_slow_() {
 // too, whose next store then costs the writer a barrier. Exact: a write after the group's setting zeroes it (the
 // writer's barrier keeps the card's zero visible before the group's, the setting's keeps the group's 1 before its
 // reads); one before is in the line's cards when they are read.
+#if defined(__SWITCH__)
 extern "C" u8 rex_card_groups[0x4000];
+#else
+// pgr4-nx (2026-12-11, the PC build; as the base's port 655): on Windows the runtime holding rex::memory's groups is a
+// DLL, which the machine copies' card marks (renut_pch.h, banjo_hot_prelude.h) and this file name without an import.
+// The game keeps its own copy, written by those marks and read by nothing: CardGroupsOn is false off the Switch (the
+// runtime's own writers zero the DLL's copy, so a check by these groups could miss their writes).
+extern "C" {
+alignas(64) u8 rex_card_groups[0x4000] = {};
+}
+#endif
 REXCVAR_DEFINE_BOOL(pgr4_card_groups, true, "PGR4/Enhancements",
                     "Renut's renderer: the store cards' checks read a byte for each 64 cards (zeroed by every writer "
                     "after a card) instead of the cards, and read and set a line's cards only when its byte says one "
@@ -2474,7 +2484,11 @@ REXCVAR_DEFINE_BOOL(pgr4_card_groups, true, "PGR4/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 PGR4_SWITCH_HOT(CardGroupsOn, ::banjo::renut_gpu::kDsCardGroups)  // pgr4-nx (2026-12-09, the inlining pass)
 bool CardGroupsOn_slow_() {
+#if defined(__SWITCH__)
   static const bool on = REXCVAR_GET(pgr4_card_groups);
+#else
+  static const bool on = false;  // pgr4-nx (2026-12-11): the PC's groups are the game's own copy (above)
+#endif
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsCardGroups, on && banjo::renut_gpu::g_ab_off_plain != 532);
 }
 constexpr u32 kCardGroupWait = 256;  // intervals (~1.5 s in the race) before a group written again is set again
@@ -5463,6 +5477,7 @@ constexpr std::array<u32, 256> kGroupByteRegisters = [] {
   return t;
 }();
 
+#endif  // PLUME_DEKO3D (pgr4-nx 2026-12-11: RegisterGroups below is every build's: LiteralRunsOf makes it)
 // banjo-nx (2026-10-26, Unleashed-style step 3): per byte of a register word, its two groups (the low nibble the even
 // one) as bits 1 and 0 of a group mask byte read from the top (group k of a word at bit 7 - k).
 constexpr std::array<u8, 256> kNibblePairGroups = [] {
@@ -5498,6 +5513,7 @@ static_assert([] {
   }
   return true;
 }(), "RegisterGroups is UsedGroups");
+#if defined(PLUME_DEKO3D)
 
 // banjo-nx (2026-10-28, GPU block): banjo_renut_diag_push_lines' counts (see the key).
 uint64_t g_diag_push_lines[22] = {};
@@ -29183,6 +29199,8 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           // dkCmdBufResolveImage, through a view of the face) instead of into the staging image and then copied in by
           // the copy engine, which waits for the whole GPU around it. The same texels: the same resolve, and the copy
           // moved them bit for bit.
+          // (deko3d only: plume::Deko3DResolveLayer; the PC keeps the staging image and the copy.)
+#if defined(PLUME_DEKO3D)
           const bool whole_layer =
               MsLayerResolveOn() && IsDeko3DSw() && z == 0 && dest_level == 0 && !dest->extra_levels &&
               rect.left == 0 && rect.top == 0 && host_x == 0 && host_y == 0 &&
@@ -29199,7 +29217,9 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
               RGPU_INFO("[renut] multisampled resolve of {:08X} ({}x{}) into layer {} of {:08X} straight into the layer "
                         "(pgr4_ms_layer_resolve; {} so far)", surface->guest_va, surface->width, surface->height, slice,
                         dest->guest_va, g_ms_layer_resolves);
-          } else if (HostTexture *staging = ResolveStagingLocked(dest)) {
+          } else
+#endif
+          if (HostTexture *staging = ResolveStagingLocked(dest)) {
             TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
             TransitionTextureLocked(staging, plume::RenderTextureLayout::RESOLVE_DEST);
             cmd->resolveTextureRegion(staging->texture.get(), host_x, host_y,

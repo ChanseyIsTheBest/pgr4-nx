@@ -52,3 +52,36 @@
 # functions signed in their images and found in PGR4's; banjo_hand_natives.h, above n_828D8238, says which and why):
 828D8238 exact=r4,r5,r6,r7,r8,r9,r10   # XT@827FF688: the C runtime's small memcpy, 129 console samples [localized_bulk] and inlined in sub_82806450 (147) / sub_826A4B88 (78); removable: a byte swap, bounds check and card per byte / word store -> one copy and one card range (blur-nx's native of the same 42 words, n_82954218)
 828DB5F0 exact=r3   # the XDK C runtime memmove (bangaio-nx's sub_82424250, sa2-nx's sub_827EF8B0); 4 caller samples; dst < src goes to the memcpy native (bangaio-nx's native)
+#
+# pgr4-nx (2026-12-08), the user: "15 hand-written natives for the CPU core that is busiest with audio work". The
+# console race of build e50 (out/console_logs/bench/cmp_e50_b, reports 26-52; out/elf/renut_e50.elf): the game's audio
+# is two guest threads floating over cores 0-2, XT@827FF688 (the software mixer, 74.6 % of a core, 2873 samples) and
+# XT@8291DA20 (XAudio's render thread, 32.7 %, 1694 samples); core 3's audio (the XMA decoder, audio out) is host code.
+# Samples inside the machine copies were named by guest function with the copies' shards compiled again with -g1. Each
+# native is exact (the copy's statements with the measured cost removed; checked on the host against the copy's own
+# statements, app/src/cpu/hot/pgr4_hand_audio.h). Each also has a localized.txt line (a hook and copy of its own).
+# Samples are the function's own (inlined into its callers' copies) of the audio threads' 4567.
+8280B878 exact=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,r1,r3,r8,r9,r10   # e50 race, XT@827FF688, 476 (16.6 % of the thread, 12 % of a core), all in the sample loop: the clamps' fsel tests as integer tests of the double's bits (fcvt, fmov, two compares, cset) on the recurrence's critical path; removable: with the flush mode proven off a float compare is the same test
+827E35D0 exact=r10   # e50 race, XT@827FF688, 61 inside the node copy n_827E5CD0 (2.1 % of the thread), on the reloads after each clear: r4 KB of dcbz128, the block address and number stored to and reloaded from the stack around every clear; removable: one clear and the two stack words once (as n_8280F230)
+827E3D10 exact=f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,r3,r4,r5,r6,r7,r8,r9,r10   # e50 race, XT@827FF688, 18 inside n_827E5CD0: a 1 KB gain ramp storing its eight indices to the stack each pass (std, byte reversal) for fcfid; removable: the indices converted in registers, the doublewords stored once (Blur's sub_822E48F8, blur-nx's native n_822E48F8)
+8280DBD8 exact=f3,f4,r1,r3,r4   # e50 race, XT@8291DA20, 113 (6.7 % of the thread): an XAudio submix effect's four mean-square loops read each accumulator back from guest memory right after storing it and the slot index again each sample, its gain loops the gain each sample; removable: the copy's statements with those reads forwarded from registers (pgr3-nx's level meter sub_8239AA98, the same cost)
+8280C500 exact=f1,r1,r3   # e50 race, XT@827FF688, 13 inside n_827E45A8 (322 in earlier profiles' bulk list): a 1 KB block's finite / |x| <= 100 check; each sample converted, stored as a doubleword to the stack and read back as a halfword (sub_828D8C78), then loaded again; removable: both tests on the single's bits
+828D8C78 exact=r3   # e50 race, XT@8291DA20, 7 inside n_8280E918 (and a member of seven other copies): the C runtime's _finite, a doubleword stored to the stack and its top halfword read back at once; removable: the test on the register's bits, the doubleword still stored
+#
+# pgr4-nx (2026-12-08, round 2 of the audio natives: the user's "another 15", with natives of the other ports reused
+# where they match by code). The same e50 race and its ELF, samples named by guest function with the copies compiled
+# again with -g1 (the main checkout's generated tree of 2026-12-04, which e50 was built from). Code in
+# app/src/cpu/hot/pgr4_hand_reverb.h and pgr4_hand_audio2.h; each also has a localized.txt line.
+8290FFA8 exact=f1,r1,r3,r4,v1,v2,v3,v4   # e50 race, XT@8291DA20, 1045 of the thread's 1694 (61.7 %, 20 % of a core) in the copy and its member 8290FA08: 536 in the late network's per-sample loop and 177 in its second half, each sample reloading every section's write index, output and coefficients from the room and ~65 pointers from the frame and storing them back (byte-reversed, a card test each); removable: the sections' state in registers, a section at a time over the 256 samples, the other stages 4 samples a step (banjo-nx's native of the same XAudio reverb, ported to this build)
+82912960 exact=r3,r4,r5,r6,r7,r8,r9,r10,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # e50 race, XT@8291DA20, 86 inside the router copy n_82912A88 (5.1 % of the thread): 26 on its four vector stores a block, each a guard note and a store-card test; removable: one card range for the destination (banjo-nx's native of the same XAudio routine)
+826A4B88 exact=r1,r3   # e50 race, the audio threads about 45 (inside n_82801120 24, n_82805820 15, n_827EB728 / n_827EC6E0 5) and more in other threads' copies: XMemCpy's 16-byte stores each with a guard note and a store-card test, the unaligned path's byte reversals, its dcbzl loop's counter through the stack; removable: one copy and one card range, the frame words written once
+82818178 exact=r1,r3   # e50 race, XT@827FF688, 30 (its in-place symbol): 9 of the 28 in its 32-sample loop on the eight vector stores, each a guard note and a store-card test, 4 on the unaligned loads' merged-load checks; removable: one pass, one card range (blur-nx's native of the same routine, n_822D92D8)
+#
+# pgr4-nx (2026-12-08, round 3 of the audio natives: the user's "15 more", reusing banjo-nx's XAudio natives where they
+# match). The same e50 race, ELF and method. banjo-nx's XAudio natives were looked up in this build by their routines:
+# its reverb and ramped mix were round 2's; its voice filter, its sample-rate converters and its limiter have no
+# counterpart with samples here (docs/pgr4-notes.md, "The audio natives, round 3"). Three natives with a cost a rewrite
+# removes; code in app/src/cpu/hot/pgr4_hand_audio3.h; each also has a localized.txt line.
+82816A40 exact=r1,r3,r4,r5,r6,r7,r8,r9,r10,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13   # e50 race, XT@827FF688, 31 (its in-place symbol): 22 in its 5 KB clear, the KB address and number stored to and reloaded from the stack beside every pair of DC ZVA, 9 in its 1 KB copies (sub_8280F1C8 / sub_827FF840); removable: the reloads, one clear and one card pass (round 1's sub_827E35D0 cost), the copies as n_827FF840 makes them
+82805FC0 exact=f11,f12,f13,r1,r3,r9,r10   # e50 race, XT@827FF688, 22 (its in-place symbol), 13 in the position step: 6 on the lwz of the stack word its stfiwx has just stored (fctidz), the rest on byte-reversed object loads, stores and card tests; removable: the integer from the register, the stores and cards once (the lock call and the end callbacks declined)
+828057D0 exact=f12,f13   # e50 race, XT@827FF688, 19 in its generated function (no copy until this round's localized.txt line): a voice's pitch clamped by two fsel, each an integer test of the double's bits on the chain from the load to the store; removable: each clamp as one float compare (a single's value: the same truth table)
