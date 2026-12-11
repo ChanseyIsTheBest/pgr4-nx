@@ -39,6 +39,9 @@
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/banjo_renut_capture.h"
+#if defined(PGR4_LSFG)
+#include "renut_engine/gpu/backend/lsfg_present.h"  // pgr4-nx (2026-12-11): frame generation (blacklight_reswitch's)
+#endif
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // banjo-nx: banjo_renut_capture_raw's format check
 #endif
@@ -134,6 +137,9 @@ void ApplyVsync(VideoState &s) {
 }
 
 void RebuildSwapChain(VideoState &s) {
+#if defined(PGR4_LSFG)
+  lsfg_present::Drain();  // pgr4-nx (2026-12-11, blacklight's): the present thread done with this swap chain
+#endif
   // Submit rather than abandon an open list: plume tracks layouts on record.
   if (s.list_open)
     detail::SubmitAndAdvance(s, nullptr, nullptr);
@@ -901,6 +907,84 @@ uint64_t MicrosBetween(std::chrono::steady_clock::time_point a, std::chrono::ste
   return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
 }
 
+#if defined(PGR4_LSFG)
+// pgr4-nx (2026-12-11, the user: "please add this", blacklight_reswitch's LSFG; its present.cpp's form): the picture
+// Renut draws while frame generation is on (the swap chain's size and format), and the stage call that hands it to
+// lsfg_present after the frame's submit. The picture is this present's: the same scan-out (PlanScanOut,
+// RecordPlannedScanOut) and overlays, into this image instead of a swap image.
+struct LsfgTarget {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderFramebuffer> framebuffer;
+  uint32_t width = 0, height = 0;
+  plume::RenderFormat format = plume::RenderFormat::UNKNOWN;
+};
+LsfgTarget g_lsfg_target;
+struct StageLsfgArgs {
+  plume::Deko3DSwapChain *swap_chain;
+  const DkImage *image;
+  plume::RenderCommandFence *fence;
+};
+void StageLsfgCall(const void *a);
+
+void PresentGeneratedLocked(VideoState &s, const PresentImage &image) {
+  banjo::renut_gpu::record::WaitStageCall(g_last_present_call);  // the stage's last present or hand-over made
+  g_last_present_call = 0;
+  const uint32_t out_w = s.swap_chain->getWidth(), out_h = s.swap_chain->getHeight();
+  // The swap images' own format (RGBA8 with ssasr_present_compute, else BGRA8): lsfg_present copies this image into
+  // images of that format.
+  const plume::RenderFormat format = static_cast<const plume::Deko3DTexture *>(s.swap_chain->getTexture(0))->desc.format;
+  LsfgTarget &t = g_lsfg_target;
+  if (!t.texture || t.width != out_w || t.height != out_h || t.format != format) {
+    t.framebuffer.reset();
+    t.texture.reset();
+    plume::RenderTextureDesc desc = plume::RenderTextureDesc::Texture2D(out_w, out_h, 1, format);
+    desc.flags |= plume::RenderTextureFlag::RENDER_TARGET | plume::RenderTextureFlag::NO_COMPRESSION;
+    t.texture = s.device->createTexture(desc);
+    const plume::RenderTexture *attachment = t.texture.get();
+    t.framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(&attachment, 1));
+    t.width = out_w;
+    t.height = out_h;
+    t.format = format;
+  }
+  if (!Video::EnsureCommandListLocked())
+    return;
+  static const uint32_t kProfileLabel = gpu_profile::Label("present and overlays");
+  gpu_profile::Mark(s, kProfileLabel);
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(t.texture.get(), plume::RenderTextureLayout::COLOR_WRITE));
+  cmd->setFramebuffer(t.framebuffer.get());
+  const ScanOutPlan plan = PlanScanOut(s, image, out_w, out_h);
+  const FrameFit &fit = plan.fit;
+  const bool covers = fit.viewport.x <= 0.0f && fit.viewport.y <= 0.0f &&
+                      fit.viewport.x + fit.viewport.width >= float(out_w) &&
+                      fit.viewport.y + fit.viewport.height >= float(out_h);
+  if (!covers)
+    cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+  RecordPlannedScanOut(s, image, plan);
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(out_w), float(out_h)));
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(out_w), int32_t(out_h)));
+  if (s.overlay_hook)
+    s.overlay_hook(cmd, t.framebuffer.get(), out_w, out_h);
+  overlay::DrawLocked(cmd, out_w, out_h);
+  cmd->setFramebuffer(nullptr);
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(t.texture.get(), plume::RenderTextureLayout::COPY_SOURCE));
+  detail::SubmitAndAdvance(s, nullptr, nullptr);
+  const uint32_t submitted = (s.frame + kFramesInFlight - 1) % kFramesInFlight;
+  auto *swap = static_cast<plume::Deko3DSwapChain *>(s.swap_chain.get());
+  const DkImage *dk_image = &static_cast<plume::Deko3DTexture *>(t.texture.get())->image;
+  if (detail::SubmitWasStaged(submitted)) {
+    StageLsfgArgs args{swap, dk_image, s.fences[submitted].get()};
+    g_last_present_call = banjo::renut_gpu::record::StageCall(&StageLsfgCall, &args, sizeof(args));
+    banjo::renut_gpu::record::Hand();
+    g_present_staged = true;
+    return;
+  }
+  lsfg_present::SubmitFrame(swap, *dk_image);
+}
+#endif
+
 // Records the back-buffer pass and presents. Caller holds s.mutex.
 void PresentLocked(VideoState &s, const PresentImage *image) {
   g_present_staged = false;
@@ -921,6 +1005,23 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     return;
   }
 
+#if defined(PGR4_LSFG)
+  // pgr4-nx (2026-12-11, blacklight_reswitch's): with frame generation on, the picture goes into an image of its own and
+  // the present thread (lsfg_present.cpp) shows the generated and the real frame; Renut acquires no swap image. Off (or
+  // the game menu open): the present thread drained first, then the usual present.
+  {
+    const bool has_image = image && image->texture && image->descriptor != kInvalidDescriptor;
+    if (has_image && IsDeko3D() && lsfg_present::Planned(false, s.swap_chain->getTextureCount())) {
+      PresentGeneratedLocked(s, *image);
+      return;
+    }
+    if (lsfg_present::Active()) {
+      banjo::renut_gpu::record::WaitStageCall(g_last_present_call);
+      g_last_present_call = 0;
+      lsfg_present::Drain();
+    }
+  }
+#endif
   plume::RenderCommandSemaphore *acquire = s.acquire_semaphores[s.frame].get();
   uint32_t image_index = 0;
   const bool cpu_acquire = PresentCpuAcquireOn();
@@ -1152,6 +1253,17 @@ void NotePresentFence(plume::RenderCommandFence *fence) {
 #endif
   g_present_count.store(index, std::memory_order_release);
 }
+
+#if defined(PGR4_LSFG)
+// pgr4-nx (2026-12-11, blacklight_reswitch's): on the stage's thread, after its submit of the frame
+// (PresentGeneratedLocked).
+void StageLsfgCall(const void *a) {
+  StageLsfgArgs args;
+  std::memcpy(&args, a, sizeof(args));
+  lsfg_present::SubmitFrame(args.swap_chain, *args.image);
+  NotePresentFence(args.fence);
+}
+#endif
 
 // banjo-nx (2026-11-21, item 5): on the stage's thread, after its submit of the frame.
 void StagePresentCall(const void *a) {

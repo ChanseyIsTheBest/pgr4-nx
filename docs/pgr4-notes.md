@@ -484,3 +484,29 @@ The console's GPU time a frame in handheld mode (renut_gpu_profile's labels, the
   heading) and presses + from the launch until the title (the movies skipped): START RACE in about 105 s instead of
   5 min. renut_diag_bench_cycle takes settings in turn at the GPU profile's reports (aa:, up:, msaa:, fu:, su:), so one
   boot measures several; the first report of each phase is left out (frames in flight).
+
+## Frame generation (LSFG) and the frame cap's steps (2026-12-11)
+
+The user: "please add this" (blacklight_reswitch's LSFG), "this will be another option in the user menu through button
+combination", "make sure you can change the frame cap in increments of 5 from 30 to 60 please in the user menu".
+
+- **Where it comes from**: lsfg-deko3d (PalindromicBreadLoaf, GPL-3.0-or-later; its runtime subset, as
+  blacklight_reswitch carries it from Cemu-nx 1.3.3) in `app/thirdparty/lsfg-deko3d`, and blacklight_reswitch's
+  `lsfg_present.cpp` (after celosia-nx's FrameGen) in `app/src/renut_engine/gpu/backend`, its keys named `pgr4_lsfg_*`
+  and its files under `sdmc:/switch/pgr4-nx/lsfg`. CMake builds both for deko3d (`PGR4_LSFG`). THIRD_PARTY_NOTICES.md
+  credits them.
+- **How it works**: with `pgr4_lsfg_mode` on, the present draws Renut's picture (the same scan-out and overlays) into an
+  image of its own instead of a swap image; the stage (or the render thread) hands it to lsfg_present, which blits it
+  into the generator's history, runs the compute chain, and a present thread with a queue of its own shows the
+  generated frame, then the real one. Modes: 1 = 30 x2 (60 shown), 2 = 25 x2, 3 = 20 x2; 0 off (the default). It
+  runs only when the frame cap is 40 fps or more, or Off (the user: "both conditions must be met"; "Game" is PGR4's
+  own 30, so none), and pauses while the game menu is open (`g_pgr4_game_menu_open`). `pgr4_lsfg_performance`: the light network (true) or
+  the full one.
+- **The menu** (L + R + the menu buttons): "Frame generation (LSFG)" (30 x2 / 25 x2 / 20 x2 / Off) and "LSFG quality"
+  (Performance / Quality), in the twelve languages. The frame cap row: Game, 30, 35, 40, 45, 50, 55, 60, Off
+  (katamari_keys.cpp's limiter paces any rate; 35-55 land on the 60 Hz display's refreshes a little unevenly).
+- **The shader cache** is Lossless Scaling's shaders, from the player's own Lossless.dll: never in this repository,
+  never distributed. `tools/lsfg_prepare.mjs` runs blacklight_reswitch's preparer (its installer's
+  `lsfgprep-bundle.js`) in an empty Node VM context and writes `Performance/` and `Quality/` (26 shaders each:
+  165 KB and 362 KB; 2 s and 19 s) for `sdmc:/switch/pgr4-nx/lsfg/Cache`. Without the cache LSFG logs
+  "[lsfg] unavailable" and shows the real frames only.

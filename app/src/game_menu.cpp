@@ -2,6 +2,7 @@
 #include "game_menu.h"
 
 #include <algorithm>
+#include <atomic>  // pgr4-nx (2026-12-11): g_pgr4_game_menu_open
 #include <cfloat>
 #include <cmath>
 #include <string>
@@ -464,8 +465,15 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     languages.push_back(Q(kMenuLanguageNames[i], kMenuLanguageKeys[i]));
   add(T_LANGUAGE, "language", true, languages, 0, Tr(H_LANGUAGE));
   // pgr3-nx (2026-12-01): "Game" first, the default: the game's own presentation interval (katamari_keys.cpp).
-  add(T_FRAMERATE, "frame_cap", false,
-      {Q("Game", "Game"), Q("30 fps", "30"), Q("60 fps", "60"), Q(Tr(C_OFF), "Off")}, 0, Tr(H_FRAMERATE));
+  // pgr4-nx (2026-12-11, the user: "make sure you can change the frame cap in increments of 5 from 30 to 60 please in
+  // the user menu"): 30 to 60 in steps of 5 (katamari_keys.cpp's limiter paces any rate).
+  {
+    std::vector<Choice> caps{Q("Game", "Game")};
+    for (int fps = 30; fps <= 60; fps += 5)
+      caps.push_back(Q(std::to_string(fps) + " fps", std::to_string(fps)));
+    caps.push_back(Q(Tr(C_OFF), "Off"));
+    add(T_FRAMERATE, "frame_cap", false, std::move(caps), 0, Tr(H_FRAMERATE));
+  }
   add(T_HANDHELD, "banjo_renut_render_height_handheld", false,
       {C("960x540", "540", "540"), C("1024x576", "576", "576"), C("1088x612", "612", "612"),
        C("1152x648", "648", "648"), C("1216x684", "684", "684"), C("1280x720", "720", "720")},
@@ -508,6 +516,15 @@ std::vector<Setting> MakeSettings(const std::string& file) {
         Tr(H_UPSCALE));
   } else {
     add(T_SMAA, "banjo_renut_smaa", false, on_off(), 0, Tr(H_SMAA));
+  }
+  // pgr4-nx (2026-12-11, the user: "please add this" (blacklight_reswitch's LSFG), "this will be another option in the
+  // user menu through button combination"): frame generation (renut_engine/gpu/backend/lsfg_present.cpp; off by
+  // default) and its network, both at once; a build without them keeps no rows.
+  if (rex::cvar::GetFlagInfo("pgr4_lsfg_mode") && rex::cvar::GetFlagInfo("pgr4_lsfg_performance")) {
+    add(T_LSFG, "pgr4_lsfg_mode", false,
+        {C("30 x2", "1", "1"), C("25 x2", "2", "2"), C("20 x2", "3", "3"), C(Tr(C_OFF), "0", "0")}, 3, Tr(H_LSFG));
+    add(T_LSFGQ, "pgr4_lsfg_performance", false,
+        {C(Tr(C_LSFG_PERF), "true", "true"), C(Tr(C_LSFG_QUAL), "false", "false")}, 0, Tr(H_LSFGQ));
   }
   // katamari-nx (2026-11-24, the user: "Make sure 4xmsaa is on by default"): Katamari's default is 4x (its toml and
   // built-in settings), so the menu's reset gives 4x there; the base's default stays off (port 118).
@@ -803,6 +820,10 @@ void GameMenuDialog::Toggle() {
     BeginClose();
 }
 
+// pgr4-nx (2026-12-11, blacklight_reswitch's): the menu open, for frame generation's pause
+// (renut_engine/gpu/backend/lsfg_present.cpp); the overlay always has a frame of its own, so its draws cannot tell.
+std::atomic<bool> g_pgr4_game_menu_open{false};
+
 void GameMenuDialog::Open() {
   // The menu's language: the game's (the language key's choice, "System" the console's), as the game shows it: its own
   // data's language for that one (English when the game lacks it). The rows take it at their first open, and again
@@ -816,6 +837,7 @@ void GameMenuDialog::Open() {
   LoadValues();
   rex::ui::SetGameInputBlocked(true);
   state_ = State::kOpening;
+  g_pgr4_game_menu_open.store(true, std::memory_order_relaxed);
   scroll_to_row_ = true;
   draws_since_open_ = 0;  // port 436
   REXLOG_INFO("game menu: open");
@@ -828,6 +850,7 @@ void GameMenuDialog::BeginClose() {
       Apply(s);
   Save();
   state_ = State::kClosing;
+  g_pgr4_game_menu_open.store(false, std::memory_order_relaxed);
   REXLOG_INFO("game menu: closed");
 }
 
