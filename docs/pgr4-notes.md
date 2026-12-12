@@ -1013,3 +1013,71 @@ the link at JOBS2 (3). Run it over ssh in the background with `-o ServerAliveInt
 28 min there (15:07-15:35) against about 1 h 50 min here; its NRO matches this PC's (135.1 MB; _start at 0, the
 exception entry at 0x79648 in both). Bring an NRO back for a console run from here with `scp
 fastpc:C:/projectgothamracing4/pgr4-nx/app/out/FOLDER/renut.nro <local>`.
+
+**LTO links there need make in PATH** (C:\devkitPro\msys2\usr\bin, at its end; fastpc_build.bat does it): GCC runs an
+-flto=14 link's LTRANS pieces in parallel only through make. Without it the instrumented build's 510 pieces went one by
+one (296 in 68 min); with it, 14 at once. PGO builds there are made at C:\, instrumented and use alike (see "Why it
+lost" above: a profile works only for builds at the path that recorded it).
+
+## BOLT over PGO+LTO: tried, not kept (2026-12-12, the user: "Commit, install, then BOLT")
+
+The base's BOLT port (its docs/bolt-switch.md; the patch for this tree kept in out/pgo_tools/pgr4-bolt-737.patch):
+rearranges the linked program from a recording of branch counts. Built, instrumented and optimised on the fast PC (BOLT
+in its WSL), recorded and compared on the console.
+- **Build:** PGO+LTO with the St Petersburg profile and the BOLT layout (RENUT_SWITCH_BOLT=ON: GCC's hot/cold split
+  off, a code reserve after .text), app/out/switch-bolt-pgo there: 65 min the first time, later relinks ~75 s from the
+  LTO cache.
+- **Functions instrumented:** 1,786 generated game functions (99.99 % of the PGO profile's activity) and the whole
+  renderer and graphics layer (out/pgo_tools/bolt_hot_list.py). -funcs-file-no-regex needs BOLT's own names: a
+  file-private function is NAME/1, so nm's names alone miss the renderer (the first pass left out FastDrawLocked);
+  BOLT's "skipping processing X per user request" lines give them. 5,793 functions, 490,426 counters.
+- **Recording:** one St Petersburg race (10-18 fps while counting), no pair dropped. Optimised: 3,745 functions with a
+  profile, 2,157 laid out again, taken branches -52.7 % by BOLT's count. The NRO that ships, reserve sized: 168 MB.
+- **The console ABBA** (A the installed PGO+LTO build, B BOLT; one whole race each, the same driver; handheld at
+  stock clocks, CPU 1020 MHz, GPU 460.8 MHz, on battery; out/pgo_tools/abba_run.sh, logs in out/pgo_train_1212/cmp):
+  | Run | Draws a frame | Render thread, us a draw (per window: sd) | ms a frame | GPU, ms | fps |
+  |---|---|---|---|---|---|
+  | 1 A | 3,965 | 5.16 (0.44) | 20.4 | 28.3 | 29.4 |
+  | 2 B | 3,877 | 5.64 (0.44) | 21.7 | 27.8 | 29.4 |
+  | 3 B | 3,836 | 5.67 (0.42) | 21.6 | 27.8 | 29.3 |
+  | 4 A | 4,115 | 5.28 (0.42) | 21.5 | 28.9 | 29.2 |
+  BOLT: 8 % slower on the render thread (both B runs above both A runs). Not kept; nothing of it in the tree.
+- **Why it lost (the user: "why was bolt slower could you do a little investigation"): an unfair test, not BOLT.** The
+  sampled profiles (out/pgo_tools/prof_diff.py) showed B's render thread inlined differently, and the control (the BOLT
+  layout build without BOLT) cost 8.81 us a draw: BOLT took it to 5.6. The fast PC's PGO use build had lost the profile
+  of every file-private function: GCC identifies a function that is not public by its source file's path (and line and
+  name), the profile was recorded by a build at D:/, the fast PC compiles at C:/, and -Wno-missing-profile keeps it
+  quiet. With -Wmissing-profile, render/draw.cpp there: 595 functions "not found in profile data", FastDrawLocked
+  among them (public functions, the recompiled game's, kept theirs). So: record and use a profile with builds at the
+  same path (both on the fast PC, or both here), and check a use build's draw.cpp with -Wmissing-profile. (subst D: was
+  no way round it there: D: is a Windows install stick.)
+- **At stock clocks the GPU is the limit here:** ~28 ms a frame in this race against a 33.3 ms frame, the render thread
+  ~21 ms. The afternoon's comparison ran about twice as fast on both (its clocks were not logged): compare per-draw
+  costs only between runs at the same clocks (rex_profile.log, "clocks:").
+
+## The base's latest fixes, and the second PGO round (2026-12-12 evening, the user: "could you please get the latest fixes from the ultimate base")
+
+**Taken** (the base at 4aded479; tools/ult_port_sync.py, then out/pgo_tools/pick_merge.py and resolve_1212.py for the
+conflicts): 717 (the system keyboard froze the game), 718 (no swap chain rebuild for a window notice), 719, 720 (one
+barrier before a scaled resolve's level copies), 721, 722, 724-727 (physical heaps under one lock, task handles, longest
+path match, suspend tokens), 739 (r1 in copies after a second post_codegen run; PGR4's tree had none of it), 740 (FSR /
+upscaler shaders made whichever pass is first), 741 (frame caps 35-55 at their own rate), 742 and 750 (LSFG: the
+limiter holds the real frames; room for 512 compute jobs), 743 (provisional pipelines kept 250 ms), 744 (no heap walk
+every 5 min), 747 and 748 (tools, SDK guards), tools/switch_remote.py refusing unknown button names.
+**Left out:** 732/733 (PGR4's own form already), 737 (BOLT), 745, 746, 751, 752 (options, off), 748's XDK tables.
+**Not looked at yet:** the base's ports 551-662 and 673-708 that are not PGR4's own.
+
+**Tests:** fnv_v11_ports, rexglue_014_ports, localize_tailcall_r1 and peer_round_1212 pass (trimmed to what is here).
+Built for the Switch only (plain, instrumented, use); **no PC build of it yet**.
+
+**The second PGO round, whole on the fast PC** (instrumented switch-pgo-genC, use switch-pgo-useC, both at C:\, so
+the profile keeps the private functions: render/draw.cpp with -Wmissing-profile, 0 not found): one St Petersburg race
+(Arcade event 1, 4 laps). pgo-inplace/ is now this profile (the D:\ one of the morning in git 84538d0d and
+out/pgo_tools/pgo-inplace_1212_D). With make in PATH the use build took 21 min, all in.
+
+**On the console** (23:13-23:32, charging: CPU 2397 MHz, GPU 1228.8 MHz): the new build against the morning's, one race
+each, 10.34 ms a frame at 3,663 draws against 10.50 at 4,070; at the same draws +0.07 ms (+-0.19) on the render thread,
+-0.23 ms (+-0.18) on the GPU: the same speed. frame_cap = "40": 40.0 fps in the race. Installed (pgr4-nx.nro; the
+morning's is pgr4-nx_pgolto_stpete_1212_1351.nro.bak). LSFG's fix is not tested on the console.
+**XMA decoder:** off core 3 (banjo_system_core_xma = false) took the app's share of core 3 from 31 to 14 %, but the
+frame rate from 29.2-29.5 to 28.5 and left 2 audio requests without data in a race: put back at the user's word.
