@@ -879,3 +879,137 @@ compared calls of those reached, and any difference in them.
 - Copies the guard switched off: 12-05's four and sub_822FDFE0, all one kind (byte +12 of a 64-byte write, 0x7f
   against 0xff: a NaN's sign), none holding a hand native; stores-before-the-stop differences only in sub_82301F90 and
   sub_822E9C08 (as on 12-05, the same kind).
+
+## The base's codegen batch, and a console-trained PGO+LTO build (2026-12-12, the user: "can you train on console so we can get a PGO+LTO build", then "yeah please port in the codegen improvements")
+
+**What came over** (base commits 45db253fb, b9d65089e and d1a47406d, from the base's hand-over note for pgr4; pgr4 had
+the base's ports 1-550 only):
+- The game-code ideas of ports 663-669 and 709 (the card mark inline; ideas 98, 142 and 127 off), port 670 (a plain
+  dcbz clears its whole 128-byte line), and the pipeline ports 671, 672, 683, 687 (renut_pack.h's NEON 2-10-10-10
+  pack), 690/691 (the function table's relocation and the module link: nothing to do here), 692 (the module passes
+  after codegen) and 701 (the PGO dump thread a libnx thread).
+- tools/localize_native.py, tools/store_cards.py, banjo_hot_common.h and banjo_hot_prelude.h as the base's (pgr4 had
+  not changed them, or the base's hold pgr4's changes), and the new banjo_hot_card_runs.h and tools/gen_card_runs.py.
+- Kept as pgr4's own: the data lists (hot_edges, hot_functions, indirect_promotions, localized, localized_bulk;
+  indirect_no_cache.txt an empty header, not Katamari's), tools/switch/pin_plan.py and the PGR4_PIN_HOT_CODE block.
+- Left out: ports 673-682, 684-686, 689 and 693-708 (the render thread, deko3d, display sync, threading and kernel
+  files; 704-708 are pgr4's own hand-off 4 under the base's names, which would have made second copies), and port
+  688's branch thunks and linker script.
+- New options in app/CMakeLists.txt, as the base sets them: RENUT_SNAN_PASS, RENUT_LOOKUP_BASE_RELATIVE,
+  RENUT_GOT_FREE_GLOBALS, RENUT_DISPATCH_CHECK_ROUNDED, RENUT_CARD_RANGE_ONE_COMPARE, RENUT_CARD_GROUP_INDEXED,
+  RENUT_GEN_CARD_RUNS, RENUT_CARD_RUN_COMPARE, RENUT_HAND_CARD_RUNS, RENUT_GUEST_CAS_FIXED, RENUT_GUEST_FENCES_FIXED,
+  RENUT_FLOAT_BE_REG_FORM, RENUT_SINGLE_STORES_VECTOR, RENUT_DOUBLE_STORES_VECTOR, RENUT_HOT_ROOT_INLINE and
+  RENUT_HOT_COPIES_TEXT_HOT on; RENUT_CARD_MARK_OUTLINE off.
+
+**New for PGR4 in it:** tools/inline_memcalls.py finds the C runtime's memcpy and memset by their first 14
+instructions (the base's game-code idea 59). PGR4's are 828D7DB0 and 828D8CA0 (the hand natives' word copy and byte
+fill), which the old defaults (N&B's addresses) missed: 618 of 1206 memcpy calls and 211 of 507 memset calls have a
+constant size of 1-256 bytes and are now inline in the generated functions.
+
+**Tests:** the batch's tool tests pass but for two parts that check Katamari's data: switch_hot_bulk_pgo_test (no PGO
+rows in the bulk list) and localize_batch1_test's ideas 110 and 115 (Katamari's D3DResource_Release sub_824DB5C8 and
+KickOff_hook sub_824E0298).
+
+**PC checks** (a fresh codegen, "132 written"; -j 2; 0 errors):
+- out/pc_runs/guardsync2: 12-11's guard keys and input script, 480 s, the same St Petersburg race. 6019 copies
+  reached, 8.13 M calls compared; 34 of the 41 natives compared with no difference in any copy holding them.
+- The guard switched off five copies that hold the byte fill 828D8CA0 (sub_8231BCA8, sub_8252C678, sub_827D69E0,
+  sub_8280E3D0, sub_8288BA58), each for r6 alone. Their originals now inline a constant-size memset (48, 60, 52, 256
+  and 216 bytes), and that form leaves r4-r6 as they were: volatile registers that no caller reads. The copies' hand
+  native sets r6 past the last word, as the routine itself does. Not a wrong result. The guard compares r6 because the
+  copy writes it (for the base: idea 59's inline forms leave the routines' volatile registers; a copy calling a hand
+  native of the same routine is flagged).
+- The int16-to-float 82818178: 55,998 calls compared on 12-11 in its own copy; now its callers' copies
+  (sub_82806450, sub_828387A8) take it in, and the guard compares neither (each makes a call it cannot repeat). The
+  native's code is as on 12-11.
+- sub_822FDFE0: a NaN's sign (0x7f against 0xff), as on 12-11.
+- The first run (out/pc_runs/guardsync) gave the script's file name for `--input_script`, which takes the script
+  itself: attract mode only.
+- out/pc_runs/poisonsync (`banjo_hot_poison_dead = true`, the guard at 1 call in 1048576): the picture right through
+  laps 2-4 of the race, no crash, no NaN; only the same r6 lines.
+
+**The instrumented build crashed on the console, and why (an SDK bug, fixed here).** The first instrumented PGO+LTO
+NRO (221 MB) closed while loading, twice: an unhandled guest read in sub_826A4F50 (the game's large memcpy under its
+XMemCpy, sub_826A5000), at a different address each time. The plain synced NRO (135 MB) and a PGO-use + LTO NRO of the
+synced code with the 12-06 profile (145 MB) ran the menus and a Tokyo race without it. The faulting load added the
+copy's source (the context's r4 + 0x2B0) to w16, and in both runs w16 was the NRO's base + 0xA2D8174: the address of
+`__libnx_exception_entry`. crt0 jumps to that entry with a plain `b` (128 MB of range); at 163 MB into the instrumented
+binary the linker put a veneer in between (`adrp x16 / add x16 / br x16`), so every exception arrived with x16
+already overwritten, the dump kept that value and the resume (resume_ctx.h) gave it back. A handled fault (the copy's
+dcbz128 on a watched physical page) therefore returned to the copy with x16 wrong; GCC had kept the offset 0x30 in
+x16 across it. The plain build's entry is at 38 MB and the PGO-use build's at 100 MB: no veneer, but the latter is
+close. Fix (sdk/src/core/exception_handler_switch.cpp): the entry's assembly in section
+.text.unlikely.rex_exception_entry, a group libnx's switch.ld and tools/switch/pgr4_switch.ld put right after crt0
+(main, in .text.startup just behind it, sits at 10-33 MB in these builds), and svcReturnFromException as an inline
+`svc 0x28` (a `bl` to it could need a veneer of its own). Not .crt0 itself, tried first: crt0 comes from libnx.a, after
+the game's objects, so a .crt0 of ours went in front of it (_start at 0x374, the entry at 0: an NRO that would not
+start; caught with nm before the console). Check a build with `nm -n renut`: _start at 0, no
+`____libnx_exception_entry_veneer`. The plain build with it (entry at 0.5 MB) ran the menus and the St Petersburg race on
+the console. For the base: every port's SDK has this entry.
+
+**Training (12-12, the user: "Make sure to train on the track that has the high draw count 4000+").** Not Tokyo Time
+Attack this time (alone on the track: 2,300-3,400 draws a frame) but the St Petersburg street race (Palace Square,
+with opponents and crowds: ~3,700-4,100 draws a frame on the console). Route, mapped on the console and scripted in
+out/pgo_tools/nav_stpete.py (nav_fast.py's launch and driver steps first): Single Player, Arcade Mode, chapter 1
+"Catch Me If You Can", Event 1 (Street Race, St Petersburg, 4 laps), the default Ford Sierra Cosworth RS500, Steel; the
+race starts by itself. tools/pgr4_drive_minimap.py laps it (the Sierra, 4th of 8). One session: launch, menus, the whole
+race (300 s of driving, 4 laps), HOME: banjo_pgo_1.stream, 19.5 MB, merged alone (tools/pgo_merge.py ... pgo-inplace
+--gen-build): 564 .gcda files. The 12-06 profile is kept in out/pgo_tools/pgo-inplace_1206.
+
+**A profile change needs a new build folder (or a clean one).** ninja does not see the .gcda files as inputs: the
+use folder built at 09:33 with the 12-06 profile went straight to its link after the merge, with every object still
+compiled against the old profile. Stopped; the use build of the new profile is in app/out/switch-pgo-use2.
+
+**St Petersburg on the console, per-draw cost** (out/pgo_tools/race_metrics.py: the 10 s windows with 3,000+ draws a
+frame; render-thread busy time over the windows' draws):
+| Build | Draws a frame | Render thread, ms a frame | us a draw | GPU, ms a frame |
+|---|---|---|---|---|
+| the user's NRO (12-06 PGO+LTO, before the sync) | 3,675 | 12.66 | 3.445 | 12.44 |
+| plain, synced, with the entry fix (12-12 11:07) | 4,027 | 14.81 | 3.677 | 13.24 |
+| instrumented (training) | 3,735 | 29.11 | 7.794 | 13.47 |
+
+**The PGO+LTO build (12-12 13:51).** app/out/switch-pgo-use2/renut.nro (142.9 MB; a copy in
+out/pgo_tools/renut_pgolto_stpete_1212_1351.nro): the synced code, the exception-entry fix, BANJO_PGO=use with the St
+Petersburg profile, full LTO (14 LTRANS jobs; the link 30 min), in place, no guard forms, the hot-code pin off (as
+the instrumented build it was trained with). No coverage-mismatch line in its log; nm: _start at 0, the exception
+entry at 0.5 MB, no veneer. Not yet run on the console: the user moved the work to another computer first. Its check
+there: out/pgo_tools/nav_stpete.py, tools/pgr4_drive_minimap.py for the race, then out/pgo_tools/race_metrics.py
+against the plain synced NRO (out/pgo_tools/renut_plainfix_1212_1107.nro) and the user's 12-06 NRO, as in the table
+above. (Run the same day after all: below.)
+
+**The comparison (12-12 16:38-17:02, the user: "Go ahead").** out/pgo_tools/cmp_run.sh, one run each on the console,
+the same script and driver: nav_stpete.py to the St Petersburg grid, 240 s of tools/pgr4_drive_minimap.py (the whole
+race; every run finished 4th), HOME, closed; race_metrics.py over the 10 s windows with 3,000+ draws a frame. Logs in
+out/pgo_train_1212/cmp.
+| Build | Windows | Draws a frame | Render thread, ms a frame | us a draw (per window: mean, sd) | GPU, ms | fps |
+|---|---|---|---|---|---|---|
+| the user's (12-06 PGO+LTO, before the sync) | 20 | 3,707 | 15.03 | 4.056 (4.08, 0.27) | 12.92 | 30.0 |
+| plain, synced, entry fix (12-12 11:07) | 18 | 3,795 | 15.17 | 3.996 (4.02, 0.24) | 12.73 | 30.0 |
+| **PGO+LTO, St Petersburg profile (12-12 13:51)** | 19 | 3,737 | **10.23** | **2.738 (2.76, 0.21)** | 12.99 | 30.0 |
+The new build's render thread: -32 % a draw against the user's build, -31 % against the plain synced one; its slowest
+window (3.23) beat the fastest of either (3.49, 3.52). The plain synced build, without PGO or LTO, now costs what the
+12-06 PGO+LTO build did. The earlier table's rows came from shorter drives with menu windows in them: use this one.
+
+## Building on the fast PC (2026-12-12, the user: "push the sources to the fast PC over SSH and build there this please")
+
+`ssh fastpc` (alias in ~/.ssh/config; the remote shell is cmd.exe; no D: drive there, the project at
+C:\projectgothamracing4\pgr4-nx; devkitPro, Python 3.14, VS Build Tools 18 installed). Pushes go one at a time over
+the Wi-Fi and builds are announced to the other sessions ("fastpc push start/done", "fastpc build start/done"); two LTO
+links at once do not fit its 31 GB.
+
+**What the Switch build needs there** (first time, 12-12; ~2 GB pushed in 6 min):
+1. The sources: `tar -C /d -cf - --exclude=projectgothamracing4/pgr4-nx/app/out --exclude=projectgothamracing4/pgr4-nx/out
+   projectgothamracing4/pgr4-nx | ssh fastpc "tar -xf - -C C:/"` (make C:\projectgothamracing4 first: its tar does not
+   create a missing top folder). The .git comes along.
+2. Inputs the configure reads from the excluded folders: out/deko3d_tools, out/glslang, out/renut_shader_dump (58 MB),
+   app/out/renut_switch and app/out/renut_switch_release (7 MB, from a PC build: tools/renut_switch_shader_cache.py).
+3. Their deko3d_glsl_switch.cpp and shader_cache_switch.cpp embed `.incbin "D:/projectgothamracing4/..."`: send copies
+   with D:/ rewritten to C:/ (both folders), or the compile fails with "file not found: D:/...".
+
+**Build:** C:\projectgothamracing4\fastpc_tools\fastpc_build.bat FOLDER [JOBS1] [JOBS2] (copy in
+out/pgo_tools/fastpc_build.bat; CMAKE_EXTRA for PGO/LTO options; the log beside it): configure (every time: a failed
+configure leaves a cache behind), every object but the hot shards at JOBS1 (14), then the hot shards (7-9 GB each) and
+the link at JOBS2 (3). Run it over ssh in the background with `-o ServerAliveInterval=30`. The plain Switch build took
+28 min there (15:07-15:35) against about 1 h 50 min here; its NRO matches this PC's (135.1 MB; _start at 0, the
+exception entry at 0x79648 in both). Bring an NRO back for a console run from here with `scp
+fastpc:C:/projectgothamracing4/pgr4-nx/app/out/FOLDER/renut.nro <local>`.
