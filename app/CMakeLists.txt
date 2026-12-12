@@ -134,6 +134,15 @@ endif()
 # conversions not rare: 80 a second) and #42 (4 % of vector max/min lanes differ) out of the set; BLUR_NX_ONLY names
 # switches to use alone (a ;-list, for a bisect; #2 and #42 only this way), BLUR_NX_SKIP leaves some out. Every
 # generated file, the copies and the SDK change with them: retrain the PGO profile.
+# renut-ultimate (2026-12-09, game-code idea 83; docs/game-code-ideas.md): #1 alone ON by default, as the user's rule has
+# what is closer to the Xbox 360 (2026-11-30): the Xenon's lfs / stfs pair keeps a signalling NaN's bits, which
+# QuietSingleBits (rex/ppc/diet_ops.h) set the quiet bit of. With it the function is the identity: no compare and
+# select at the 14,472 float copies of this tree, and GCC copies the word as it is. The forms self-check expects the
+# switch's form (port 184). RENUT_SNAN_PASS=OFF: quieted, as before (BLUR_NEAR_EXACT still turns it on with the rest).
+option(RENUT_SNAN_PASS "Float copies keep a signalling NaN's bits, as the Xenon does (closer to the 360)" ON)
+if(RENUT_SNAN_PASS)
+    add_compile_definitions(REX_NX_SNAN_PASS)
+endif()
 option(BLUR_NEAR_EXACT "blur-nx's near-exact compile-time switches (not bit-exact in rare cases)" OFF)
 set(BLUR_NX_ONLY "" CACHE STRING "With BLUR_NEAR_EXACT: only these switches (a ;-list, for a bisect; empty: all)")
 set(BLUR_NX_SKIP "" CACHE STRING "With BLUR_NEAR_EXACT: every switch but these (a ;-list)")
@@ -144,7 +153,9 @@ endif()
 if(BLUR_NEAR_EXACT)
     foreach(_s ${_blur_nx_switches})
         if((BLUR_NX_ONLY STREQUAL "" OR _s IN_LIST BLUR_NX_ONLY) AND NOT _s IN_LIST BLUR_NX_SKIP)
-            add_compile_definitions(${_s})
+            if(NOT (_s STREQUAL "REX_NX_SNAN_PASS" AND RENUT_SNAN_PASS))  # game-code idea 83: already on
+                add_compile_definitions(${_s})
+            endif()
             message(STATUS "near-exact: ${_s}")
         endif()
     endforeach()
@@ -155,6 +166,92 @@ endif()
 option(BLUR_CARD_VIEWS_ONLY "The generated tree's store cards only for Renut's views, written only when set (exact)" ON)
 if(BLUR_CARD_VIEWS_ONLY)
     add_compile_definitions(REX_CARD_VIEWS_ONLY)
+endif()
+# renut-ultimate (2026-12-09, game-code batch 1; docs/game-code-ideas.md). Each is exact; OFF gives the form before.
+#   - RENUT_LOOKUP_BASE_RELATIVE (idea 5): the indirect-call dispatch table read at base + constant + 2 * target (the
+#     code generator's _indirect_call.inja): one instruction fewer at every indirect call. OFF: REX_LOOKUP_FUNC_PLAIN.
+option(RENUT_LOOKUP_BASE_RELATIVE "Indirect calls: the dispatch table read base-relative (exact)" ON)
+if(NOT RENUT_LOOKUP_BASE_RELATIVE)
+    add_compile_definitions(REX_LOOKUP_FUNC_PLAIN)
+endif()
+#   - RENUT_GOT_FREE_GLOBALS (idea 18): the globals the game code reads on its hot paths (the card groups, the guest
+#     compare-and-swap's flags, the site caches' dirty flag, the A/B word, the hand natives' states) declared hidden on
+#     the Switch, so their address is adrp + add, not a load from the GOT (cpu/banjo_hot_common.h, the post-codegen
+#     steps' declarations in renut_pch.h). OFF: REX_GLOBALS_VIA_GOT.
+option(RENUT_GOT_FREE_GLOBALS "Game code: hot globals reached without the GOT on the Switch (exact)" ON)
+if(NOT RENUT_GOT_FREE_GLOBALS)
+    add_compile_definitions(REX_GLOBALS_VIA_GOT)
+endif()
+#   - RENUT_DISPATCH_CHECK_ROUNDED (idea 56): an indirect call's range check against the checked size rounded up to 4 KB
+#     (one compare with an encodable immediate; the runtime's table covers it, its tail null). OFF: the exact range
+#     (REX_DISPATCH_CHECK_EXACT).
+#   - RENUT_CARD_RANGE_ONE_COMPARE (idea 55): "no run" is page 0 and a card mark's page test drops the first range's
+#     upper bound (pages are 20 bits): two instructions fewer per mark, the same pages. OFF: REX_CARD_RANGE_PLAIN.
+option(RENUT_CARD_RANGE_ONE_COMPARE "Card marks: the page test with one bound fewer (exact)" ON)
+if(NOT RENUT_CARD_RANGE_ONE_COMPARE)
+    add_compile_definitions(REX_CARD_RANGE_PLAIN)
+endif()
+#   - RENUT_CARD_GROUP_INDEXED (idea 65): a card group's byte stored through the groups' base and index, the card's
+#     zero ordered by a volatile store, not an "m" operand: two adds fewer per mark. OFF: REX_CARD_GROUP_PLAIN_ASM.
+option(RENUT_CARD_GROUP_INDEXED "Card marks: the group store with a register index (exact)" ON)
+if(NOT RENUT_CARD_GROUP_INDEXED)
+    add_compile_definitions(REX_CARD_GROUP_PLAIN_ASM)
+endif()
+#   - RENUT_GEN_CARD_RUNS (idea 16): the generated functions without a copy mark their store cards by runs (a compare
+#     per store, the mark when the page changes and before each return, call and fence: tools/gen_card_runs.py).
+#     OFF: RENUT_GEN_CARD_RUNS_OFF (a mark at every store, as before).
+option(RENUT_GEN_CARD_RUNS "Generated tree: store-card runs (exact)" ON)
+if(NOT RENUT_GEN_CARD_RUNS)
+    add_compile_definitions(RENUT_GEN_CARD_RUNS_OFF)
+endif()
+#   - RENUT_CARD_MARK_OUTLINE (idea 70): the copies' card mark called out of line and cold, a flush with no run pending
+#     one test (REX_CARD_MARK_COLD). Port 709 (2026-12-11): OFF, the whole mark inline at each run change and flush as
+#     before the batch: on the console the cold call ran at nearly every flush (1.2 % of the main thread in the call
+#     alone), and with it inline the threads that run game code took 2-3 % less a frame. (The option was
+#     RENUT_CARD_MARK_COLD, ON; renamed so that build folders configured before take the new default.)
+option(RENUT_CARD_MARK_OUTLINE "Copies: the card mark out of line and cold, an empty flush one test (exact)" OFF)
+if(RENUT_CARD_MARK_OUTLINE)
+    add_compile_definitions(REX_CARD_MARK_COLD)
+endif()
+#   - RENUT_GUEST_CAS_FIXED (idea 78) / RENUT_GUEST_FENCES_FIXED (idea 79): the guest compare-and-swap's relaxed form
+#     and the guest fences' split forms (the keys' defaults) without their run-time tests. OFF:
+#     REX_GUEST_CAS_RUNTIME_SWITCH / REX_GUEST_FENCES_RUNTIME_SWITCH (the keys blur_guest_cas_relaxed and
+#     blur_guest_fences_split act again).
+option(RENUT_GUEST_CAS_FIXED "Guest compare-and-swap: the relaxed form fixed (no run-time test)" ON)
+if(NOT RENUT_GUEST_CAS_FIXED)
+    add_compile_definitions(REX_GUEST_CAS_RUNTIME_SWITCH)
+endif()
+option(RENUT_GUEST_FENCES_FIXED "Guest fences: the split forms fixed (no run-time test)" ON)
+if(NOT RENUT_GUEST_FENCES_FIXED)
+    add_compile_definitions(REX_GUEST_FENCES_RUNTIME_SWITCH)
+endif()
+#   - RENUT_DOUBLE_STORES_VECTOR (idea 86): a stfd's double stored from the vector unit (rev64, str d; tools/double_stores.py).
+#     OFF: REX_DOUBLE_STORES_INTEGER (fmov to an integer register, rev, str, as before).
+#   - RENUT_FLOAT_BE_REG_FORM (idea 87): rex::ppc::FloatToBigEndian swaps the register the value is in (no zeroing
+#     move first). OFF: REX_FLOAT_BE_LANE_FORM (the lane form).
+option(RENUT_FLOAT_BE_REG_FORM "Single stores swapped in their own register (exact: the same bytes)" ON)
+if(NOT RENUT_FLOAT_BE_REG_FORM)
+    add_compile_definitions(REX_FLOAT_BE_LANE_FORM)
+endif()
+#   - RENUT_SINGLE_STORES_VECTOR (idea 88): a plain conversion's single stored from the vector unit
+#     (tools/single_stores.py). OFF: REX_SINGLE_STORES_INTEGER (fmov to an integer register, rev, str).
+option(RENUT_SINGLE_STORES_VECTOR "Single stores from the vector unit (exact: the same bytes)" ON)
+if(NOT RENUT_SINGLE_STORES_VECTOR)
+    add_compile_definitions(REX_SINGLE_STORES_INTEGER)
+endif()
+option(RENUT_DOUBLE_STORES_VECTOR "Double stores from the vector unit (exact: the same bytes)" ON)
+if(NOT RENUT_DOUBLE_STORES_VECTOR)
+    add_compile_definitions(REX_DOUBLE_STORES_INTEGER)
+endif()
+option(RENUT_DISPATCH_CHECK_ROUNDED "Indirect calls: the range check as one encodable compare (exact)" ON)
+if(NOT RENUT_DISPATCH_CHECK_ROUNDED)
+    add_compile_definitions(REX_DISPATCH_CHECK_EXACT)
+endif()
+#   - RENUT_CARD_RUN_COMPARE (idea 10): a card run's test at each store as one compare with the page shift folded in and
+#     the page change out of line (cpu/banjo_hot_card_runs.h). OFF: REX_CARD_RUN_PLAIN_COMPARE.
+option(RENUT_CARD_RUN_COMPARE "Store cards: a run's test at each store as one shifted compare (exact)" ON)
+if(NOT RENUT_CARD_RUN_COMPARE)
+    add_compile_definitions(REX_CARD_RUN_PLAIN_COMPARE)
 endif()
 include(generated/rexglue.cmake)
 # Port 158 (from fnxf_xiii, its note of 2026-10-26): the function registration (generated/renut_register.cpp, one
@@ -519,6 +616,24 @@ if(SASRT_HOT_CARD_RUNS)
     foreach(_shard RANGE 0 ${_banjo_hot_last_shard})
         set_property(SOURCE src/cpu/banjo_hot_shard_${_shard}.cpp APPEND PROPERTY COMPILE_DEFINITIONS SASRT_HOT_CARD_RUNS)
     endforeach()
+endif()
+# renut-ultimate (2026-12-09, game-code idea 4): the hand-picked copies (cpu/banjo_hot_guest.cpp, hot/localized.txt)
+# mark their store cards per run too, as the bulk shards do (cpu/banjo_hot_card_runs.h). They were written with the
+# runs (REX_CARD_RUN_DECL, a flush before calls, fences and returns) but marked at every store. OFF: as before.
+option(RENUT_HAND_CARD_RUNS "The hand-picked copies: store cards marked per run of stores to a page" ON)
+if(SASRT_HOT_CARD_RUNS AND RENUT_HAND_CARD_RUNS)
+    set_property(SOURCE src/cpu/banjo_hot_guest.cpp APPEND PROPERTY COMPILE_DEFINITIONS RENUT_HAND_CARD_RUNS)
+endif()
+# renut-ultimate (2026-12-09, game-code ideas 20 and 60; cpu/banjo_hot_guest.h): in place, a copy's root function always
+# inline into the generated function's symbol (no stub branch to an IPA-SRA clone), and every copy in .text.hot (the
+# copies together, not among the cold generated code). OFF: as before.
+option(RENUT_HOT_ROOT_INLINE "In-place copies: the root inline into the generated symbol (no stub branch)" ON)
+if(NOT RENUT_HOT_ROOT_INLINE)
+    target_compile_definitions(renut PRIVATE RENUT_HOT_ROOT_STUB)
+endif()
+option(RENUT_HOT_COPIES_TEXT_HOT "In-place copies: placed together in .text.hot" ON)
+if(NOT RENUT_HOT_COPIES_TEXT_HOT)
+    target_compile_definitions(renut PRIVATE RENUT_HOT_COPIES_PLAIN_SECTION)
 endif()
 # Port 438 (2026-11-30; Theft4-NX's merged unaligned vector loads, its U31 c2a5bf5 and U32 3a08f6a): an lvlx / lvrx /
 # vor triple of the copies' running form as one 16-byte load when its two addresses are 16 apart at run time, both
