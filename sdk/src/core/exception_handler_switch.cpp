@@ -156,8 +156,18 @@ static_assert(REX_EXC_SLOTS == 8, "the assembly compares against 8 by hand");
  * The rest is libnx's: bail out if a debugger is attached (unless __nx_exception_ignoredebug), copy
  * the frame and the live registers to __nx_exceptiondump, and return from the kernel to
  * RexExceptionReturnEntry on the exception stack with x0 pointing to the dump.
+ *
+ * pgr4-nx (2026-12-12): in a .text.unlikely section, the group libnx's switch.ld (and tools/switch/pgr4_switch.ld) put
+ * right after crt0 (main, in .text.startup behind it, sits at 10-33 MB in pgr4-nx's builds). Not .crt0 itself: crt0
+ * comes from libnx.a, after the game's objects, so a .crt0 of ours went in front of it and _start was no longer at
+ * offset 0. crt0 reaches this entry with a plain `b`, whose range is 128 MB: in a bigger binary (pgr4-nx's
+ * instrumented PGO build, 221 MB, the entry at 163 MB) the linker put a veneer in between (adrp x16 / add x16 / br x16),
+ * so every exception reached here with x16 already overwritten by the entry's address, the dump kept that value and
+ * the resume gave it back: a handled fault (a dcbz128 on a watched page, in sub_826A4F50's copy loop) left the game's
+ * code with x16 wrong, and its next load read a host address as a guest one. For the same reason the way out is the
+ * svc itself (svcReturnFromException is `svc 0x28`), not a `bl` that can need a veneer of its own.
  */
-__asm__(".text\n"
+__asm__(".pushsection .text.unlikely.rex_exception_entry, \"ax\", %progbits\n"
         ".balign 4\n"
         ".global __libnx_exception_entry\n"
         ".type __libnx_exception_entry, %function\n"
@@ -406,7 +416,7 @@ __asm__(".text\n"
         ".Lrex_exc_abort:\n"
         "    mov  w0, #0xf801\n"
         ".Lrex_exc_end:\n"
-        "    bl   svcReturnFromException\n"
+        "    svc  0x28\n"  /* svcReturnFromException, inline: a bl to it could need an x16 veneer */
         "    b    .\n"
         ".size __libnx_exception_entry, .-__libnx_exception_entry\n"
         "\n"
@@ -419,7 +429,8 @@ __asm__(".text\n"
         "    mov  x2, #0\n"
         "    bl   svcBreak\n"
         "    b    .\n"
-        ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n");
+        ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n"
+        ".popsection\n");
 
 /*
  * A first boot went back to the HOME menu right after creating the GPU threads: no error on
