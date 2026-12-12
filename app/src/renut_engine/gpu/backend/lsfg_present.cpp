@@ -64,6 +64,19 @@ REXCVAR_DEFINE_INT32(pgr4_lsfg_dump, 0, "PGR4/Diagnostics",
                      "LSFG check: this many dumps (from 2 minutes on, one every 10 s) of the previous real, the generated and the new real "
                      "picture into sdmc:/switch/pgr4-nx/lsfgdump (raw RGBA, w and h first)")
     .range(0, 10);
+// Port 742 (blacklight_reswitch 1.2.1, its prototype_lsfg_low_latency of 2026-12-11; lemasterxar5, GPL-3.0): 25 x2 and
+// 20 x2 were held on the present thread (the real image kept its share before the slot was freed), so the game had
+// already drawn its next frame, which waited a whole job for a slot: up to 40 / 50 ms more before each real frame
+// reached the screen. Now the game's own limiter (renutFrameLimit, at the end of its Swap) holds 25 / 20: a frame
+// reaches the present thread with nothing queued before it, and its slot is free as soon as its real image is up.
+// Hardened: held only while the generator runs (without its shader cache the game was held at 25 / 20 for nothing).
+// Port 750: 30 x2 too. Its real frames are held at 30 by the display's refreshes, so with no frame cap (LSFG runs only
+// with a cap of 40 or more, or none) the game drew ahead and its frame waited for a slot the same way.
+REXCVAR_DEFINE_BOOL(renut_lsfg_low_latency, true, "Renut",
+                    "LSFG: the game's frame limiter holds its real frames at 30, 25 or 20 (no frame queued behind the one "
+                    "on screen). false: the present thread and the display hold them, as before (one more interval of "
+                    "latency)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(pgr4_lsfg_max_height, 720, "PGR4/Graphics",
                      "The generator works at the output size up to this many lines (docked 1080p: 1280x720, blitted)")
     .range(360, 1080);
@@ -85,6 +98,8 @@ extern std::atomic<bool> g_pgr4_game_menu_open;  // game_menu.cpp: Renut's menu 
 }
 // katamari_keys.cpp: the frame cap in force (frames a second; 0 none; "Game" the game's own interval, PGR4's 30).
 int BlurFrameCapNow();
+// Port 742 (katamari_keys.cpp renutFrameLimit): the rate LSFG's 25 x2 / 20 x2 hold the game to, 0: none.
+extern std::atomic<int> g_renut_lsfg_hold_fps;
 
 namespace renut::gpu::lsfg_present {
 namespace {
@@ -672,14 +687,28 @@ uint32_t Planned(bool, uint32_t swap_images) {
     logged = true;
     REXLOG_INFO("[lsfg] mode {}, {} swap images", mode, swap_images);
   }
-  if (mode <= 0 || blur::g_pgr4_game_menu_open.load(std::memory_order_relaxed))
+  if (mode <= 0 || blur::g_pgr4_game_menu_open.load(std::memory_order_relaxed)) {
+    g_renut_lsfg_hold_fps.store(0, std::memory_order_relaxed);  // port 742
     return 0;
+  }
   // pgr4-nx (2026-12-11, the user: "Make framegen apply when its turnes on in the settings it will be off by default and
   // when framerate cap is set to 40fps or above so both conditions must be met"): the frame cap 40 frames a second or
   // more, or none ("Off": up to the display's 60). "Game" is the game's own 30: no frame generation.
   const int cap = BlurFrameCapNow();
-  if (cap > 0 && cap < 40)
+  if (cap > 0 && cap < 40) {
+    g_renut_lsfg_hold_fps.store(0, std::memory_order_relaxed);  // port 742
     return 0;
+  }
+  // Port 750 (blacklight_reswitch's run91): its 2D engine blits into swap images with hardware compression came with
+  // the console's hang at the first generated frames: none without ssasr_present_uncompressed.
+  if (plume::Deko3DGetOptions().swapchainCompression) {
+    static bool said = false;
+    if (!said)
+      REXLOG_WARN("[lsfg] off: it needs ssasr_present_uncompressed = true (swap images without hardware compression)");
+    said = true;
+    g_renut_lsfg_hold_fps.store(0, std::memory_order_relaxed);
+    return 0;
+  }
   return 1u;  // x2 only (the user, 2026-12-05; x3 removed 2026-12-08); r111's modes 2 / 3 are x2 held at 25 / 20
 }
 
@@ -857,7 +886,11 @@ void SubmitFrame(plume::Deko3DSwapChain *swap, const DkImage &real) {
   // r111: modes 2 / 3 hold the real frames at 25 / 20 (40 / 50 ms a pair); mode 1 as before (the refreshes hold 30).
   const int mode_now = REXCVAR_GET(pgr4_lsfg_mode);
   const double hold_ns = mode_now == 2 ? 1e9 / 25.0 : mode_now == 3 ? 1e9 / 20.0 : 0.0;
-  job.hold = hold_ns > 0;
+  static const bool low_latency = REXCVAR_GET(renut_lsfg_low_latency);  // port 742
+  const bool held = hold_ns > 0 && st.gen != nullptr;
+  const int hold_fps = mode_now == 1 ? 30 : mode_now == 2 ? 25 : mode_now == 3 ? 20 : 0;  // port 750: 30 x2 too
+  g_renut_lsfg_hold_fps.store(low_latency && st.gen ? hold_fps : 0, std::memory_order_relaxed);
+  job.hold = held && !low_latency;
   job.step_ns = std::max(st.real_ema_ns, hold_ns) / double(job.gens + 1);
   job.interval_gen = std::clamp(int(job.step_ns / kRefreshNs), 1, 4);  // down: the wait below does the rest
   {

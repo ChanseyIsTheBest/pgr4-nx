@@ -137,6 +137,12 @@ REXCVAR_DEFINE_BOOL(input_switch_player_numbers, true, "Input",
                     "The Switch's controllers are the players the Switch numbers them (the handheld and No1 player 1, "
                     "No2 player 2, ...: the number on the controller's lights, which the controller applet changes), "
                     "whenever they connected. false: by connection order (the first to connect is player 1), as before");
+// Port 748 (blacklight_reswitch, 2026-12-11; for scripted console runs): in handheld mode the console's own controls are
+// player 1 and a remote-control virtual controller (No1) player 2, which a game that takes one player ignores.
+REXCVAR_DEFINE_BOOL(input_switch_handheld_last, false, "Input",
+                    "Test runs: the handheld's controls do not claim player 1 (input_switch_player_numbers), so the "
+                    "controller numbered No1 (a remote-control virtual one) is player 1. false: both are player 1, as "
+                    "the Switch numbers them");
 
 // Route recording for unattended test runs: the game's own pad input, written and played back here.
 // MINUS on pad 1 marks the start (and, while recording, the end), so the load time before the route does not
@@ -1431,7 +1437,8 @@ void SwitchInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
     info.synthetic = false;
     // ilomilo-nx (2026-11-25): the Switch's own player number (the handheld and No1 player 1, NoN player N), which
     // InputSystem makes the guest user (input_switch_player_numbers).
-    if (REXCVAR_GET(input_switch_player_numbers)) info.player_number = i == 0 ? 0u : uint32_t(i - 1);
+    if (REXCVAR_GET(input_switch_player_numbers) && !(i == 0 && REXCVAR_GET(input_switch_handheld_last)))  // port 748
+      info.player_number = i == 0 ? 0u : uint32_t(i - 1);
     out.push_back(std::move(info));
   }
 }

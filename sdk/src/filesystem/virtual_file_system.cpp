@@ -15,6 +15,16 @@
 #include <rex/string.h>
 
 #include <rex/filesystem/devices/host_path_entry.h>
+// Port 726 (upstream ReXGlue v0.14.0, its 4b75f4e, "resolve a path through the longest matching mount and link"):
+// a path took the FIRST link (an unordered map: in no set order) and the first device (in mount order) whose name
+// it starts with, letters only, so a device mounted inside another's path ("\\Device\\X" and "\\Device\\X\\DLC",
+// or "\\Device\\Cdrom0" and "\\Device\\Cdrom01") could be shadowed by the shorter one. Now the longest match, at a
+// component boundary (the next character a backslash, the path's end, or a name that ends in \\ or :). Where
+// no two names overlap, the same answer as before. false: the first match by letters, as before.
+REXCVAR_DEFINE_BOOL(vfs_longest_match, true, "Filesystem",
+                    "A guest path resolves through the longest matching link and device name, at a component "
+                    "boundary. false: the first one whose name the path starts with, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(allow_game_relative_writes, false, "Filesystem",
                     "Not useful to non-developers. Allows code to write to paths "
@@ -73,10 +83,44 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
   return true;
 }
 
+namespace {
+// Port 726: the name a path goes through, by vfs_longest_match (false: the first by letters, as std::find_if did).
+bool MountNameMatches(std::string_view path, std::string_view name, bool components) {
+  if (!rex::string::utf8_starts_with_case(path, name)) {
+    return false;
+  }
+  if (!components || name.empty() || path.size() == name.size()) {
+    return true;
+  }
+  const char last = name.back();
+  return last == '\\' || last == ':' || path[name.size()] == '\\';
+}
+template <typename It, typename Name>
+It FindMountName(It first, It last, std::string_view path, Name name) {
+  static const bool longest = REXCVAR_GET(vfs_longest_match);
+  It best = last;
+  size_t best_size = 0;
+  for (It it = first; it != last; ++it) {
+    const std::string_view candidate = name(*it);
+    if (!MountNameMatches(path, candidate, longest)) {
+      continue;
+    }
+    if (!longest) {
+      return it;
+    }
+    if (best == last || candidate.size() > best_size) {
+      best = it;
+      best_size = candidate.size();
+    }
+  }
+  return best;
+}
+const auto kLinkName = [](const auto& s) -> std::string_view { return s.first; };
+const auto kDeviceName = [](const auto& d) -> std::string_view { return d->mount_path(); };
+}  // namespace
+
 bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::string& target) {
-  auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
-    return rex::string::utf8_starts_with_case(path, s.first);
-  });
+  auto it = FindMountName(symlinks_.cbegin(), symlinks_.cend(), path, kLinkName);  // port 726
   if (it == symlinks_.cend()) {
     return false;
   }
@@ -88,9 +132,7 @@ bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::st
   result = path;
   bool was_resolved = false;
   while (true) {
-    auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
-      return rex::string::utf8_starts_with_case(result, s.first);
-    });
+    auto it = FindMountName(symlinks_.cbegin(), symlinks_.cend(), result, kLinkName);  // port 726
     if (it == symlinks_.cend()) {
       break;
     }
@@ -117,9 +159,7 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
   }
 
   // Find the device.
-  auto it = std::find_if(devices_.cbegin(), devices_.cend(), [&](const auto& d) {
-    return rex::string::utf8_starts_with_case(normalized_path, d->mount_path());
-  });
+  auto it = FindMountName(devices_.cbegin(), devices_.cend(), normalized_path, kDeviceName);  // port 726
   if (it == devices_.cend()) {
     REXFS_WARN("VFS: '{}' -> [no device]", path);
     // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is

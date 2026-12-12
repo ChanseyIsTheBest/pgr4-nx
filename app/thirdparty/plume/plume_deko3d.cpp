@@ -1618,6 +1618,8 @@ namespace plume {
         // bytes and was not loaded ("needs 96256 bytes of scratch a warp, the queue has 65536").
         qm.perWarpScratchMemorySize = 128u << 10;
         perWarpScratch = qm.perWarpScratchMemorySize;
+        if (g_deko3dOptions.maxComputeJobs)  // port 750
+            qm.maxConcurrentComputeJobs = std::clamp<uint32_t>(g_deko3dOptions.maxComputeJobs, 128u, 4096u);
         queue = dkQueueCreate(&qm);
         if (!queue) {
             logf("dkQueueCreate failed");

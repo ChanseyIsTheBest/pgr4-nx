@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>  // banjo-nx (2026-10-28): dynamic resolution
+#include <cmath>  // port 719: std::isfinite
 #include <numeric>
 #include <string>
 #include <mutex>  // blur-nx (2026-11-10, port 76; its key 215): g_stack_headers_mutex
@@ -1040,10 +1041,27 @@ REXCVAR_DEFINE_BOOL(sasrt_dynamic_up_memory, true, "SASRT/Graphics",
                     "targets free above sasrt_memory_low_mb (the 3D's set now times the pixel ratio)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 719 (FNV-NX v1.1, its 6b932cf, from F3NX 1.0.1's controller): the controller starts again when dynamic resolution
+// comes back on (rr6-nx's menu switch, a port's own) and at a change of mode (docked, handheld): the moving average
+// (GPU and CPU side) restarts at the frame, and the hold before a change counts from then. Before, the average carried
+// the other mode's frames, or those from before the switch went off, for seconds. false: as before (the mode change
+// only restarts the hold before a step up).
+REXCVAR_DEFINE_BOOL(renut_dynamic_restart, true, "Renut",
+                    "banjo_renut_dynamic_resolution: the moving average and the hold start again when dynamic "
+                    "resolution comes back on and at a change of mode. false: they carry on from before, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   const int mode = g_dynamic_docked ? 1 : 0;
   const int count = g_dynamic_active.load(std::memory_order_relaxed);  // rr6-nx (2026-11-22): 0 while its switch is off
-  if (count < 2 || gpu_ms <= 0.0)
+  static const bool restart = REXCVAR_GET(renut_dynamic_restart);  // port 719
+  static bool was_active = false;
+  if (count < 2) {
+    was_active = false;
+    return;
+  }
+  // Port 719: a time that is not a number would stay in the average for good.
+  if (!std::isfinite(gpu_ms) || gpu_ms <= 0.0)
     return;
   // banjo-nx (2026-10-28): up after banjo_renut_dynamic_up_s in a row of fitting, 1 s by default (the user: "be
   // aggressive"). h9 had 20 s, after a loading screen's light frames took the city's 540 to 720 for 12 s (each change
@@ -1053,12 +1071,17 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   static std::chrono::steady_clock::time_point last_change = std::chrono::steady_clock::now();
   static std::chrono::steady_clock::time_point fits_since = last_change;
   static int last_mode = mode;
-  average = average > 0.0 ? average * 0.94 + gpu_ms * 0.06 : gpu_ms;
+  static constexpr double weight = 0.06;  // (port 617's banjo_renut_dynamic_average_weight is not here)
   const auto now = std::chrono::steady_clock::now();
-  if (mode != last_mode) {  // a change of mode starts again at its 720 end (see above): its own hold
+  const bool reset = restart && (!was_active || mode != last_mode);  // port 719
+  was_active = true;
+  if (mode != last_mode || reset) {  // a change of mode starts again at its 720 end (see above): its own hold
     last_mode = mode;
     fits_since = now;
+    if (reset)
+      last_change = now;
   }
+  average = average > 0.0 && !reset ? average * (1.0 - weight) + gpu_ms * weight : gpu_ms;
   const double since = std::chrono::duration<double>(now - last_change).count();
   const int step = std::clamp(g_dynamic_step.load(), 0, count - 1);
   const int32_t *heights = g_dynamic_steps[mode];
@@ -1068,6 +1091,8 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   static const bool cpu_aware = REXCVAR_GET(sasrt_dynamic_cpu_aware);
   if (cpu_aware) {
     static double cpu_average = 0.0;
+    if (reset)
+      cpu_average = 0.0;  // port 719
     const frame_stats::Snapshot fs = frame_stats::Get();
     const double cpu_side = std::max(fs.render_thread_known ? fs.render_thread_ms : 0.0, fs.cpu_ms);
     if (cpu_side > 0.0)
