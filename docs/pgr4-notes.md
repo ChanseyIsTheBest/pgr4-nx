@@ -1021,14 +1021,14 @@ lost" above: a profile works only for builds at the path that recorded it).
 
 ## BOLT over PGO+LTO: tried, not kept (2026-12-12, the user: "Commit, install, then BOLT")
 
-The base's BOLT port (its docs/bolt-switch.md; the patch for this tree kept in out/pgo_tools/pgr4-bolt-737.patch):
+The base's BOLT port (docs/bolt-switch.md; in the tree since the fair test below):
 rearranges the linked program from a recording of branch counts. Built, instrumented and optimised on the fast PC (BOLT
 in its WSL), recorded and compared on the console.
 - **Build:** PGO+LTO with the St Petersburg profile and the BOLT layout (RENUT_SWITCH_BOLT=ON: GCC's hot/cold split
   off, a code reserve after .text), app/out/switch-bolt-pgo there: 65 min the first time, later relinks ~75 s from the
   LTO cache.
 - **Functions instrumented:** 1,786 generated game functions (99.99 % of the PGO profile's activity) and the whole
-  renderer and graphics layer (out/pgo_tools/bolt_hot_list.py). -funcs-file-no-regex needs BOLT's own names: a
+  renderer and graphics layer (an early tools/switch/bolt/hot_list.py). -funcs-file-no-regex needs BOLT's own names: a
   file-private function is NAME/1, so nm's names alone miss the renderer (the first pass left out FastDrawLocked);
   BOLT's "skipping processing X per user request" lines give them. 5,793 functions, 490,426 counters.
 - **Recording:** one St Petersburg race (10-18 fps while counting), no pair dropped. Optimised: 3,745 functions with a
@@ -1041,7 +1041,7 @@ in its WSL), recorded and compared on the console.
   | 2 B | 3,877 | 5.64 (0.44) | 21.7 | 27.8 | 29.4 |
   | 3 B | 3,836 | 5.67 (0.42) | 21.6 | 27.8 | 29.3 |
   | 4 A | 4,115 | 5.28 (0.42) | 21.5 | 28.9 | 29.2 |
-  BOLT: 8 % slower on the render thread (both B runs above both A runs). Not kept; nothing of it in the tree.
+  BOLT: 8 % slower on the render thread (both B runs above both A runs). Not kept then ("BOLT, the fair test" below).
 - **Why it lost (the user: "why was bolt slower could you do a little investigation"): an unfair test, not BOLT.** The
   sampled profiles (out/pgo_tools/prof_diff.py) showed B's render thread inlined differently, and the control (the BOLT
   layout build without BOLT) cost 8.81 us a draw: BOLT took it to 5.6. The fast PC's PGO use build had lost the profile
@@ -1081,3 +1081,33 @@ each, 10.34 ms a frame at 3,663 draws against 10.50 at 4,070; at the same draws 
 morning's is pgr4-nx_pgolto_stpete_1212_1351.nro.bak). LSFG's fix is not tested on the console.
 **XMA decoder:** off core 3 (banjo_system_core_xma = false) took the app's share of core 3 from 31 to 14 %, but the
 frame rate from 29.2-29.5 to 28.5 and left 2 audio requests without data in a race: put back at the user's word.
+
+## BOLT, the fair test: 5 % off the render thread, installed (2026-12-13, the user: "then run the fair BOLT test")
+
+The same chain as above on a fully profiled build: the BOLT-layout PGO+LTO build made on the fast PC at C:\ with the
+profile recorded there (app/out/switch-bolt-pgo2; draw.cpp with -Wmissing-profile: 0 missing; 24 min with make in
+PATH). The list script (now tools/switch/bolt/hot_list.py) writes BOLT's names for private functions (NAME/1 to /4) and adds the copies' out-of-line
+callees (banjo::hot, banjo::hand: 13,294, 1.2 MB): 19,267 functions instrumented, 508,604 counters, 3.5 min in WSL.
+One St Petersburg race recorded; the input relinked at 32 MB and no data reserve (BOLT used 22.4); optimised: 1,940
+functions laid out again, taken branches -19.2 % (a full profile leaves BOLT less to do than the half one: -52.7 %).
+
+Six console races, A C B B C A (out/pgo_tools/race_seq.sh; A the installed PGO+LTO build, C the BOLT layout without
+BOLT, B BOLT), every one at CPU 2397 MHz and GPU 1228.8 MHz (charging), 30.0 fps:
+| Race | Build | Draws a frame | Render thread, ms | us a draw | GPU, ms |
+|---|---|---|---|---|---|
+| 1 | A | 3,768 | 10.63 | 2.82 | 12.95 |
+| 2 | C | 3,944 | 11.12 | 2.82 | 13.29 |
+| 3 | B | 3,697 | 10.00 | 2.70 | 12.96 |
+| 4 | B | 3,802 | 10.13 | 2.66 | 13.06 |
+| 5 | C | 3,724 | 10.49 | 2.82 | 12.92 |
+| 6 | A | 3,747 | 10.64 | 2.84 | 13.05 |
+At 3,800 draws: the layout alone +0.05 ms (+-0.13); BOLT -0.56 ms (+-0.13, -5.2 %) against the installed build, -0.62
+(+-0.10, -5.7 %) against its control. The game's main thread, its audio thread and the GPU unchanged; no new errors.
+Installed: pgr4-nx.nro = BOLT (176.5 MB; out/pgo_tools/renut_bolt3_stpete.nro); the PGO+LTO build before it is
+pgr4-nx_pgolto_fixes_1212.nro.bak. The BOLT support is in the tree since 2026-12-13 (the user: "Commit"; base port 737, RENUT_SWITCH_BOLT, OFF unless
+asked for), the function list as tools/switch/bolt/hot_list.py. A BOLT release needs one more step after PGO:
+instrument, record a race, optimise (docs/bolt-switch.md, "The run").
+
+The game threads' CPU in the same races (rex_profile.log, % of a core at 30 fps; A / C / B): main 32.9 / 33.3 / 33.1,
+audio 35.6 / 35.8 / 36.6, two races of one build up to 1.3 apart: no gain to see. The base measured the same on
+Katamari and why: after PGO most taken branches left in game code are loops' jumps back, which no layout removes.

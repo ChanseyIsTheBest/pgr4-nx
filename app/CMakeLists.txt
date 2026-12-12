@@ -52,6 +52,20 @@ if(REXGLUE_PLATFORM_SWITCH AND NOT BANJO_SWITCH_OUTLINE_ATOMICS)
     add_compile_options(-mno-outline-atomics)
 endif()
 
+# renut-ultimate (2026-12-11, the user: BOLT's own instrumentation on the console; FNV-NX v1.1's BOLT preparation,
+# CypherNoodle/FNV-NX 6b932cf): a Switch build laid out for LLVM BOLT (docs/bolt-switch.md). OFF: the build as before.
+# ON: GCC's hot/cold function split off everywhere (BOLT reads a split function as two and cannot lay out its blocks),
+# the link keeps its relocations (--emit-relocs) and libnx's linker script gains room BOLT writes into inside the NRO's
+# own code and data segments (elf2nro maps only those three), and the unstripped ELF is kept as renut.bolt-input.elf.
+# The NRO this builds is the BOLT pass's control: the same code at the same addresses, without BOLT.
+option(RENUT_SWITCH_BOLT "Switch: link for LLVM BOLT (docs/bolt-switch.md)" OFF)
+if(REXGLUE_PLATFORM_SWITCH AND RENUT_SWITCH_BOLT)
+    add_compile_options(-fno-reorder-blocks-and-partition)
+    # With LTO the code is generated at the link (LTRANS): the option there too. GCC's PGO splits hot and cold parts
+    # far more than a build without a profile (none at all in Katamari's plain build), the case FNV-NX met.
+    add_link_options(-fno-reorder-blocks-and-partition)
+endif()
+
 # renut-ultimate (2026-11-07): the SDK's libraries in each Switch build folder (sdk/CMakeLists.txt), so they can be built
 # with each folder's LTO and PGO options (BANJO_SWITCH_SDK_OPT below).
 if(REXGLUE_PLATFORM_SWITCH)
@@ -375,7 +389,9 @@ if(REXGLUE_PLATFORM_SWITCH)
         src/profiler/cpu_profiler_switch.cpp
         src/profiler/stall_watch_switch.cpp
         # PGO profile collection (BANJO_PGO=generate; empty otherwise). From sa2-nx.
-        src/banjo_pgo.cpp)
+        src/banjo_pgo.cpp
+        # A BOLT-instrumented NRO's counter dumps (tools/switch/bolt; does nothing in any other build).
+        src/renut_bolt.cpp)
 else()
     list(APPEND RENUT_SOURCES src/renut_engine/mnk_controls.cpp
         # Switch profiler counters the native renderer calls (no-ops on PC).
@@ -1304,6 +1320,89 @@ if(REXGLUE_PLATFORM_SWITCH)
         endif()
         file(WRITE "${CMAKE_BINARY_DIR}/switch.specs" "${_pgr4_specs_pinned}")
         set_property(TARGET renut APPEND PROPERTY LINK_DEPENDS "${_pgr4_pin_ld}")
+    endif()
+    # RENUT_SWITCH_BOLT (above): libnx's switch.ld with three changes, written to the build folder at each configure.
+    #  - crt0 in a section of its own at address 0 (BOLT 21 looks up no section that starts at 0: FNV-NX's finding);
+    #  - .bolt.reserve after the code, in the code segment: BOLT writes the functions it moves there
+    #    (__bolt_reserved_start / __bolt_reserved_end, BOLT's own convention), RENUT_SWITCH_BOLT_RESERVE_MB;
+    #  - .bolt.reserve.rw after .data, in the data segment: the instrumented build's counters
+    #    (__bolt_reserved_rw_start / _end, this base's patch of BOLT, tools/switch/bolt/), RENUT_SWITCH_BOLT_RW_RESERVE_MB.
+    # Both are file-backed zeros (BYTE(0)): BOLT writes its sections at their file offsets.
+    # The user (2026-12-12): "fix the reserve to what bolt actually uses". The defaults are room for an instrumented
+    # build; the NRO that ships is linked again with the sizes bolt_nro.py reports for its BOLT output (its code 1 MB
+    # over BOLT's use, the data reserve 0: only the counters go there), docs/bolt-switch.md "Sizing the reserves". A data
+    # reserve of 0 leaves the section out.
+    set(RENUT_SWITCH_BOLT_RESERVE_MB 128 CACHE STRING "RENUT_SWITCH_BOLT: room for BOLT's code in the code segment (MB)")
+    set(RENUT_SWITCH_BOLT_RW_RESERVE_MB 48 CACHE STRING
+        "RENUT_SWITCH_BOLT: room for BOLT's counters in the data segment (MB; 0 = none, for a build BOLT only optimises)")
+    if(RENUT_SWITCH_BOLT)
+        if(PGR4_PIN_HOT_CODE)
+            message(FATAL_ERROR "RENUT_SWITCH_BOLT and PGR4_PIN_HOT_CODE: BOLT lays the code out itself; pick one")
+        endif()
+        if(NOT RENUT_SWITCH_BOLT_RESERVE_MB MATCHES "^[0-9]+$" OR RENUT_SWITCH_BOLT_RESERVE_MB LESS 1
+           OR NOT RENUT_SWITCH_BOLT_RW_RESERVE_MB MATCHES "^[0-9]+$")
+            message(FATAL_ERROR "RENUT_SWITCH_BOLT: the code reserve must be a whole number of MB of 1 or more and the "
+                    "data reserve a whole number (0 for none); got ${RENUT_SWITCH_BOLT_RESERVE_MB} and "
+                    "${RENUT_SWITCH_BOLT_RW_RESERVE_MB}")
+        endif()
+        set(_renut_bolt_ld_in "${DEVKITPRO}/libnx/switch.ld")
+        file(READ "${_renut_bolt_ld_in}" _renut_bolt_ld)
+        set(_renut_bolt_start "\\.text[ \t\r\n]*:[ \t\r\n]*\\{[ \t\r\n]*KEEP \\(\\*\\(\\.crt0\\)\\)")
+        set(_renut_bolt_rodata "/* =========== RODATA section =========== */")
+        set(_renut_bolt_tdata ".tdata :")
+        string(FIND "${_renut_bolt_ld}" "${_renut_bolt_rodata}" _renut_bolt_at_rodata)
+        string(FIND "${_renut_bolt_ld}" "${_renut_bolt_tdata}" _renut_bolt_at_tdata)
+        if(NOT _renut_bolt_ld MATCHES "${_renut_bolt_start}" OR _renut_bolt_at_rodata EQUAL -1
+           OR _renut_bolt_at_tdata EQUAL -1)
+            message(FATAL_ERROR "RENUT_SWITCH_BOLT: ${_renut_bolt_ld_in} is not laid out as expected")
+        endif()
+        math(EXPR _renut_bolt_rx "${RENUT_SWITCH_BOLT_RESERVE_MB} * 1048576 - 1")
+        string(REGEX REPLACE "${_renut_bolt_start}" ".nx-start : { KEEP (*(.crt0)) } :code\n\t.text :\n\t{"
+               _renut_bolt_ld "${_renut_bolt_ld}")
+        string(REPLACE "${_renut_bolt_rodata}" ".bolt.reserve ALIGN(0x1000) :
+	{
+		__bolt_reserved_start = .;
+		BYTE(0)
+		. += ${_renut_bolt_rx};
+		__bolt_reserved_end = .;
+	} :code
+
+	${_renut_bolt_rodata}" _renut_bolt_ld "${_renut_bolt_ld}")
+        if(RENUT_SWITCH_BOLT_RW_RESERVE_MB GREATER 0)
+            math(EXPR _renut_bolt_rw "${RENUT_SWITCH_BOLT_RW_RESERVE_MB} * 1048576 - 1")
+            string(REPLACE "${_renut_bolt_tdata}" ".bolt.reserve.rw ALIGN(0x1000) :
+	{
+		__bolt_reserved_rw_start = .;
+		BYTE(0)
+		. += ${_renut_bolt_rw};
+		__bolt_reserved_rw_end = .;
+	} :data
+	${_renut_bolt_tdata}" _renut_bolt_ld "${_renut_bolt_ld}")
+        endif()
+        set(_renut_bolt_ld_out "${CMAKE_BINARY_DIR}/switch-bolt.ld")
+        file(WRITE "${_renut_bolt_ld_out}" "${_renut_bolt_ld}")
+        file(READ "${CMAKE_BINARY_DIR}/switch.specs" _renut_specs)
+        string(REGEX REPLACE "-T [^ ]*switch(-bolt)?\\.ld" "-T ${_renut_bolt_ld_out}" _renut_specs_bolt "${_renut_specs}")
+        if(NOT _renut_specs_bolt MATCHES "switch-bolt\\.ld")
+            message(FATAL_ERROR "RENUT_SWITCH_BOLT: no switch.ld in ${CMAKE_BINARY_DIR}/switch.specs to replace")
+        endif()
+        file(WRITE "${CMAKE_BINARY_DIR}/switch.specs" "${_renut_specs_bolt}")
+        set_property(TARGET renut APPEND PROPERTY LINK_DEPENDS "${_renut_bolt_ld_out}")
+        target_link_options(renut PRIVATE "LINKER:--emit-relocs")
+        # With LTO the final link is sized after BOLT has run, so the link runs twice: GCC's incremental LTO (GCC 15+)
+        # keeps each LTRANS partition's code and only the whole-program step and the final link run again. The
+        # code is the same either way; off gives a plain LTO link each time.
+        option(RENUT_SWITCH_BOLT_LTO_CACHE "RENUT_SWITCH_BOLT with LTO: -flto-incremental (a quick relink at other reserve sizes)" ON)
+        if(BANJO_SWITCH_LTO AND RENUT_SWITCH_BOLT_LTO_CACHE)
+            file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lto-cache")
+            target_link_options(renut PRIVATE "-flto-incremental=${CMAKE_BINARY_DIR}/lto-cache")
+        endif()
+        add_custom_command(TARGET renut POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:renut>" "$<TARGET_FILE_DIR:renut>/renut.bolt-input.elf"
+            COMMENT "RENUT_SWITCH_BOLT: renut.bolt-input.elf (unstripped, with relocations)"
+            VERBATIM)
+        message(STATUS "renut: BOLT layout (code reserve ${RENUT_SWITCH_BOLT_RESERVE_MB} MB, "
+                       "data reserve ${RENUT_SWITCH_BOLT_RW_RESERVE_MB} MB)")
     endif()
     # katamari-nx (2026-11-02, the user: only these settings in the toml, the rest hardcoded; sa2-nx's design): the fixed
     # settings compiled in (src/renut_app.h BuiltInConfig), and the player's katamari.toml, written next to the NRO when
