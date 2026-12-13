@@ -1,0 +1,15 @@
+# Stores that mostly find their value in place (tools/silent_stores.py), from a cache census of this game.
+82805814    # sub_828057D0 stfs f0,108(r3): 10.3 % of the stores' L2 misses, 93 % of its stores change nothing
+828366A4    # sub_82836568 stfs f0,-48(r28): 0.5 % of the stores' L2 misses, 97 % of its stores change nothing
+82821A5C    # sub_82821360 stfs f13,-5044(r30): 0.4 % of the stores' L2 misses, 97 % of its stores change nothing
+828366B0    # sub_82836568 stfs f0,0(r28): 0.3 % of the stores' L2 misses, 94 % of its stores change nothing
+8291C334    # sub_8291C1A0 stw r11,20(r30): 0.3 % of the stores' L2 misses, 100 % of its stores change nothing
+822CC718    # sub_822CC6B0 stwx r7,r8,r10: 0.3 % of the stores' L2 misses, 100 % of its stores change nothing
+82803E0C    # sub_82803D88 stb r28,4(r31): 0.3 % of the stores' L2 misses, 100 % of its stores change nothing
+827FDDE4    # sub_827FD768 stw r10,144(r23): 0.2 % of the stores' L2 misses, 97 % of its stores change nothing
+8280DCF8    # sub_8280DBD8 stfs f0,-8(r9): 0.2 % of the stores' L2 misses, 100 % of its stores change nothing
+82848C80    # sub_82848C48 stb r28,128(r31): 0.2 % of the stores' L2 misses, 98 % of its stores change nothing
+828280D8    # sub_82827D98 stfs f0,-3844(r30): 0.1 % of the stores' L2 misses, 98 % of its stores change nothing
+8280DD6C    # sub_8280DBD8 stfs f0,-8(r9): 0.1 % of the stores' L2 misses, 100 % of its stores change nothing
+828366BC    # sub_82836568 stfs f0,64(r28): 0.1 % of the stores' L2 misses, 100 % of its stores change nothing
+82801228    # sub_82801120 stw r10,48(r11): 0.1 % of the stores' L2 misses, 100 % of its stores change nothing

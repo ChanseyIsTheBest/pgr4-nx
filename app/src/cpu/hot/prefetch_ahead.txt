@@ -1,0 +1,101 @@
+# Prefetch rules (tools/prefetch_ahead.py), found by tools/prefetch_tune.py on a trace of this game.
+827FC8D0 rel 8 8f 180f 84f    # : without it +0.44 % of the cycles
+827FC8D8 ahead 128    # : without it +0.24 % of the cycles
+826C08EC ahead 64    # : without it +0.22 % of the cycles
+827FC8A0 ahead 64    # : without it +0.15 % of the cycles
+82404E4C lines 244 0 112 52    # : without it +0.15 % of the cycles
+823E3CFC lines 208 244 108 148 0    # : without it +0.14 % of the cycles
+823DF0AC lines -16f    # sub_823DEF10 lvlx v6,r10,r7: without it +0.14 % of the cycles
+8237F5FC ahead 64    # : without it +0.13 % of the cycles
+827FD810 rel 8 8 84    # sub_827FD768 lwz r10,0(r28): without it +0.13 % of the cycles
+823B3114 array 60 76f 16f    # : without it +0.13 % of the cycles
+823DEF2C array 80 4f    # : without it +0.12 % of the cycles
+823E8574 lines 0 40 244 88 136f    # : without it +0.09 % of the cycles
+827E5DA4 ahead 512    # sub_827E5CD0 lwz r11,0(r28): without it +0.09 % of the cycles
+8281C044 ahead 400f    # sub_8281BF38 lwz r11,0(r23): without it +0.08 % of the cycles
+8238A878 array 96 8 42    # : without it +0.07 % of the cycles
+827FD78C ahead 64    # sub_827FD768 lwz r22,208(r23): without it +0.07 % of the cycles
+827E5D84 ahead 64    # sub_827E5CD0 lwz r11,100(r31): without it +0.07 % of the cycles
+827EB7D8 ahead 128    # sub_827EB728 lfs f9,12(r11): without it +0.06 % of the cycles
+827E5D68 ahead 408f    # sub_827E5CD0 lwz r11,16(r31): without it +0.06 % of the cycles
+8237C828 lines 28 44 1072 2416    # sub_8237C518 lwz r9,4(r9): without it +0.05 % of the cycles
+82813628 array 8 16    # : without it +0.05 % of the cycles
+823AFF40 ahead 64    # : without it +0.05 % of the cycles
+827FD818 ahead 128    # sub_827FD768 lwz r11,4(r3): without it +0.05 % of the cycles
+8282EEF8 ahead 64f    # : without it +0.04 % of the cycles
+8281C044 ahead 128f    # sub_8281BF38 lwz r11,0(r23): without it +0.04 % of the cycles
+827E5D84 ahead 512f    # sub_827E5CD0 lwz r11,100(r31): without it +0.04 % of the cycles
+8282E7E8 ahead 256f    # : without it +0.04 % of the cycles
+827FC84C ahead 64f    # sub_827FC828 lwz r22,400(r23): without it +0.04 % of the cycles
+8244362C array 68 0 32f    # : without it +0.03 % of the cycles
+8237C3D4 lines 356 416    # sub_8237C2F8 lwz r27,4(r27): without it +0.03 % of the cycles
+827E45E8 ahead 512f    # : without it +0.03 % of the cycles
+824D11D0 ahead 88    # sub_824D0840 lhz r11,24(r11): without it +0.03 % of the cycles
+8238B510 array 96 8 42    # : without it +0.03 % of the cycles
+8238A5F0 array 192 8f 42f    # sub_8238A378 lwz r11,32(r31): without it +0.03 % of the cycles
+823DE9E0 ahead 64    # sub_823DE828 lwz r31,32(r11): without it +0.03 % of the cycles
+827EB81C rel 8 8 308 336f 232f 836f    # : without it +0.03 % of the cycles
+823FE360 array 16 48    # : without it +0.03 % of the cycles
+827FD78C ahead 128f    # sub_827FD768 lwz r22,208(r23): without it +0.03 % of the cycles
+827FC84C ahead 256    # sub_827FC828 lwz r22,400(r23): without it +0.03 % of the cycles
+8284113C ahead -256    # : without it +0.03 % of the cycles
+827E5DA4 ahead 800f    # sub_827E5CD0 lwz r11,0(r28): without it +0.03 % of the cycles
+82841154 ahead -256    # : without it +0.03 % of the cycles
+827EC784 ahead 64    # sub_827EC6E0 lfs f11,4(r11): without it +0.03 % of the cycles
+8238ACB4 ahead 112    # sub_8238A378 lfs f0,72(r11): without it +0.03 % of the cycles
+8238B3E8 array 96 8 42    # : without it +0.03 % of the cycles
+823C87A8 ahead 64    # : without it +0.03 % of the cycles
+828057D0 ahead 800f    # sub_828057D0 lwz r11,44(r3): without it +0.03 % of the cycles
+823C6900 ahead 64    # : without it +0.02 % of the cycles
+8282E804 ahead 384f    # sub_8282E788 lwz r6,8(r30): without it +0.02 % of the cycles
+823D59D4 ahead 64    # : without it +0.02 % of the cycles
+823E3F10 lines 672f 784f    # sub_823E3EE8 lwzx r10,r11,r31: without it +0.02 % of the cycles
+827C99AC ahead 128    # sub_827C9990 lwz r9,4(r11): without it +0.02 % of the cycles
+8242F698 ahead 36    # sub_8242F148 lwzx r7,r10,r29: without it +0.02 % of the cycles
+823B4C3C ahead 128    # : without it +0.02 % of the cycles
+82805784 ahead 384    # sub_82805770 lwz r9,96(r3): without it +0.02 % of the cycles
+82848CD8 lines 304 200 272    # sub_82848C48 lwz r31,4(r31): without it +0.02 % of the cycles
+8282E804 ahead 512f    # sub_8282E788 lwz r6,8(r30): without it +0.02 % of the cycles
+823C6ACC ahead 128    # sub_823C67C8 lhz r11,0(r24): without it +0.02 % of the cycles
+8282EEF8 ahead 128    # : without it +0.02 % of the cycles
+82831178 ahead 256f    # sub_82831158 lbz r11,264(r31): without it +0.02 % of the cycles
+8282E804 ahead 256f    # sub_8282E788 lwz r6,8(r30): without it +0.02 % of the cycles
+827FB990 rel 16 8f 88f    # : without it +0.02 % of the cycles
+82805784 ahead 400    # sub_82805770 lwz r9,96(r3): without it +0.02 % of the cycles
+823B1FB8 ahead -64    # : without it +0.02 % of the cycles
+823B4548 ahead 64    # sub_823B44F8 lhz r23,0(r29): without it +0.02 % of the cycles
+8238AFA0 array 96 72f    # sub_8238A378 lwz r11,32(r30): without it +0.02 % of the cycles
+823B30B0 ahead 64    # sub_823B3020 lwz r11,12(r25): without it +0.02 % of the cycles
+827FC844 ahead 512f    # sub_827FC828 lwz r11,16(r23): without it +0.02 % of the cycles
+8281BFA0 ahead 256    # sub_8281BF38 lwz r4,24(r30): without it +0.02 % of the cycles
+828365A8 ahead 192    # sub_82836568 lwz r28,4(r30): without it +0.02 % of the cycles
+824050CC ahead 384f    # sub_82404ED8 lwz r8,52(r31): without it +0.02 % of the cycles
+827FD818 ahead 64    # sub_827FD768 lwz r11,4(r3): without it +0.02 % of the cycles
+82831178 ahead 64    # sub_82831158 lbz r11,264(r31): without it +0.02 % of the cycles
+82803E24 lines 44 104    # : without it +0.02 % of the cycles
+828365A8 ahead 480    # sub_82836568 lwz r28,4(r30): without it +0.02 % of the cycles
+823C655C ahead 64f    # : without it +0.01 % of the cycles
+826C0E84 ahead 64f    # sub_826C0D78 lbz r5,1(r11): without it +0.01 % of the cycles
+82831178 ahead 384f    # sub_82831158 lbz r11,264(r31): without it +0.01 % of the cycles
+82440CE8 lines 24 108 188f 268f 336f 960f 900f    # sub_8243FC38 lwz r21,564(r1): without it +0.01 % of the cycles
+827EC7D4 rel 8 308 336f 232f 4000f 3924f    # : without it +0.01 % of the cycles
+8230B7A0 lines 0    # sub_8230B750 lwz r10,0(r30): without it +0.01 % of the cycles
+823D5D0C ahead 64    # sub_823D55C0 lwz r9,24(r10): without it +0.01 % of the cycles
+8269B0FC array 16 0    # sub_8269AE08 lwzx r11,r11,r10: without it +0.01 % of the cycles
+827FC8D8 ahead 64    # : without it +0.01 % of the cycles
+82819B34 ahead 192    # sub_82819AC8 lwz r4,28(r28): without it +0.01 % of the cycles
+827F8E2C ahead 192    # sub_827F8E10 lwz r11,16(r23): without it +0.01 % of the cycles
+828135E8 ahead 384    # sub_828135B0 lwz r11,0(r3): without it +0.01 % of the cycles
+823B30CC ahead 192    # sub_823B3020 lwz r11,16(r11): without it +0.01 % of the cycles
+823D59F8 ahead 2    # sub_823D55C0 lhzx r4,r10,r11: without it +0.01 % of the cycles
+823B1F5C ahead 40    # sub_823B3020 lwz r10,104(r30): without it +0.01 % of the cycles
+827F25A0 rel 16 88f 16f    # sub_827F24D0 lwz r10,0(r28): without it +0.01 % of the cycles
+828B4354 lines 8 44    # sub_828B4308 lwz r11,0(r10): without it +0.01 % of the cycles
+823D5C34 ahead 112    # sub_823D55C0 lwz r31,104(r11): without it +0.01 % of the cycles
+823B1834 ahead 128    # sub_823B1808 lhz r10,0(r11): without it +0.01 % of the cycles
+823F3D94 ahead 128f    # sub_823F3BF0 lhz r9,20(r10): without it +0.01 % of the cycles
+823D59D4 ahead 512f    # : without it +0.01 % of the cycles
+828B4354 ahead 64    # sub_828B4308 lwz r11,0(r10): without it +0.01 % of the cycles
+827E5D84 ahead -256    # sub_827E5CD0 lwz r11,100(r31): without it +0.00 % of the cycles
+827E45E8 ahead 384f    # : without it +0.00 % of the cycles
+8238AFA4 ahead -128    # : without it +0.00 % of the cycles

@@ -1111,3 +1111,62 @@ instrument, record a race, optimise (docs/bolt-switch.md, "The run").
 The game threads' CPU in the same races (rex_profile.log, % of a core at 30 fps; A / C / B): main 32.9 / 33.3 / 33.1,
 audio 35.6 / 35.8 / 36.6, two races of one build up to 1.3 apart: no gain to see. The base measured the same on
 Katamari and why: after PGO most taken branches left in game code are loops' jumps back, which no layout removes.
+
+## The base at a9b58d998, new code generation, the memory predictor, and a PGO+LTO build of it all (2026-12-13/14)
+
+The user: "update to the latest commit do new codegen try the predictor and no longer do pgo lto or bolt atm", "come up with
+some more rules please", then "do isnstrumented run and then pgo+lto build pls".
+
+**Taken:** the base's 4aded479..a9b58d998 (ports 753, 755-757; out/pgo_tools/sync_1213.py, one three-way merge a file; two small
+conflicts). Left out: natives/ (the library and its finder), tools/with_drive.py, the base's docs but docs/memory-predictor.md,
+and Katamari's two rule lists. A fresh `rexglue codegen --ignore-stamp` with the rebuilt generator, then post_codegen.py once.
+Port 755's steps in PGR4: 12,779 dot products in 400 functions merged, 1,541 + 11,975 unaligned vector loads as one load or
+one word, 3,453 text and copy loops eight bytes at a time, 395 + 10 interlocked loops as one pair of exclusives, the hand
+natives' live registers for 41 natives.
+
+**PC check** (guard run, the race driven for 200 s): 14.96 M calls compared, 6,034 copies reached, 34 of 41 natives
+without a difference. The differences: the five known ones in r6 (an inline memset leaves it), and a NaN's sign in the unused
+fourth word of vectors (sub_822FDFE0 as before, eleven more car-physics functions through the merged dot products).
+
+**The predictor** (docs/memory-predictor.md). Recorder 12 fps, the race clock at real time; three places of a driven St
+Petersburg race. PGR4's threads wait for memory 21 % of their time in the model (main thread 26, audio 31), Katamari's main
+thread 43. Two additions of ours, in the base since port 763: the rule kind `rel` (a word that is added to a base: the audio
+graph's inputs) and prefetch_tune.py --earlier N (which earlier access lies at a constant distance from a miss).
+| On the recording the search did not see | Rules | All | Audio thread | Main thread |
+|---|---|---|---|---|
+| the base's kinds | 35 | -3.3 % | -8.5 % | -2.6 % |
+| + rel | 51 | -4.3 % | -11.5 % | -3.1 % |
+| + --earlier 250 | 100 | -5.4 % | -13.9 % | -4.9 % |
+app/src/cpu/hot/prefetch_ahead.txt holds the 100 rules (80 places; two addresses have no plain load), silent_stores.txt 14
+stores that change nothing (10 of them made conditional).
+
+**Console, plain builds** (St Petersburg, 240 s; charging, CPU 2397, GPU 1228.8, memory 2733 MHz; ms of CPU a frame at
+30 fps, each race; out/pgo_tools/race_seq.sh, race_threads.py, race_fit.py):
+| Thread | Before | New codegen | + 100 rules |
+|---|---|---|---|
+| Main XThread | 13.19 13.17 | 12.56 12.73 12.33 (-4.8 %) | 12.46 12.15 (-6.7 %) |
+| XT@827FF688 (audio) | 12.51 12.38 | 11.95 11.92 11.69 (-4.8 %) | 11.26 11.06 (-10.3 %) |
+| XT@824038D8 | 3.19 3.24 | 3.18 3.42 3.05 | 3.06 2.92 (-6.9 %) |
+| all threads | 52.9 53.4 | 52.3 52.6 51.2 (-2.1 %) | 51.3 50.9 (-3.9 %) |
+Render thread at 3,800 draws and GPU unchanged; no look-ahead faulted but the self-test; no thread slower by more than its
+races differ, so every rule stayed. By function (a hint only) the gains are where the best rules are: sub_827FC828,
+sub_827FD768, sub_823B3020.
+
+**PGO+LTO** (whole cycle on the fast PC at C:\projectgothamracing4\pgr4-nx: switch-pgo-genP, one driven race on the console, 18.1 MB,
+565 .gcda files, switch-pgo-useP in 19 min; tools/pgo_profile_check.py: 1,525 functions of three sources, 0 missing).
+pgo-inplace/ is that profile. No BOLT. Against the installed build (PGO+LTO+BOLT of the old code), order new old old new:
+| Thread | Installed | New | |
+|---|---|---|---|
+| XT@827FF688 (audio) | 12.39 12.79 | 10.89 10.94 | -13.3 % |
+| Main XThread | 10.79 10.80 | 10.44 10.43 | -3.3 % |
+| XT@824038D8 | 3.60 3.57 | 3.13 3.06 | -13.6 % |
+| renut render | 9.16 9.20 | 9.16 9.21 | +0.1 % |
+| all threads | 46.9 47.9 | 44.1 44.2 | -6.8 % |
+At 3,800 draws the render thread is +0.33 ms (+-0.19) against the BOLT build and -0.57 against the same PGO+LTO without BOLT
+of 12-12; the GPU is the same (13.0 ms). The NRO is 129.5 MB (the installed one 176.5).
+
+**Open: the PC build hangs while driving.** After two to three minutes of real driving a car's wheel position is a NaN and the
+push-out loop of sub_822E9A18 (a wheel out of the scenery, until nothing touches) never ends. Seen with the copies off at
+12 fps (the recorder) and on at 27 fps (the guard run), and in the PC build of 12-12 with the copies off, so it is older than
+this update. Every race on the console so far ran to its end. input_live_file (PC only, with
+input_script) lets another program hold the pad: out/pgo_tools/drive_pc.py drives the PC game by its minimap with it.
