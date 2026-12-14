@@ -12,7 +12,8 @@ optional:
 **https://chanseyisthebest.github.io/pgr4-nx-installer/**
 
 It makes the whole `switch/pgr4-nx/` folder for your SD card, in your browser: nothing is uploaded. It can re-encode the
-movies to H.265 and the music and sounds to Opus, and packs the rest, so the game takes about 5.5 GB.
+movies to H.265 and the music and sounds to Opus, and packs the rest, so the game takes about 5.5 GB. The
+NRO alone is on the [releases page](https://github.com/ChanseyIsTheBest/pgr4-nx/releases), for updating an installed copy.
 
 ## Features
 
