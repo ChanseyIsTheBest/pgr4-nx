@@ -1,11 +1,21 @@
 # Project Gotham Racing 4 for the Switch: your options. Every other setting is built into the NRO
 # (app/pgr4_switch_defaults.toml). Delete this file and the game writes it again at the next start.
 
-# Samples per pixel of edge smoothing (MSAA): 1 (off, the default), 2 or 4. More gives smoother edges and more GPU work.
-msaa_level = 1
+# The 3D image's lines, for each mode. Handheld: 540 to 720. TV (docked): 720 to 1080. More is sharper and more GPU work.
+banjo_renut_render_height_handheld = 720
+banjo_renut_render_height_docked = 900
 
-# Frame rate cap: "Off" (the game's own, as on the Xbox 360) or "30".
-frame_cap = "Off"
+# Edge smoothing (MSAA), for each mode: samples per pixel, 1 (off), 2 or 4. More gives smoother edges and more GPU work.
+msaa_level_handheld = 2
+msaa_level_docked = 2
+
+# Smoothing over the finished image instead of or on top of MSAA, for each mode: "Off", "SMAA" or "FXAA".
+renut_aa_handheld = "Off"
+renut_aa_docked = "Off"
+
+# Frame rate cap: "Game" (the game's own 30 frames a second, as on the Xbox 360), "Off" (up to the display's 60) or a
+# number from "30" to "60". The game menu (hold A+B+X+Y+L+R) has a row for each of these.
+frame_cap = "Game"
 
 # Language: 1 = English, 3 = German, 4 = French, 5 = Spanish, 6 = Italian (the PAL disc's own languages).
 user_language = 1

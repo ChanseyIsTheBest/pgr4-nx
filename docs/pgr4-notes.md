@@ -1170,3 +1170,24 @@ push-out loop of sub_822E9A18 (a wheel out of the scenery, until nothing touches
 12 fps (the recorder) and on at 27 fps (the guard run), and in the PC build of 12-12 with the copies off, so it is older than
 this update. Every race on the console so far ran to its end. input_live_file (PC only, with
 input_script) lets another program hold the pad: out/pgo_tools/drive_pc.py drives the PC game by its minimap with it.
+
+## Release 1.0.0 (2026-12-14)
+
+**Settings** (app/pgr4_switch_defaults.toml, built into the NRO, and app/pgr4_switch.toml, the settings file it writes; the game
+menu's reset gives the same): 720 lines handheld, 900 docked, 2x MSAA in both, no SMAA or FXAA, the game's own 30 fps,
+log_level off (only logs/rex/rex_crash.log and rex_assert.log are written, at a crash). Also built in now, as the test
+console had them in its pgr4.toml: the XMA decoder on core 3, the stream cache at 384 MB, kernel_handle_lookup_striped,
+masseffect_io_ranges_mb 512.
+
+**Build:** PGO (pgo-inplace/, the race of 12-14) and LTO, `-DBANJO_PGO=use -DBANJO_SWITCH_LTO=ON -DSASRT_HOT_IN_PLACE=ON
+-DSASRT_HOT_GUARD_FORMS=OFF -DPGR4_PIN_HOT_CODE=OFF -DBANJO_RENUT_RELEASE_SHADERS=ON`: no game shader inside; the
+installer makes deko3d_glsl.bin and the shader cache from the player's copy.
+
+**Shader coverage.** The base's predictor (deko3d_predict_pipelines.py) alone caught 4 to 7 % of what the rest of the list
+asked for. tools/deko3d_variant_cross.py crosses each shader's recorded draws with the states it was seen with elsewhere.
+Trained on the first 75 % of the console's pipeline list (4,768 records):
+| Minimum score | Variants | Of all the list asks for | Of what came later |
+|---|---|---|---|
+| 0.2 | 8,330 | 97.2 % | 54 % |
+| 0.0908 | 17,895 | 98.1 % | 69 % |
+The release's levels are made from the whole list: 8,780 and 18,742 variants.

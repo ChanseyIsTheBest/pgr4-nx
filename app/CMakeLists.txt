@@ -1550,17 +1550,17 @@ if(REXGLUE_PLATFORM_SWITCH)
                      "${CMAKE_CURRENT_SOURCE_DIR}/pgr4_switch_defaults.toml"
                      "${CMAKE_CURRENT_SOURCE_DIR}/pgr4_switch.toml")
     endif()
-    # pgr4-nx: an icon of its own (tools/switch/icon/pgr4_icon.jpg, plain text made for this port: no game art).
+    # pgr4-nx 1.0.0: the icon the user chose (2026-12-14; tools/switch/icon/pgr4_icon.jpg, 256x256).
     set(RENUT_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/icon/pgr4_icon.jpg")
     set(RENUT_ICON_ARG)
     if(EXISTS "${RENUT_ICON}")
         set(RENUT_ICON_ARG ICON "${RENUT_ICON}")
     endif()
-    # pgr4-nx (2026-12-04): author ChanseyIsTheBest (the base's), version 0.1.0 (the first test packages).
+    # pgr4-nx: author ChanseyIsTheBest (the base's); 0.1.0 the test packages, 1.0.0 the first release (2026-12-14).
     rexglue_switch_add_nro(renut
         NAME "${RENUT_GAME_NAME}"  # port 193: set once, above
         AUTHOR "ChanseyIsTheBest"
-        VERSION "0.1.0"
+        VERSION "1.0.0"
         ${RENUT_ICON_ARG})
 endif()
 

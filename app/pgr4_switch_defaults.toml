@@ -3,10 +3,20 @@
 # (app/pgr4_switch.toml). Made from the base's set (katamari-nx's): no log, no profilers, no diagnostics;
 # rex_crash.log and rex_stderr.log stay. Katamari's own lines (its 4x MSAA, its natives' keys, its forwarder id) and
 # N&B's natives' keys are out.
-# pgr4-nx (2026-12-04): the picture as the Xbox 360 draws it by default (the user decides what changes it):
-#   - MSAA: the base's 1 sample (msaa_level; the game's own count is the user's decision);
+# pgr4-nx 1.0.0 (2026-12-14, the user: "default settings I want are Handheld 720p res 2xMSAA and Docked 900p res with
+# 2xMSAA", "turn off all logging besides crash logs"); with them what the user's own card has played with for days:
+#   - MSAA 2x in both modes, no SMAA or FXAA over it; the 3D image at 720 lines handheld, 900 on the TV;
+#   - the XMA decoder on the fourth core (the user, 2026-12-12), the stream cache at 384 MB, the file reads' and the
+#     handle table's settings below;
 #   - no forwarder (three cores): banjo_forwarder_program_id = "" (a forwarder made by the user sets its own id).
-msaa_level = 1
+msaa_level = 2
+msaa_level_handheld = 2
+msaa_level_docked = 2
+renut_aa_handheld = "Off"
+renut_aa_docked = "Off"
+kernel_handle_lookup_striped = true
+masseffect_io_ranges_mb = 512
+masseffect_io_ranges_min_kb = 128
 banjo_forwarder_program_id = ""
 gpu_plugin = ""
 masseffect_renderer_native = false
@@ -107,7 +117,7 @@ banjo_gpu_proof_depth_only = true
 banjo_gpu_edram4_split_tiles = true
 banjo_cpu_native_xaudio_src_m03 = true
 banjo_renut_textures_reserve_mb = 384
-banjo_renut_stream_cache_mb = 128
+banjo_renut_stream_cache_mb = 384
 banjo_cpu_native_bulk = true
 banjo_hot_guard_calls = 0
 banjo_hot_guard_period = 0
@@ -167,7 +177,7 @@ banjo_deko3d_gpr32 = false
 banjo_deko3d_light_branch = false
 banjo_deko3d_skin_once = true
 banjo_deko3d_eager_kicks = true
-banjo_renut_smaa = true
+banjo_renut_smaa = false
 # pgr4-nx (2026-12-04): SMAA right after the game's final composite, the last full-screen draw before the HUD (the race
 # draw log, out/pc_runs/drawlog1: pixel shader DFF1E0F0383C494B, one a frame, 1280x720, after the 64x64 luminance, the
 # 1x1 adaptation and the 320x180 bloom chain, as PGR3's; the HUD's quads follow).
@@ -176,7 +186,7 @@ banjo_renut_fur_shells_percent = 75
 banjo_renut_portrait_fur_shells_percent = 50
 banjo_renut_portrait_msaa_samples = 2
 banjo_renut_render_height_handheld = 720
-banjo_renut_render_height_docked = 1080
+banjo_renut_render_height_docked = 900
 banjo_renut_display_height_docked = 1080
 banjo_renut_upscale_filter = 0
 banjo_renut_host_mips = false
@@ -205,7 +215,7 @@ banjo_renut_dynamic_up_s = 1.0
 banjo_system_core = 1
 banjo_system_core_compiles = false
 banjo_system_core_uam = false  # port 254: compiles on core 2 (the user, 2026-11-22)
-banjo_system_core_xma = false
+banjo_system_core_xma = true
 banjo_system_core_mixer_priority = 45
 banjo_renut_host_packets = false
 banjo_renut_literals_resident = true

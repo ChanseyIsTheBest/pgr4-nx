@@ -3556,9 +3556,9 @@ extern "C" uint32_t RexSpecLoadSelfTest(void);  // sdk/src/core/exception_handle
 void BanjoTlbTestTick() {
 #if REX_PLATFORM_SWITCH
   // Game-code ideas 174 to 177: the look-aheads of the prefetch rules read through guesses; one that cannot be read has to
-  // give 0 and nothing else. Tried once, on purpose, at the first frame.
+  // give 0 and nothing else. Tried once, on purpose, with banjo_tlb_test_s set (-1: only this; an emulator dies of it).
   static bool guessed = false;
-  if (!guessed) {
+  if (!guessed && REXCVAR_GET(banjo_tlb_test_s) != 0) {
     guessed = true;
     const uint32_t v = RexSpecLoadSelfTest();
     if (v == 0) REXLOG_INFO("[prefetch] a look-ahead's read where nothing is: 0, and the program goes on (as it should)");

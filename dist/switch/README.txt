@@ -33,6 +33,7 @@ The settings are compiled into the NRO (app/pgr4_switch_defaults.toml), and it r
 A toml under any other name does nothing, so to use one of these, copy it over pgr4.toml.
 
 pgr4.toml (the package's)   renut_play.toml: no log, no profiler, no diagnostics (crash logs only).
+                            The release's picture (1.0.0): 720 lines handheld, 900 docked, 2x MSAA, no SMAA.
 configs/renut.toml          the shipped settings with the log, the profiler and the diagnostics on (720 lines
                             handheld and docked, the docked picture shown at 1080; no MSAA, SMAA on).
 configs/renut_play.toml     as pgr4.toml.
@@ -45,13 +46,13 @@ configs/ (the others)       options that change the picture, one key away from r
                             alpha to coverage as the GPU's dither (blur-nx's LOD-fade fix, PGR3's at your word: PGR4
                             fades models the same way, 2,203 of a race frame pair's 9,409 draws).
 
-What works (2026-12-04)
------------------------
-PC: the logos and movies, the front end, a new profile, Catch Me If You Can's first street race at St Petersburg
-driven to lap 3 (the HUD, the crowds, the motion blur, the music through XMP and the sound); Geometry Wars: Waves
-(the title, the menus, the waves, the glow) and the arcade's round trip both ways; Vehicle Pack 1 read in place.
-Ryujinx (the emulator): the same race driven to lap 2 from the menus; the movies from H.265 and the music from Opus
-(a game folder made as below), the prebuilt shader cache (no draw waited for a shader compile). Not run on a console.
+What works (1.0.0, 2026-12-14)
+------------------------------
+On the console: the movies, the menus and the races, with music and sound, docked and handheld; the
+St Petersburg street race was driven many times for the measurements (docs/pgr4-notes.md).
+PC and Ryujinx (the emulator): the same, and Geometry Wars: Waves with the arcade's round trip on the PC; Vehicle Pack 1
+read in place.
+Known: the PC build can hang after a few minutes of driving (a car's wheel position becomes a NaN); the console has not.
 
 Smaller game files (optional)
 -----------------------------

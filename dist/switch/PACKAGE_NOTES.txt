@@ -1,9 +1,8 @@
 pgr4-nx: what to test on the console, and how to make a profile
 =================================================================
 
-This is the port's first console package. Everything in it was checked on the PC and in Ryujinx (the emulator), never
-on a Switch. What the emulator cannot show is the console's own: the speed, the H.265 movies on NVDEC, the four-core
-layout, the SD card's reads. README.txt has the SD layout and the tomls.
+Written for the first console package (2026-12-04), kept for testing a build of your own: the release (1.0.0, 2026-12-14)
+has run on the console since. README.txt has the SD layout and the tomls.
 
 Setting up
 ----------

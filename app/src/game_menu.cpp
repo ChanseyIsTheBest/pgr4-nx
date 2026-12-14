@@ -487,8 +487,8 @@ std::vector<Setting> MakeSettings(const std::string& file) {
       {C("1280x720", "720", "720"), C("1408x792", "792", "792"), C("1536x864", "864", "864"),
        C("1600x900", "900", "900"), C("1664x936", "936", "936"), C("1728x972", "972", "972"),
        C("1792x1008", "1008", "1008"), C("1920x1080", "1080", "1080")},
-      5, Tr(H_DOCKED));
-  add(T_DYN_DOCKED, "banjo_renut_dynamic_resolution_docked", false, on_off(), 0,
+      3, Tr(H_DOCKED));  // pgr4-nx 1.0.0: 900 lines, no dynamic resolution (app/pgr4_switch_defaults.toml)
+  add(T_DYN_DOCKED, "banjo_renut_dynamic_resolution_docked", false, on_off(), 1,
       TrDD(H_DYN_DOCKED, lines("banjo_renut_dynamic_docked_low"), lines("banjo_renut_dynamic_docked_high")));
   // ssasr-nx (2026-11-28, the user: "could we also add an option in the games config in game menu to adjust the gamma
   // or something like that because it's so bright"): ssasr_brightness (present.cpp), -5 darker to +3 brighter, live.
@@ -509,8 +509,8 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   // default (the base's banjo_renut_smaa); a build without the keys keeps the SMAA row.
   if (rex::cvar::GetFlagInfo("renut_aa_handheld") && rex::cvar::GetFlagInfo("renut_aa_docked")) {
     const auto aa = [] { return std::vector<Choice>{Q(Tr(C_OFF), "Off"), Q("SMAA", "SMAA"), Q("FXAA", "FXAA")}; };
-    add(T_AA_HANDHELD, "renut_aa_handheld", false, aa(), 1, Tr(H_AA_HANDHELD));
-    add(T_AA_DOCKED, "renut_aa_docked", false, aa(), 1, Tr(H_AA_DOCKED));
+    add(T_AA_HANDHELD, "renut_aa_handheld", false, aa(), 0, Tr(H_AA_HANDHELD));  // pgr4-nx 1.0.0: off, 2x MSAA instead
+    add(T_AA_DOCKED, "renut_aa_docked", false, aa(), 0, Tr(H_AA_DOCKED));
     add(T_UPSCALE, "banjo_renut_upscale_filter", false,
         {C("Nearest", "3", "3"), C("Bilinear", "0", "0"), C("FSR Full", "2", "2"), C("FSR Lite", "5", "5")}, 1,
         Tr(H_UPSCALE));
@@ -527,9 +527,9 @@ std::vector<Setting> MakeSettings(const std::string& file) {
         {C(Tr(C_LSFG_PERF), "true", "true"), C(Tr(C_LSFG_QUAL), "false", "false")}, 0, Tr(H_LSFGQ));
   }
   // katamari-nx (2026-11-24, the user: "Make sure 4xmsaa is on by default"): Katamari's default is 4x (its toml and
-  // built-in settings), so the menu's reset gives 4x there; the base's default stays off (port 118).
+  // built-in settings), so the menu's reset gives 4x there; the base's default stays off (port 118). pgr4-nx 1.0.0: 2x.
 #if defined(KATAMARI_BUILTIN_CONFIG)
-  constexpr int kMsaaDefault = 2;
+  constexpr int kMsaaDefault = 1;
 #else
   constexpr int kMsaaDefault = 0;
 #endif
