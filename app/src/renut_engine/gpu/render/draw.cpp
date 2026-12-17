@@ -13200,6 +13200,13 @@ bool SsasrPreshaderOn() {
   static const bool on = REXCVAR_GET(ssasr_gpu_preshader);
   return SsasrSunOn(on, 334);
 }
+// pgr4-nx (2026-12-17, the user: "Yes, add it", a motion blur setting like PGR3's): the motion blur's samples
+// (tools/deko3d_glsl_opt.py mbloop, constant 1420), live (the menu's row, src/pgr4_menu_rows.h). 0 High: the game's 6
+// (exact: the same program); 1 Low: 3 of them; 2 Off: none (the picture without the blur). The Switch's renderer only.
+REXCVAR_DEFINE_INT32(pgr4_motion_blur, 0, "PGR4/Graphics",
+                     "PGR4's motion blur: 0 High (the game's own, 6 samples along the motion), 1 Low (3 samples), "
+                     "2 Off. Applied at once (the game menu's Motion blur row)")
+    .range(0, 2);
 }  // namespace
 // Port 532: whether the reciprocal model is made at start (backend/video.cpp RequestRcpTableLocked: 2^23 significands,
 // a 32 MB readback). With ssasr_gpu_preshader_rcp off (the default since port 532) nothing reads it.
@@ -13434,6 +13441,14 @@ namespace {
   static const bool clamp_census = REXCVAR_GET(ssasr_diag_clamp_census);
   if (ps_entry && clamp_census)
     s.w[35] |= 128u;  // 1409
+  // pgr4-nx (2026-12-17, pgr4_motion_blur, the game menu's Motion blur row; A/B 632: High in its off half): [35] bits
+  // 8-9, the motion blur's constant 1420 (render/pipeline.cpp; 0 High, 1 Low, 2 Off). Read at each of its draws (one a
+  // frame), so the menu's change takes at once: the pipeline of the other value is made then (the shader's default
+  // variant, High, drawn while its variant compiles).
+  if (ps_entry && ps_entry->hash == 0x9C1A27C28C3DB0E2ull && banjo::renut_gpu::g_ab_off_plain != 632) {
+    const u32 mode = u32(std::clamp(REXCVAR_GET(pgr4_motion_blur), 0, 2));
+    s.w[35] |= mode << 8;
+  }
 #endif
   return s;
 }

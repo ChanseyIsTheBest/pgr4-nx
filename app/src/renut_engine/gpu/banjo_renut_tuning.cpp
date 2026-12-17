@@ -1694,6 +1694,7 @@ const char *AbName(int target) {
   case 629: return "pgr4 faster natives: the system layer (LZX decompressor, block copy)";
   case 630: return "pgr4 faster natives: all of them";
   case 631: return "pgr4 faster natives: maths (fmod, exp, atan, sin, cos)";
+  case 632: return "pgr4 motion blur: the menu's level (pgr4_motion_blur) against High in the off half";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

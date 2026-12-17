@@ -1191,3 +1191,27 @@ Trained on the first 75 % of the console's pipeline list (4,768 records):
 | 0.2 | 8,330 | 97.2 % | 54 % |
 | 0.0908 | 17,895 | 98.1 % | 69 % |
 The release's levels are made from the whole list: 8,780 and 18,742 variants.
+
+## Motion blur setting (2026-12-17, the user, asked whether PGR4 should get PGR3's: "Yes, add it")
+
+PGR4's motion blur is one full-screen pixel shader, `9C1A27C28C3DB0E2`, drawn once a frame over the resolved scene and its
+depth, before the HUD's 3D parts (PC draw log `out/pc_runs/drawlog_mb`: the draw after the two 1280x720 resolves, vertex
+shader `38D08AC51498648C`). A pixel whose alpha is 1 or more gets its motion from the depth and constants 154-159 and
+takes, in a loop of three steps, two samples a step along it (one for each scale of constant 159), each weighted by the
+mark in its alpha; the result is their mean with the pixel itself. The other pixels (the car) take their four neighbours.
+
+- **Setting:** `pgr4_motion_blur` (0 High: the game's 6 samples, 1 Low: 3 of them, the scales in turn, 2 Off: none), the
+  game menu's Motion blur row under the anti-aliasing rows (`src/pgr4_menu_rows.h`, 12 languages; set by `renut_app.h`
+  through `SetGameMenuRows`), applied at once. After pgr3-nx's `pgr3_motion_blur`.
+- **How:** `tools/deko3d_glsl_opt.py` pass `mbloop` gives that shader constant 1420 (a sample not taken is `vec4(0)`: its
+  mark is 0, so it weighs nothing); `render/draw.cpp` puts the level in the pipeline key (`sasrt_words[35]` bits 8-9) for
+  that pixel shader, `render/pipeline.cpp` hands it over as specialisation constant 1420. In-run A/B 632: the menu's level
+  in the on half, High in the off half. The Switch's renderer only.
+- **Checked:** with the constant 0, uam's output for the shader is byte-identical to before; of the 1,004 shaders only
+  this one changed (`app/out/renut_switch/deko3d_glsl.bin` rebuilt; the old one in `out/mb_1217/before`). Ryujinx, build
+  `sw-mb1`: `emu_mb_off` (Off against High, A/B 632) and `emu_mb_low`: the variants with `1420 2u` / `1420 1u` compiled
+  and drawn, no error but the usual two. Not done: the row seen on screen, a console measurement (the help text gives
+  sample counts only).
+- **For a release:** the web installer has its own copy of the shader tool (`pgr4-nx-installer/py`, kept in step by its
+  `tools/sync_from_base.py`); without the pass the row does nothing for a package made there. The console's variant cache
+  compiles the shader's new variants on first use.

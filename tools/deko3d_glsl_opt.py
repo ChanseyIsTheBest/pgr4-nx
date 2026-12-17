@@ -4649,6 +4649,51 @@ def pass_nan7e3(text):
     return text.replace(old, '    // pgr3 nan7e3: NaN -> 0 by the clamp itself (FMNMX / .SAT)\n', 1)
 
 
+# pgr4-nx (2026-12-17, the user: "Yes, add it" - a motion blur setting like PGR3's): PGR4's motion blur is one full-screen
+# pixel shader (9C1A27C28C3DB0E2, drawn once a frame over the resolved scene and its depth, before the HUD's 3D parts).
+# A pixel whose alpha is 1 or more takes, in a loop of three steps, two samples a step along its motion (the motion from
+# the depth and constants 154-159; one sample for each of the two scales of constant 159), each weighted by the mark in
+# its alpha (floor(alpha)), and the result is the weighted mean with the pixel itself. The other pixels (the car) take
+# their four neighbours instead; that part is left as it is.
+_MBLOOP_SHADERS = {'9C1A27C28C3DB0E2'}
+_MBLOOP_STEP = re.compile(r'\n        if \((_\d+) < 3\)\n        \{\n')
+_MBLOOP_TAP = re.compile(r'\n                if \(true\)\n                \{\n                    vec4 _\d+ = texture\(dk_tex_b0, ')
+_MBLOOP_ELSE = re.compile(r'\n                else\n                \{\n                    (_\d+) = ([^;\n]+);\n                \}')
+
+
+def pass_mbloop(text, name=None):
+    """pgr4-nx (2026-12-17, the game menu's Motion blur row; NOT exact unless constant 1420 is 0): the motion blur's
+    samples by constant 1420 (pgr4_motion_blur). 0 High: the shader as before (both samples of every step). 1 Low: one
+    sample a step, the scales in turn (the first scale at steps 1 and 3, the second at step 2): 3 samples of 6. 2 Off:
+    none, the pixel alone. A sample not taken is vec4(0): its mark is 0, so it weighs nothing and the mean is of the
+    samples taken."""
+    if not name or name.upper() not in _MBLOOP_SHADERS or 'g_pgr4MbMode' in text:
+        return text
+    step = _MBLOOP_STEP.findall(text)
+    taps = [m.start() for m in _MBLOOP_TAP.finditer(text)]
+    if len(step) != 1 or len(taps) != 2:
+        return text
+    out = text
+    for k in (1, 0):  # from the end: the earlier offset stays
+        at = taps[k]
+        e = _MBLOOP_ELSE.search(out, at)
+        nxt = taps[k + 1] if k + 1 < len(taps) else len(out)
+        if not e or e.start() > nxt:
+            return text
+        out = out[:e.start(2)] + 'vec4(0.0)' + out[e.end(2):]
+        head = '\n                if (true)'
+        if out[at:at + len(head)] != head:
+            return text
+        cond = 'g_pgr4MbMode == 0u || (g_pgr4MbMode == 1u && (%s & 1) == %d)' % (step[0], k)
+        out = out[:at] + '\n                if (' + cond + ')' + out[at + len(head):]
+    decl = ('#ifndef SPIRV_CROSS_CONSTANT_ID_1420\n#define SPIRV_CROSS_CONSTANT_ID_1420 0u\n#endif\n'
+            'const uint g_pgr4MbMode = SPIRV_CROSS_CONSTANT_ID_1420;\n\n')
+    at = out.find('\nvoid main()')
+    if at < 0:
+        return text
+    return out[:at + 1] + decl + out[at + 1:]
+
+
 _SA_TYPES = r'(?:float|vec[234]|int|ivec[234]|uint|uvec[234]|bool|bvec[234])'
 _SA_DEF = re.compile(r'^(\s*)(' + _SA_TYPES + r') (_\d+) = (.*);$')
 _SA_ATOM = re.compile(r'(?:(_\d+)(?:\.[xyzw]{1,4})?|-?\d+\.\d+(?:e[-+]?\d+)?|-?\d+u?|true|false|'
@@ -5152,6 +5197,7 @@ PASSES = [
     ('selconst', pass_selconst),  # port 538 (pgr3-nx): exact but +0.63 % pixel code: not in DEFAULT
     ('clamp7e3', pass_clamp7e3),  # dishonored-nx (2026-10-31; port 106): constant 990, the last pixel pass
     ('nan7e3', pass_nan7e3),  # port 538 (pgr3-nx): after clamp7e3
+    ('mbloop', pass_mbloop),  # pgr4-nx (2026-12-17): the motion blur's samples, constant 1420 (0: as before)
     ('dmc_pwl_fast', pass_dmc_pwl_fast),  # dmc_devil-nx: DMC_GLSL_PWL_FAST=1 only (NOT exact), no constant
     ('invariant', pass_invariant),  # dishonored-nx (2026-10-30; port 100): vertex shaders, no constant
 ]
@@ -5175,6 +5221,7 @@ STAGE_OF['twinsel'] = 'frag'  # banjo-nx (2026-11-23)
 STAGE_OF['rcpzero'] = 'frag'  # S4ep2-XBLA-nx
 STAGE_OF['dmc_pwl_fast'] = 'frag'  # dmc_devil-nx
 STAGE_OF['nan7e3'] = 'frag'  # port 538 (pgr3-nx)
+STAGE_OF['mbloop'] = 'frag'  # pgr4-nx (2026-12-17)
 STAGE_OF['vfetchbound'] = 'vert'  # port 538 (pgr3-nx)
 STAGE_OF['scalespec'] = 'frag'  # ssasr-nx (2026-11-30): the words are the pixel shader's fetches'
 STAGE_OF['vfetch'] = 'vert'  # ssasr-nx (2026-11-30): bound fetches are the vertex shader's
@@ -5217,7 +5264,7 @@ def optimise(text, passes=DEFAULT, stage=None, name=None):
     for pname, fn in PASSES:
         if pname in names and STAGE_OF.get(pname, stage) == stage and pname not in skip:
             text = fn(text, name) if fn in (pass_gpr32, pass_lightbranch, pass_nullps, pass_skinonce, pass_nofxaa,
-                                            pass_noearly, pass_twinsel) else fn(text)
+                                            pass_noearly, pass_twinsel, pass_mbloop) else fn(text)
     return text
 
 
