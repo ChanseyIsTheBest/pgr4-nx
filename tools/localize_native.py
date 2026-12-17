@@ -1026,14 +1026,28 @@ def calls_struct(entry, member_set, externs, hand, refs=()):
                          'S& s, R&... r) { f_%s(ctx, base, s, r...); }' % (c, c))
             continue
         lines.append('  template <class S>')
-        if c in member_set and c in hand:
+        # pgr3-nx (2026-12-16, the SDK library natives). Two cases the struct did not know:
+        #   - a callee named by its __imp__ entry (__imp__sub_X: the original's statement calls the implementation, past any
+        #     hook): when sub_X is a member of this closure it runs as its copy f_sub_X, as in the original's logged form
+        #     (a real call would stop the native's logged run where the original's goes on: the guard then reports the two
+        #     paths as different). No native is asked: the original calls the function itself.
+        #   - a callee whose own native calls guest functions needs ITS Calls struct, which this header does not declare
+        #     (itself is the one exception, the node loop above): it runs as its copy too.
+        plain = c[7:] if c.startswith('__imp__sub_') else c
+        nested = plain in hand and bool(hand[plain].get('calls')) and hand[plain]['id'] != entry['id']
+        if c == plain and c in member_set and c in hand and not nested:
             # A callee with a native of its own (the node loop's child mixers: itself): the native first, as at the
             # copies' own call sites.
             lines.append('  [[gnu::always_inline]] static inline void %s(PPCContext& __restrict ctx, uint8_t* base, '
                          'S& s) { if (!%s(ctx, base, s)) f_%s(ctx, base, s); }' % (c, native_call(hand[c]), c))
-        elif c in member_set:
+        elif c in member_set and not nested:
             lines.append('  [[gnu::always_inline]] static inline void %s(PPCContext& __restrict ctx, uint8_t* base, '
                          'S& s) { f_%s(ctx, base, s); }' % (c, c))
+        elif plain in member_set and plain not in refs and entry['id'].startswith('S'):
+            # The two new cases, for the SDK library natives only (ids S<address>): the tree's earlier natives keep the
+            # real calls they were measured with. A member that takes its registers by reference stays a real call.
+            lines.append('  [[gnu::always_inline]] static inline void %s(PPCContext& __restrict ctx, uint8_t* base, '
+                         'S& s) { f_%s(ctx, base, s); }' % (c, plain))
         else:
             externs.add(c)
             # The generated function by its global name: inside the struct the bare name is the member itself.

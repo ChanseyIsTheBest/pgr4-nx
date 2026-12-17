@@ -126,6 +126,14 @@ extern std::atomic<int> g_ab_off;
 // the render thread): the draw path's checks read this one, which the compiler can keep in a register between them.
 extern int g_ab_off_plain;
 #endif
+// pgr4-nx (2026-12-16): the SDK library natives' groups (cpu/hot/sdk/pgr4_sdk_natives.h), a bit each: set, off. -1: not read yet.
+extern int g_pgr4_sdk_off;
+int Pgr4SdkInit();
+// pgr4-nx (2026-12-16): the faster library natives (cpu/hot/fast/), a bit each: set, off. Bit 63: not read yet.
+extern uint64_t g_pgr4_fast_off;
+uint64_t Pgr4FastInit();
+// pgr4-nx (2026-12-16): bytes the LZX decoder was asked for so far (the in-run A/B reads the loaders' time per decoded KB)
+extern uint64_t g_pgr4_lzx_bytes;
 // pgr4-nx (2026-12-09, the 20 ms goal; pgr4_draw_switch_table, A/B 544): the draw path's fixed switches (a key read once,
 // with the A/B half) as a byte each in one 128-byte table: 0 not asked yet in this half, 1 off, 2 on. Each kept its own
 // function-local static (its value and its guard), ~40 of them over ~11 MB of the data segment: a line apiece that a

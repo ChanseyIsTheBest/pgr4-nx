@@ -824,6 +824,12 @@ void WriteCounts() {
 
 }  // namespace
 
+// pgr4-nx (2026-12-16; blur-nx 2026-11-16): banjo_hot_guest.h. The natives the guard cannot compare decline while a guarded
+// call runs on this thread, so the guard compares the exact copy with the original and they run only outside the compares.
+#if BANJO_HOT_GUARD_FORMS
+bool GuardBusy() noexcept { return Thread().depth != 0; }
+#endif
+
 Hook::Hook(const char* name_, const char* key_, PPCFunc* orig_, void (*native_)(PPCContext&, uint8_t*),
            void (*native_logged_)(PPCContext&, uint8_t*, Logged&),
            void (*reference_logged_)(PPCContext&, uint8_t*, Logged&), void (*native_counted_)(PPCContext&, uint8_t*),
@@ -1574,7 +1580,51 @@ void ForEachKey(void (*row)(void* user, const char* key, bool own), void* user) 
   for (uint32_t k = 0; k < ::banjo::hand::kNatives; ++k) row(user, ::banjo::hand::kKeys[k], ::banjo::hand::Own(k));
 }
 
+// pgr4-nx (2026-12-16): the SDK library natives' tally (cpu/hot/sdk/pgr4_sdk_natives.h; PC builds only), with every sixth report.
+#if !defined(__SWITCH__)
+}  // namespace banjo::hot (reopened below)
+namespace banjo::hand {
+uint64_t g_sdk_tally[std::size(kSdkAddress)][2];
+}
+namespace banjo::hot {
+static void SdkTallyReport() {
+  static unsigned turn = 0;
+  if (++turn % 6 != 0) return;
+  std::string line;
+  unsigned shown = 0;
+  for (size_t i = 0; i < std::size(::banjo::hand::kSdkAddress); ++i) {
+    const uint64_t asked = ::banjo::hand::g_sdk_tally[i][0], took = ::banjo::hand::g_sdk_tally[i][1];
+    if (asked == 0) continue;
+    line += fmt::format(" {:08X}:{}/{}", ::banjo::hand::kSdkAddress[i], took, asked);
+    if (++shown % 10 == 0) { REXLOG_INFO("[sdk tally] native answered / asked:{}", line); line.clear(); }
+  }
+  if (!line.empty()) REXLOG_INFO("[sdk tally] native answered / asked:{}", line);
+}
+#else
+static void SdkTallyReport() {}
+#endif
+// pgr4-nx (2026-12-16): the faster library natives' counters that are not zero (cpu/hot/fast/, PGR4_FAST_STAT), all builds.
+static void FastStatReport() {
+  std::string line;
+  unsigned shown = 0;
+  for (unsigned k = 0; k < ::banjo::hand::kFastStats; ++k) {
+    const uint64_t v = ::banjo::hand::g_pgr4_fast_stat[k];
+    if (v == 0) continue;
+    line += fmt::format(" {}:{}", k, v);
+    if (++shown % 16 == 0) { REXLOG_INFO("[fast natives] counter:count{}", line); line.clear(); }
+  }
+  if (!line.empty()) REXLOG_INFO("[fast natives] counter:count{}", line);
+}
 void Report() {
+  // pgr4-nx (2026-12-16): the tally at most once in 10 s. Report() is asked at every guarded call in a guard run, and the tally
+  // alone filled and rotated the whole log there (run verify_sdk1: 460,000 lines; PGR3 had the same on the same day).
+  static std::atomic<int64_t> diag_last_ms{0};
+  int64_t diag_last = diag_last_ms.load(std::memory_order_relaxed);
+  const int64_t diag_now = NowMs();
+  if (diag_now - diag_last >= 10000 && diag_last_ms.compare_exchange_strong(diag_last, diag_now, std::memory_order_relaxed)) {
+    SdkTallyReport();
+    FastStatReport();
+  }
 #if BANJO_HOT_IN_PLACE
   // Port 81: nothing is counted in place (no hook: no guard, no counting form). The start-up notes said what the build
   // has; they come here if the "[enhancements]" line never ran.

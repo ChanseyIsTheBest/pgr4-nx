@@ -1197,6 +1197,48 @@ DrawSwitchTable g_draw_switches;
 void ResetDrawSwitches() {
   std::memset(g_draw_switches.v, 0, kDsCount);  // (kDsTableOn stays)
 }
+// pgr4-nx (2026-12-16, the user: "write natives for all the library sdk shared code"): the SDK library natives' group switch
+// (cpu/hot/sdk/pgr4_sdk_natives.h, banjo::hand::SdkOn): bit g set = group g off. In-run A/B 620-625 turn one group off in
+// their off half. pgr4_sdk_natives_off is the word a run starts with (63: all of them off).
+int g_pgr4_sdk_off = -1;  // -1: not read yet (Pgr4SdkInit at the first native's first call, or the first A/B half)
+int g_pgr4_sdk_off_base = -1;
+REXCVAR_DEFINE_INT32(pgr4_sdk_natives_off, 0, "Banjo/Enhancements",
+                     "PGR4: SDK library natives switched off, a bit a group (1 C runtime, 2 maths, 4 printf, 8 XAudio loops, 16 XAudio glue, 32 Direct3D-side)");
+int Pgr4SdkInit() {
+  g_pgr4_sdk_off_base = int(REXCVAR_GET(pgr4_sdk_natives_off)) & 63;
+  if (g_pgr4_sdk_off < 0) g_pgr4_sdk_off = g_pgr4_sdk_off_base;
+  return g_pgr4_sdk_off;
+}
+// pgr4-nx (2026-12-16, the user: "only do speed rewrites for ones that actually run"): the faster library natives of
+// cpu/hot/fast/ (banjo::hand::FastOn(bit), PGR4_FAST_ON): bit b set = native b off, and its older native (or, where there
+// was none, the generated code) runs. Bits: 0 XAudio's reverb, 1-7 its router and sources, 8-24 the C runtime, 25-31 the
+// maths functions, 32-55 the system layer (the LZX decompressor, block copies), 56-62 XAudio's glue. The five cvars are the
+// word a run starts with; in-run A/B 626-631 turn a group off in their off half. Bit 63 of the word: not read yet.
+uint64_t g_pgr4_fast_off = 1ull << 63;
+uint64_t g_pgr4_fast_off_base = 1ull << 63;
+REXCVAR_DEFINE_INT32(pgr4_fast_off_audio, 0, "Banjo/Enhancements",
+                     "PGR4: faster XAudio natives switched off, a bit each (1 the reverb, 2-128 the router and the sources)");
+REXCVAR_DEFINE_INT32(pgr4_fast_off_crt, 0, "Banjo/Enhancements",
+                     "PGR4: faster C runtime natives switched off, a bit each (17 bits)");
+REXCVAR_DEFINE_INT32(pgr4_fast_off_sys, 0, "Banjo/Enhancements",
+                     "PGR4: faster system-layer natives switched off, a bit each (24 bits: 1 the LZX symbol loop, 2 the block copy, ...)");
+REXCVAR_DEFINE_INT32(pgr4_fast_off_math, 0, "Banjo/Enhancements",
+                     "PGR4: faster maths natives switched off, a bit each (1 fmod, 2 exp, 4 atan, 8 sin, 16 cos, 32 atan2, 64 log)");
+REXCVAR_DEFINE_INT32(pgr4_fast_off_glue, 0, "Banjo/Enhancements",
+                     "PGR4: faster XAudio glue natives switched off, a bit each (7 bits)");
+// A/B 626 the reverb, 627 the router, the sources and the glue, 628 the C runtime, 629 the system layer, 630 all, 631 maths
+static constexpr uint64_t kPgr4FastGroup[6] = {1ull, 0x7F000000000000FEull, 0x1FFFF00ull, 0xFFFFFF00000000ull,
+                                               0x7FFFFFFFFFFFFFFFull, 0xFE000000ull};
+// The bytes the LZX decoder's symbol loops were asked for so far: their wrappers (cpu/hot/sdk/pgr4_sdk_natives.h) add r5 at
+// every call, whether the native or the generated code then runs. For the A/B's "lzx KB a frame".
+uint64_t g_pgr4_lzx_bytes = 0;
+uint64_t Pgr4FastInit() {
+  g_pgr4_fast_off_base = (uint64_t(REXCVAR_GET(pgr4_fast_off_audio)) & 0xFFull) | (uint64_t(REXCVAR_GET(pgr4_fast_off_crt)) & 0x1FFFFull) << 8 |
+                         (uint64_t(REXCVAR_GET(pgr4_fast_off_sys)) & 0xFFFFFFull) << 32 |
+                         (uint64_t(REXCVAR_GET(pgr4_fast_off_math)) & 0x7Full) << 25 | (uint64_t(REXCVAR_GET(pgr4_fast_off_glue)) & 0x7Full) << 56;
+  if (g_pgr4_fast_off >> 63) g_pgr4_fast_off = g_pgr4_fast_off_base;
+  return g_pgr4_fast_off;
+}
 
 namespace {
 
@@ -1259,6 +1301,8 @@ struct Stats {
     double cpu_ms = 0.0;  // banjo-nx (2026-10-28): every registered thread's CPU time in the half (Switch)
     double main_ms = 0.0;  // pgr4-nx (2026-12-10): the main game thread's CPU time in the half (Switch)
     double stage_ms = 0.0;  // pgr4-nx (2026-12-10): the deko3d command stage's CPU time in the half (core 3)
+    double named_ms[3] = {0.0, 0.0, 0.0};  // pgr4-nx (2026-12-16): XAudio's thread, the loaders, the sim thread in the half
+    uint64_t lzx_bytes = 0;  // pgr4-nx (2026-12-16): bytes the LZX decoder's symbol loops were asked for in the half
     uint64_t draws = 0;   // sasrt-nx (2026-11-09; port 54): the half's draws (g_ab_draws)
   };
   Half total, halves[2];   // halves[1]: the part on, [0]: off
@@ -1275,6 +1319,8 @@ struct Stats {
   uint64_t cpu_mark = 0;  // banjo-nx (2026-10-28): TotalThreadTicks at the half's start
   uint64_t main_mark = 0;  // pgr4-nx (2026-12-10): the main game thread's ticks at the half's start
   uint64_t stage_mark = 0;  // pgr4-nx (2026-12-10): the stage thread's ticks at the half's start
+  uint64_t named_mark[3] = {0, 0, 0};  // pgr4-nx (2026-12-16): the named threads' ticks at the half's start
+  uint64_t lzx_mark = 0;  // pgr4-nx (2026-12-16): the decoder's byte counter at the half's start
 };
 Stats g_stats;
 
@@ -1294,6 +1340,46 @@ uint64_t MainThreadTicks() {
 #if REX_PLATFORM_SWITCH
   return os::switch_cpu_profiler::CurrentThreadTicks();
 #else
+  return 0;
+#endif
+}
+// pgr4-nx (2026-12-16, the faster library natives): the CPU ticks so far of a guest thread found by its registered name:
+// 0 XAudio's thread (XT@8291DA20), 1 the loaders (XT@823C9B58, summed), 2 the sim thread (XT@827FF688: pow's main callers).
+// 0: not found (yet), or not on the Switch.
+uint64_t NamedThreadTicks(int which) {
+#if REX_PLATFORM_SWITCH
+  // Every registered thread of the name (the game starts two loaders). The call that looks the threads up returns 0, so the
+  // half it falls in is not counted (the caller adds a difference only from a mark that is not 0).
+  static const char *const kName[3] = {"XT@8291DA20", "XT@823C9B58", "XT@827FF688"};
+  constexpr int kNamedMax = 4;
+  static uint32_t handle[3][kNamedMax];
+  static int count[3] = {0, 0, 0};
+  static unsigned calls[3] = {0, 0, 0};
+  if (count[which] == 0 || ++calls[which] % 16u == 0u) {  // also now and then: a thread of the name may start later
+    static os::switch_cpu_profiler::ThreadInfo info[128];
+    const size_t n = os::switch_cpu_profiler::CopyThreads(info, 128);
+    uint32_t found[kNamedMax];
+    int k = 0;
+    for (size_t i = 0; i < n && k < kNamedMax; ++i)
+      if (!std::strncmp(info[i].name, kName[which], 11)) found[k++] = info[i].handle;
+    if (k != count[which] || std::memcmp(found, handle[which], sizeof(uint32_t) * size_t(k)) != 0) {
+      std::memcpy(handle[which], found, sizeof(uint32_t) * size_t(k));
+      count[which] = k;
+      return 0;
+    }
+  }
+  uint64_t sum = 0;
+  for (int i = 0; i < count[which]; ++i) {
+    const uint64_t ticks = os::switch_cpu_profiler::ThreadTicksOfHandle(handle[which][i]);
+    if (!ticks) {  // a thread ended: the threads are looked up again at the next call
+      count[which] = 0;
+      return 0;
+    }
+    sum += ticks;
+  }
+  return sum;
+#else
+  (void)which;
   return 0;
 #endif
 }
@@ -1596,6 +1682,18 @@ const char *AbName(int target) {
   case 610: return "the setters' switches and globals from one cache line (pgr4_setter_hot_line)";
   case 611: return "the draw push's switches from one line, the tile twin hook only when armed (pgr4_push_hot_line)";
   case 612: return "the drawing device's slot and bytes from the setter line in DeviceAt (pgr4_setter_device_cached)";
+  case 620: return "pgr4 sdk natives: the C runtime (strings, ctype, float helpers)";
+  case 621: return "pgr4 sdk natives: maths and pow";
+  case 622: return "pgr4 sdk natives: printf and number parsing";
+  case 623: return "pgr4 sdk natives: XAudio's sample loops and converters";
+  case 624: return "pgr4 sdk natives: XAudio's glue and the C++ runtime beside it";
+  case 625: return "pgr4 sdk natives: the Direct3D-side maths and copies";
+  case 626: return "pgr4 faster natives: XAudio's reverb";
+  case 627: return "pgr4 faster natives: XAudio's router, sources and glue";
+  case 628: return "pgr4 faster natives: the C runtime";
+  case 629: return "pgr4 faster natives: the system layer (LZX decompressor, block copy)";
+  case 630: return "pgr4 faster natives: all of them";
+  case 631: return "pgr4 faster natives: maths (fmod, exp, atan, sin, cos)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1669,6 +1767,14 @@ void AbApply(int target, bool on) {
 #else
   (void)target;
   (void)on;
+#endif
+#if !defined(SSASR_NO_AB)
+  // pgr4-nx (2026-12-16): A/B 620-625, one group of the SDK library natives off in the off half
+  if (g_pgr4_sdk_off_base < 0) Pgr4SdkInit();
+  g_pgr4_sdk_off = on || target < 620 || target > 625 ? g_pgr4_sdk_off_base : g_pgr4_sdk_off_base | 1 << (target - 620);
+  // pgr4-nx (2026-12-16): A/B 626-631, a group of the faster library natives off in the off half
+  if (g_pgr4_fast_off_base >> 63) Pgr4FastInit();
+  g_pgr4_fast_off = on || target < 626 || target > 631 ? g_pgr4_fast_off_base : g_pgr4_fast_off_base | kPgr4FastGroup[target - 626];
 #endif
   // banjo-nx (2026-11-20): the GPU round's On() answers follow the half (before ApplyPlume, which asks them)
   if (sasrt::gpu_round::g_latched_ready.load(std::memory_order_acquire))
@@ -1777,6 +1883,17 @@ void StatsGameFrame() {
     if (g_stats.stage_mark && stage > g_stats.stage_mark)
       g_stats.halves[OnHalfLocked()].stage_ms += double(stage - g_stats.stage_mark) / 19200.0;
     g_stats.stage_mark = stage;
+    for (int k = 0; k < 3; ++k) {  // pgr4-nx (2026-12-16)
+      const uint64_t named = NamedThreadTicks(k);
+      if (g_stats.named_mark[k] && named > g_stats.named_mark[k])
+        g_stats.halves[OnHalfLocked()].named_ms[k] += double(named - g_stats.named_mark[k]) / 19200.0;
+      g_stats.named_mark[k] = named;
+    }
+    {  // pgr4-nx (2026-12-16): the LZX decoder's output in the half (cpu/hot/sdk/pgr4_sdk_natives.h counts it)
+      const uint64_t lzx = __atomic_load_n(&g_pgr4_lzx_bytes, __ATOMIC_RELAXED);
+      if (g_stats.lzx_mark && lzx > g_stats.lzx_mark) g_stats.halves[OnHalfLocked()].lzx_bytes += lzx - g_stats.lzx_mark;
+      g_stats.lzx_mark = lzx ? lzx : 1;
+    }
     g_stats.half ^= 1;
     g_stats.half_start = now;
     // banjo-nx (2026-10-20, banjo_renut_ab_targets): after a target's off half (on, then off), the next target, on.
@@ -1793,6 +1910,10 @@ void StatsGameFrame() {
         to.cpu_ms += from.cpu_ms;
         to.main_ms += from.main_ms;  // pgr4-nx (2026-12-10)
         to.stage_ms += from.stage_ms;
+        to.named_ms[0] += from.named_ms[0];  // pgr4-nx (2026-12-16)
+        to.named_ms[1] += from.named_ms[1];
+        to.named_ms[2] += from.named_ms[2];
+        to.lzx_bytes += from.lzx_bytes;
         to.draws += from.draws;  // sasrt-nx (2026-11-09; port 54)
         g_stats.halves[h] = {};
       }
@@ -1954,6 +2075,18 @@ void StatsGameFrame() {
                                   : std::string()) +
                              (h.stage_ms > 0.0 && h.game_frames  // pgr4-nx (2026-12-10): core 3's deko3d stage
                                   ? fmt::format(", stage thread {:.2f} ms a frame", h.stage_ms / double(h.game_frames))
+                                  : std::string()) +
+                             (h.named_ms[0] > 0.0 && h.game_frames  // pgr4-nx (2026-12-16): XAudio's thread, the loader
+                                  ? fmt::format(", xaudio thread {:.3f} ms a frame", h.named_ms[0] / double(h.game_frames))
+                                  : std::string()) +
+                             (h.named_ms[1] > 0.0 && h.game_frames
+                                  ? fmt::format(", loader thread {:.3f} ms a frame", h.named_ms[1] / double(h.game_frames))
+                                  : std::string()) +
+                             (h.named_ms[2] > 0.0 && h.game_frames
+                                  ? fmt::format(", sim thread {:.3f} ms a frame", h.named_ms[2] / double(h.game_frames))
+                                  : std::string()) +
+                             (h.lzx_bytes && h.game_frames
+                                  ? fmt::format(", lzx {:.2f} KB a frame", double(h.lzx_bytes) / 1024.0 / double(h.game_frames))
                                   : std::string()),
                          // sasrt-nx (2026-11-09; port 54): the half's load, so halves that caught different
                          // scenes can be compared per draw
@@ -1985,6 +2118,18 @@ void StatsGameFrame() {
                                   : std::string()) +
                              (h.stage_ms > 0.0 && h.game_frames  // pgr4-nx (2026-12-10): core 3's deko3d stage
                                   ? fmt::format(", stage thread {:.2f} ms a frame", h.stage_ms / double(h.game_frames))
+                                  : std::string()) +
+                             (h.named_ms[0] > 0.0 && h.game_frames  // pgr4-nx (2026-12-16): XAudio's thread, the loader
+                                  ? fmt::format(", xaudio thread {:.3f} ms a frame", h.named_ms[0] / double(h.game_frames))
+                                  : std::string()) +
+                             (h.named_ms[1] > 0.0 && h.game_frames
+                                  ? fmt::format(", loader thread {:.3f} ms a frame", h.named_ms[1] / double(h.game_frames))
+                                  : std::string()) +
+                             (h.named_ms[2] > 0.0 && h.game_frames
+                                  ? fmt::format(", sim thread {:.3f} ms a frame", h.named_ms[2] / double(h.game_frames))
+                                  : std::string()) +
+                             (h.lzx_bytes && h.game_frames
+                                  ? fmt::format(", lzx {:.2f} KB a frame", double(h.lzx_bytes) / 1024.0 / double(h.game_frames))
                                   : std::string()),
                          // sasrt-nx (2026-11-09; port 54): the half's load, so halves that caught different
                          // scenes can be compared per draw

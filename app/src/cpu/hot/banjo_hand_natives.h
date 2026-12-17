@@ -67,6 +67,16 @@ namespace banjo::renut_gpu {
 extern std::atomic<int> g_ab_off;
 }  // namespace banjo::renut_gpu
 #endif
+// pgr4-nx (2026-12-16): the SDK library natives' groups, a bit each: set, off (cpu/hot/sdk/pgr4_sdk_natives.h).
+namespace banjo::renut_gpu {
+extern int g_pgr4_sdk_off;
+int Pgr4SdkInit();
+// pgr4-nx (2026-12-16): the faster library natives (cpu/hot/fast/), a bit each: set, off. Bit 63: not read yet.
+extern uint64_t g_pgr4_fast_off;
+uint64_t Pgr4FastInit();
+// pgr4-nx (2026-12-16): bytes the LZX decoder was asked for so far (the in-run A/B reads the loaders' time per decoded KB)
+extern uint64_t g_pgr4_lzx_bytes;
+}  // namespace banjo::renut_gpu
 
 namespace banjo::hand {
 
@@ -5332,3 +5342,25 @@ template <class S>
 // PGR4_NATIVES_NEXT
 
 }  // namespace banjo::hand
+
+// pgr4-nx (2026-12-16): the SDK library natives (C runtime, maths, printf, XAudio, the C++ runtime beside it, Direct3D-side
+// maths), cpu/hot/sdk/. Their group switch first: a set bit of g_pgr4_sdk_off turns a group off.
+namespace banjo::hand {
+[[gnu::always_inline]] inline bool SdkOn(unsigned group) {
+  int word = ::banjo::renut_gpu::g_pgr4_sdk_off;
+  if (word < 0) [[unlikely]] word = ::banjo::renut_gpu::Pgr4SdkInit();
+  return ((unsigned(word) >> group) & 1u) == 0u;
+}
+// pgr4-nx (2026-12-16): the faster library natives (cpu/hot/fast/): a bit each of g_pgr4_fast_off, set = off; and their
+// counters (calls taken, declines, fast-path refusals: the numbers each header's notes list), printed with the [hot] report.
+[[gnu::always_inline]] inline bool FastOn(unsigned bit) {
+  uint64_t word = ::banjo::renut_gpu::g_pgr4_fast_off;
+  if (word >> 63) [[unlikely]] word = ::banjo::renut_gpu::Pgr4FastInit();
+  return ((word >> bit) & 1u) == 0u;
+}
+inline constexpr unsigned kFastStats = 6400;
+inline uint64_t g_pgr4_fast_stat[kFastStats];
+}  // namespace banjo::hand
+#define PGR4_FAST_ON(bit) (::banjo::hand::FastOn(bit))
+#define PGR4_FAST_STAT(k) (++::banjo::hand::g_pgr4_fast_stat[(k)])
+#include "cpu/hot/sdk/pgr4_sdk_natives.h"
