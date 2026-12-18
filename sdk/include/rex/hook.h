@@ -114,6 +114,18 @@
   REX_STUB_RETURN(name, retval)              \
   static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
 
+// Port 582: a stub that returns `retval` while `on` (read at its first call: a key), else leaves r3 as REX_STUB does.
+#define REX_EXPORT_STUB_RETURN_IF(name, on, retval)                                   \
+  extern "C" REX_FUNC(name) {                                                         \
+    (void)base;                                                                       \
+    static const bool rex_stub_on_ = (on);                                            \
+    if (REX_STUB_FIRST_CALL())                                                        \
+      REXKRNL_WARN("{} STUB{}", #name, rex_stub_on_ ? " - the console's answer" : ""); \
+    if (rex_stub_on_)                                                                 \
+      ctx.r3.u64 = static_cast<uint32_t>(retval);                                     \
+  }                                                                                   \
+  static rex::ppc::detail::PPCFuncRegistrar _ppc_reg_##name(#name, &name);
+
 namespace rex {
 
 //=============================================================================
@@ -159,7 +171,7 @@ struct ImportFunction<R(Args...)> {
   R operator()(PPCContext& ctx, uint8_t* base, Args... args) const {
     auto tpl = std::make_tuple(args...);
     _translate_args_to_guest(ctx, base, tpl);
-    fn(ctx, base);
+    CallGuest(&fn, ctx, base);  // (game-code idea 267: rex/ppc/fixed_ctx.h)
     if constexpr (std::is_void_v<R>) {
       return;
     } else if constexpr (is_precise_v<R>) {
@@ -190,7 +202,7 @@ struct ImportFunction<R(Args...)> {
 
     auto tpl = std::make_tuple(args...);
     _translate_args_to_guest(ctx, base, tpl);
-    fn(ctx, base);
+    CallGuest(&fn, ctx, base);  // (game-code idea 267: rex/ppc/fixed_ctx.h)
 
     parentCtx->fpscr = ctx.fpscr;
 

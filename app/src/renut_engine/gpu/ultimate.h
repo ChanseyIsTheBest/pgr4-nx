@@ -45,22 +45,24 @@ bool Deko3DVolumeAsArrayOn();  // sasrt_renut_deko3d_volume_as_array (sasrt-nx; 
 bool VsKillAndOn();  // banjo_deko3d_vs_kill_and (vivapinata-nx): constant 914 of the deko3d shaders
 bool ExportOnlyDrawsOn();  // banjo_renut_export_only_draws (vivapinata-nx)
 bool VertexFiniteOn();  // banjo_renut_vertex_finite (vivapinata-nx)
-bool VertexHalvesOnePassOn();  // pgr4_vertex_halves_one_pass (pgr4-nx, A/B 487)
+bool VertexHalvesOnePassOn();  // renut_vertex_halves_one_pass (pgr4-nx, A/B 487)
 bool EdramClearOverlapOn();  // vivapinata_edram_clear_overlap (vivapinata-nx)
 bool DepthCoversColourOn();  // rr6_depth_covers_colour (rr6-nx)
 bool MissingInputW1On();  // keflings_renut_missing_input_w1 (keflings-nx)
-PGR4_SWITCH_HOT(LoopConstantsOn, ::banjo::renut_gpu::kDsLoopConstantsOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool Deko3DZeroStreamSlotOn();  // ncaa14_deko3d_zero_stream_slot (port 899; ncaa14-nx, 2026-12-09)
+RENUT_SWITCH_HOT(LoopConstantsOn, ::banjo::renut_gpu::kDsLoopConstantsOn)  // pgr4-nx (2026-12-09, the inlining pass)
 //  // halo3_renut_loop_constants (halo3-nx)
-PGR4_SWITCH_HOT(UserClipPlaneOn, ::banjo::renut_gpu::kDsUserClipPlane)  // pgr4-nx (2026-12-09)
+RENUT_SWITCH_HOT(UserClipPlaneOn, ::banjo::renut_gpu::kDsUserClipPlane)  // pgr4-nx (2026-12-09)
 //  // rr6_user_clip_plane (rr6-nx, vivapinata-nx)
 bool XmaCacheGovernorOn();  // blur_xma_cache_governor (blur-nx): the XMA frame cache under the memory governor
-PGR4_SWITCH_HOT(IlomiloClipDisableOn, ::banjo::renut_gpu::kDsIlomiloClipDisable)  // pgr4-nx (2026-12-09)
+RENUT_SWITCH_HOT(IlomiloClipDisableOn, ::banjo::renut_gpu::kDsIlomiloClipDisable)  // pgr4-nx (2026-12-09)
 //  // ilomilo_renut_clip_disable (ilomilo-nx): PA_CL_CLIP_CNTL clip_disable -> depth clamp
 bool IlomiloRectDepthClampOn();  // ilomilo_renut_rect_depth_clamp (ilomilo-nx): rectangle lists clamp depth
 bool IlomiloGsNoClipOn();  // ilomilo_renut_gs_no_clip (ilomilo-nx): the geometry shaders without the clip distance
 bool TextureSignsOn();     // sasrt_renut_texture_signs (sasrt-nx)
 bool TextureExpAdjustOn(); // sasrt_renut_texture_exp_adjust (sasrt-nx)
 bool TextureIntFormatOn(); // sasrt_renut_texture_int_format (sasrt-nx)
+bool TextureIntExactOn(); // renut_texture_int_exact (port 569)
 [[gnu::always_inline]] inline bool TargetGammaBiasOn() { return Ult().target_gamma_bias; }  // halo3_renut_target_gamma_bias (halo3-nx)
 bool TargetBiasRgbOn();  // blur_renut_target_bias_rgb (blur-nx, 2026-11-17): the bias on the colour too
 bool Fixed16FloatOn();  // sasrt_renut_fixed16_float (sasrt-nx)
@@ -95,7 +97,7 @@ bool Float32PointFilterOn();  // renut_float32_point_filter (sasrt-nx; row 38)
 bool DiagFormatsOn();  // renut_diag_formats (sasrt-nx; the diagnostic, logging only)
 bool ZeroLevelRecheckOn();  // dishonored_renut_zero_level_recheck (dishonored-nx; port 104)
 bool VertexReadableCheckOn();  // dishonored_renut_vertex_readable_check (dishonored-nx; port 101)
-PGR4_SWITCH_HOT(Clamp7e3On, ::banjo::renut_gpu::kDsClamp7e3)  // pgr4-nx (2026-12-09)
+RENUT_SWITCH_HOT(Clamp7e3On, ::banjo::renut_gpu::kDsClamp7e3)  // pgr4-nx (2026-12-09)
 //  // dishonored_renut_clamp_7e3 (dishonored-nx; port 106)
 [[gnu::always_inline]] inline bool DmcWideAlphaOn() {  // pgr4-nx (A/B 548)
   return DrawSwitchValue(kDsDmcWideAlpha, [] { return Ult().dmc_wide_alpha; });

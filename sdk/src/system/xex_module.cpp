@@ -38,12 +38,27 @@ REXCVAR_DEFINE_BOOL(switch_xex_hw_crypto, true, "Switch",
                     "the software forms (Gears-NX). false: the software forms, as before. Switch only")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 584 (upstream ReXGlue SDK v0.13.0 1ee4530, github.com/rexglue/rexglue-sdk, BSD-3-Clause): a title update's
+// delta lists, applied whole and checked first.
+REXCVAR_DEFINE_BOOL(xex_header_patch_whole_list, true, "Kernel",
+                    "Port 584 (upstream v0.13.0): a title update's header delta applies every entry of its list (up to "
+                    "the delta descriptor's size, never past the update's header). false: its first entry only, as "
+                    "before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(xex_delta_patch_bounds, true, "Kernel",
+                    "Port 584 (upstream v0.13.0): a title update's header and image deltas are checked first (each "
+                    "entry within its patch, its target and source within the header or image; the image move within "
+                    "the image; each block within the update's data); one out of range fails the update, logged, "
+                    "instead of writing past the buffer. false: unchecked, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
 #include <rex/runtime.h>
 #include <rex/system/export_resolver.h>
 #include <rex/system/flags.h>
+#include <rex/system/kernel_exact_rules.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/lzx.h>
 #include <rex/system/function_dispatcher.h>
@@ -343,9 +358,33 @@ int XexModule::ApplyPatch(XexModule* module) {
   // Apply header patch...
   uint32_t headerpatch_size = patch_header->info.compressed_len + 0xC;
 
+  // Port 584: the whole list (xex_header_patch_whole_list), never past the update's header; checked entries
+  // (xex_delta_patch_bounds) within the base's header buffer as it stands now.
+  const bool delta_bounds = REXCVAR_GET(xex_delta_patch_bounds);
+  const bool whole_list = REXCVAR_GET(xex_header_patch_whole_list);
+  if (whole_list || delta_bounds) {
+    const auto* info_bytes = reinterpret_cast<const uint8_t*>(&patch_header->info);
+    const auto* mem_begin = xex_header_mem_.data();
+    const auto* mem_end = mem_begin + xex_header_mem_.size();
+    const bool inside = info_bytes >= mem_begin && info_bytes < mem_end;
+    const size_t len =
+        inside ? rex::kernel_exact::XexHeaderPatchLength(
+                     patch_header->size, size_t(info_bytes - reinterpret_cast<const uint8_t*>(patch_header)),
+                     size_t(mem_end - info_bytes), patch_header->info.compressed_len, whole_list)
+               : 0;
+    if (len) {
+      headerpatch_size = uint32_t(len);
+    } else if (delta_bounds) {
+      REXLOG_ERROR("XEX header patch is out of range (descriptor size {:#x}); rejecting the patch",
+                   uint32_t(patch_header->size));
+      return 2;
+    }
+  }
+
   int result_code =
       lzxdelta_apply_patch(&patch_header->info, headerpatch_size,
-                           file_format_header->compression_info.normal.window_size, header_ptr);
+                           file_format_header->compression_info.normal.window_size, header_ptr,
+                           delta_bounds ? module->xex_header_mem_.size() : 0);
   if (result_code) {
     REXLOG_ERROR("XEX header patch application failed, error code {}", result_code);
     return result_code;
@@ -379,6 +418,16 @@ int XexModule::ApplyPatch(XexModule* module) {
       assert_always();
       return 6;
     }
+  }
+
+  // Port 584: the image deltas may touch the larger of the old and new images (both committed now); the image move
+  // stays inside them (xex_delta_patch_bounds).
+  const size_t image_span = std::max(original_image_size, new_image_size);
+  if (delta_bounds && patch_header->delta_image_source_offset &&
+      (uint64_t(patch_header->delta_image_source_offset) + patch_header->delta_image_source_size > image_span ||
+       uint64_t(patch_header->delta_image_target_offset) + patch_header->delta_image_source_size > image_span)) {
+    REXLOG_ERROR("XEX image patch source is out of range (image {:#x}); rejecting the patch", image_span);
+    return 9;
   }
 
   uint8_t orig_session_key[0x10];
@@ -454,6 +503,17 @@ int XexModule::ApplyPatch(XexModule* module) {
 
   // Now loop through each block and apply the delta patches inside
   while (cur_block->block_size) {
+    // Port 584: each block (its 24-byte info first) inside the update's data (xex_delta_patch_bounds).
+    if (delta_bounds) {
+      const size_t block_offset = size_t(p - input_buffer);
+      if (cur_block->block_size < 24 || block_offset > patch_length ||
+          cur_block->block_size > patch_length - block_offset) {
+        result_code = 9;
+        REXLOG_ERROR("XEX patch block at {:#x} (size {:#x}) is out of range of {:#x}", block_offset,
+                     uint32_t(cur_block->block_size), patch_length);
+        break;
+      }
+    }
     const auto* next_block = (const xex2_compressed_block_info*)p;
 
     // Compare block hash, if no match we probably used wrong decrypt key
@@ -476,7 +536,8 @@ int XexModule::ApplyPatch(XexModule* module) {
     // Apply delta patch
     result_code =
         lzxdelta_apply_patch((xex2_delta_patch*)p, block_data_size,
-                             file_format_header->compression_info.normal.window_size, base_exe);
+                             file_format_header->compression_info.normal.window_size, base_exe,
+                             delta_bounds ? image_span : 0);
     if (result_code) {
       break;
     }
@@ -919,6 +980,76 @@ int XexModule::ReadPEHeaders() {
   // DumpTLSDirectory(pImageBase, pNTHeader, (PIMAGE_TLS_DIRECTORY32)0);
   // DumpExportsSection(pImageBase, pNTHeader);
   return 0;
+}
+
+// Port 622 (f3-nx v1.0.2, YottaImoto/F3NX 5c276b60, its xex_module.cpp): see the header. Hardened: the new header's
+// security info and page descriptors inside it, the new image at most 256 MB, the image's growth allocated before
+// anything is written (a failure there changes nothing).
+bool XexModule::ReplaceHeaderAndImage(const uint8_t* header, size_t header_size, const ImageConverter& convert) {
+  if (!loaded_ || finished_load_ || !header || header_size < sizeof(xex2_header) || !convert || !base_address_) {
+    return false;
+  }
+  const auto* new_header = reinterpret_cast<const xex2_header*>(header);
+  if (xex_format_ != kFormatXex2 || new_header->magic != kXEX2Signature ||
+      uint32_t(new_header->header_size) != header_size) {
+    REXLOG_ERROR("XEX header replacement: not an XEX2 header of this format and size {}", header_size);
+    return false;
+  }
+  const uint32_t security_offset = new_header->security_offset;
+  if (uint64_t(security_offset) + sizeof(xex2_security_info) > header_size) {
+    REXLOG_ERROR("XEX header replacement: security info outside the header");
+    return false;
+  }
+  // The new image's size, as image_size() counts it, from the new header's page descriptors.
+  auto heap = memory()->LookupHeap(base_address_);
+  if (!heap) {
+    return false;
+  }
+  const auto* security = reinterpret_cast<const xex2_security_info*>(header + security_offset);
+  const uint32_t descriptor_count = security->page_descriptor_count;
+  if (uint64_t(security_offset) + sizeof(xex2_security_info) +
+          uint64_t(descriptor_count) * sizeof(xex2_page_descriptor) >
+      header_size) {
+    REXLOG_ERROR("XEX header replacement: page descriptors outside the header");
+    return false;
+  }
+  uint64_t new_size = 0;
+  for (uint32_t i = 0; i < descriptor_count; i++) {
+    xex2_page_descriptor desc;
+    desc.value = rex::byte_swap(security->page_descriptors[i].value);
+    new_size += uint64_t(desc.page_count) * heap->page_size();
+  }
+  const uint32_t old_size = image_size();
+  if (!new_size || new_size > 0x10000000) {
+    return false;
+  }
+  // The loaded image is read in place (nothing writes guest memory until the conversion has succeeded).
+  const uint8_t* old_image = memory()->TranslateVirtual(base_address_);
+  std::vector<uint8_t> new_image(size_t(new_size), 0);
+  if (!convert(old_image, old_size, new_image.data(), uint32_t(new_size))) {
+    return false;  // nothing changed
+  }
+  if (new_size > old_size) {
+    const uint32_t address = base_address_ + old_size;
+    const uint32_t delta = uint32_t(new_size) - old_size;
+    auto* tail_heap = memory()->LookupHeap(address);
+    if (!tail_heap ||
+        !tail_heap->AllocFixed(address, delta, 4096,
+                               rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
+                               rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite)) {
+      REXLOG_ERROR("XEX header replacement: unable to allocate XEX memory at {:08X}-{:08X}", address, delta);
+      return false;  // nothing changed yet
+    }
+  }
+  xex_header_mem_.assign(header, header + header_size);
+  ReadSecurityInfo();
+  uint8_t* image = memory()->TranslateVirtual(base_address_);
+  std::memcpy(image, new_image.data(), new_image.size());
+  if (old_size > new_size) {
+    std::memset(image + new_size, 0, old_size - size_t(new_size));
+  }
+  REXLOG_INFO("XEX header replacement: {} header bytes, image {} -> {} bytes", header_size, old_size, new_size);
+  return true;
 }
 
 void XexModule::ReadSecurityInfo() {

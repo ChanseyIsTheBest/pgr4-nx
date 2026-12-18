@@ -133,7 +133,7 @@ REXCVAR_DEFINE_BOOL(banjo_renut_vertex_finite, true, "Banjo/Enhancements",
                     "(Viva Pinata's distant creatures draw dark)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // pgr4-nx (2026-12-07): see VertexHalvesOnePassOn.
-REXCVAR_DEFINE_BOOL(pgr4_vertex_halves_one_pass, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_vertex_halves_one_pass, true, "Renut",
                     "Renut's renderer: a vertex stream whose elements are all copied with their 16-bit halves swapped "
                     "back (and laid out as the guest's) converts in one pass straight into upload memory, as a stream "
                     "of plain copies does, instead of element by element through a chunk and a copy out. The same "
@@ -160,6 +160,14 @@ REXCVAR_DEFINE_BOOL(keflings_renut_missing_input_w1, true, "Banjo/Enhancements",
                     "From keflings-nx: vertex shader inputs the vertex declaration does not provide read (0, 0, 0, 1), as a "
                     "missing component does (D3D), instead of zeros (Keflings' models read a COLOR0 alpha they do not "
                     "declare). Off: zeros, as Renut had it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 899 (ncaa14-nx, 2026-12-09, finding 23).
+REXCVAR_DEFINE_BOOL(ncaa14_deko3d_zero_stream_slot, true, "Banjo/Renut",
+                    "deko3d renderer: the missing-input stream (keflings_renut_missing_input_w1's (0, 0, 0, 1)) on the "
+                    "highest of vertex buffers 0-15 its layout leaves free, instead of slot 16, which deko3d does not "
+                    "have: its elements were left a constant zero there (NCAA's facemasks, skinned by blend weights "
+                    "their declaration lacks, collapsed). Off: slot 16, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // halo3-nx (2026-11-02, ca6c7fc8).
@@ -222,6 +230,14 @@ REXCVAR_DEFINE_BOOL(sasrt_renut_texture_int_format, true, "Banjo/Enhancements",
                     "From sasrt-nx: a 3D, cube or stacked fetch whose fetch constant asks for the integer number format "
                     "reads a 16- or 8-bit normalized texture as its integers (0..65535, 0..255), as the hardware does "
                     "(Sonic Transformed's lighting volumes). Off: normalized")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 569 (2026-12-06; the exact form of fnv-nx's integer texture scale; render/texture_int_rule.h).
+REXCVAR_DEFINE_BOOL(renut_texture_int_exact, true, "Banjo/Enhancements",
+                    "A texture fetch whose fetch constant asks for the integer number format reads the stored integers "
+                    "exactly (0-255, 0-65535, -127..127), in every dimension, as the 360 does: formats whose components "
+                    "have one width, on the format's own UNORM / SNORM view (others read normalized). Needs a shader "
+                    "package made with port 569 for the exact 2^n - 1 (an older one reads 2^n). false: "
+                    "sasrt_renut_texture_int_format's form (3D, cube and stacked fetches times 2^n; 2D normalized)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // halo3-nx (2026-11-03, 094a0011).
@@ -513,7 +529,7 @@ extern int g_ab_off_plain;  // banjo_renut_tuning.h's (the in-run A/B's word)
 // layout whose every element swaps its 16-bit halves): ConvertVertices' one pass for a stream whose elements all swap
 // their halves (render/vertex_format.cpp). In-run A/B target 487.
 bool VertexHalvesOnePassOn() {
-  static const bool on = REXCVAR_GET(pgr4_vertex_halves_one_pass);
+  static const bool on = REXCVAR_GET(renut_vertex_halves_one_pass);
   return on && g_ab_off_plain != 487;  // A/B 487
 }
 bool EdramClearOverlapOn() {
@@ -526,6 +542,10 @@ bool DepthCoversColourOn() {
 }
 bool MissingInputW1On() {
   static const bool on = REXCVAR_GET(keflings_renut_missing_input_w1);
+  return on;
+}
+bool Deko3DZeroStreamSlotOn() {
+  static const bool on = REXCVAR_GET(ncaa14_deko3d_zero_stream_slot);
   return on;
 }
 bool LoopConstantsOn_slow_() {  // pgr4-nx (2026-12-09, the inlining pass): LoopConstantsOn inline in ultimate.h
@@ -562,6 +582,10 @@ bool TextureExpAdjustOn() {
 }
 bool TextureIntFormatOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_texture_int_format);
+  return on;
+}
+bool TextureIntExactOn() {
+  static const bool on = REXCVAR_GET(renut_texture_int_exact);
   return on;
 }
 bool TargetGammaBiasOnRead() {

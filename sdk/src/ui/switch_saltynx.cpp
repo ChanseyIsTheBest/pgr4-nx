@@ -21,6 +21,7 @@
  */
 
 #include "rex/ui/switch_saltynx.h"
+#include "rex/ui/switch_saltynx_rules.h"
 
 #if REX_PLATFORM_SWITCH
 
@@ -291,6 +292,18 @@ bool ValidBlock(const BlockFps* block) { return block != nullptr && block->magic
  * row until the corresponding field has something, so seeding it as soon as the block exists is
  * what makes the data appear without restarting the game.
  */
+// Port 633 (nier-nx 08bd4c53, from its main 131b5fdd, 2026-12-08): the overlay averages ticks[], and one empty entry (0)
+// made it show "inf" (a fresh block, or a beat before ten presents). Every empty entry gets the value at hand: the
+// measured rate's (1 FPS before one is measured) when the block is seeded, the last frame's at each beat; a zero interval
+// counts as one tick.
+void FillEmptyTicks(BlockFps* block, uint32_t value) {
+  for (unsigned i = 0; i < 10; ++i) {
+    if (block->ticks[i] == 0) {
+      block->ticks[i] = value;
+    }
+  }
+}
+
 void SeedBlock(BlockFps* block) {
   block->plugin_active = true;  // the overlay sets it to false to check that we are still alive
   block->api = kApiVulkan;
@@ -307,14 +320,9 @@ void SeedBlock(BlockFps* block) {
   // The overlay computes its average from ticks[], not from fps_average: with the array at zero it shows
   // "inf". A freshly created block has it at zero, so if a rate has already been measured it is
   // filled in by hand. Beat corrects it with real times as soon as there are two presents.
-  if (g_last_fps != 0 && block->ticks[0] == 0) {
-    // By index, not by reference: the block is packed and ticks[] sits at an odd offset; taking the
-    // address of an element would give an unaligned pointer (-Waddress-of-packed-member).
-    const uint32_t per_frame = uint32_t(armGetSystemTickFreq() / g_last_fps);
-    for (unsigned i = 0; i < 10; ++i) {
-      block->ticks[i] = per_frame;
-    }
-  }
+  // Port 633: every empty entry (by index, not by reference: the block is packed and ticks[] sits at an odd offset), 1
+  // FPS until a rate is measured.
+  FillEmptyTicks(block, uint32_t(armGetSystemTickFreq() / (g_last_fps ? g_last_fps : 1)));
 }
 
 /*
@@ -777,7 +785,65 @@ void Start() {
   }
 }
 
+/*
+ * Port 831 (pes13-nx, 2026-12-10, GPL-3.0; it found the fatal in `hid` when swkbd opened with the session cap raised and
+ * the overlay blocks mapped): `switch_saltynx = false` in the player's settings file turns all of this off, including
+ * raising the process session cap. This runs from the profiler thread before the cvars are loaded, so the line is read
+ * straight from the TOML next to the NRO (first call only). REX_SWITCH_CONFIG_NAME is the player's file of the build;
+ * renut.toml (the test builds' full one) is read too. A file that is missing, unreadable or too long to hold the key
+ * leaves the switch on, as before.
+ */
+#ifndef REX_SWITCH_CONFIG_NAME
+#define REX_SWITCH_CONFIG_NAME "katamari.toml"
+#endif
+extern "C" char** __system_argv;
+extern "C" int __system_argc;
+
+static bool ConfigTurnsItOff(const char* name) {
+  char path[768];
+  const size_t name_len = std::strlen(name);
+  if (name_len + 1 > sizeof(path)) {
+    return false;
+  }
+  std::memcpy(path, name, name_len + 1);
+  if (__system_argc > 0 && __system_argv && __system_argv[0]) {
+    const char* slash = std::strrchr(__system_argv[0], '/');
+    if (slash) {
+      const size_t dir = size_t(slash - __system_argv[0]) + 1;
+      if (dir + name_len + 1 <= sizeof(path)) {
+        std::memcpy(path, __system_argv[0], dir);
+        std::memcpy(path + dir, name, name_len + 1);
+      }
+    }
+  }
+  FILE* f = std::fopen(path, "rb");
+  if (!f) {
+    return false;
+  }
+  static char text[16384];
+  const size_t n = std::fread(text, 1, sizeof(text) - 1, f);
+  std::fclose(f);
+  text[n] = 0;
+  if (!KeyIsFalse(text, "switch_saltynx")) {
+    return false;
+  }
+  std::fprintf(stderr, "[saltynx] off: switch_saltynx = false in %s (session cap left alone)\n", path);
+  return true;
+}
+
+static void CheckConfigOnce() {
+  static bool checked = false;  // profiler thread only
+  if (checked) {
+    return;
+  }
+  checked = true;
+  if (ConfigTurnsItOff(REX_SWITCH_CONFIG_NAME) || ConfigTurnsItOff("renut.toml")) {
+    g_enabled.store(0, std::memory_order_relaxed);
+  }
+}
+
 void Update(double fps_second, double fps_average, uint32_t width, uint32_t height, uint64_t frames) {
+  CheckConfigOnce();
   // Remembered before publishing. If the block appears later (overlay opened afterwards, or SaltyNX
   // slow to hand out the memory), it is seeded with these values the moment it exists.
   const double cap = fps_second < 0.0 ? 0.0 : (fps_second > 255.0 ? 255.0 : fps_second);
@@ -861,7 +927,9 @@ void Beat(uint32_t width, uint32_t height) {
   const uint64_t now = armGetSystemTick();
   if (g_tick_previous != 0) {
     const uint64_t jump = now - g_tick_previous;
-    block->ticks[g_tick_pos] = uint32_t(jump > 0xFFFFFFFFull ? 0xFFFFFFFFull : jump);
+    const uint32_t ticks = uint32_t(jump > 0xFFFFFFFFull ? 0xFFFFFFFFull : (jump ? jump : 1));  // port 633: never 0
+    block->ticks[g_tick_pos] = ticks;
+    FillEmptyTicks(block, ticks);
     g_tick_pos = (g_tick_pos + 1) % 10;
     ++g_frames;
     block->frame_number = g_frames;

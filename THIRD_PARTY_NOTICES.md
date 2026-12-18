@@ -43,6 +43,10 @@ this repository (`app/`, `tools/`, `docs/`) is GPL-3.0 (`LICENSE`).
 - **uam** (`app/thirdparty/uam`): zlib (uam), MIT (the Mesa files it imports), MPL-2.0 (SwitchWakerHD's patches).
 - **reblue-XenosRecomp** (`app/thirdparty/reblue-XenosRecomp`): MIT, with its own third-party folder (zstd, xxHash,
   smol-v, DXC) under their licences.
+- **MAKO Scaler** (github.com/eugeniosegala/MAKO, Copyright (C) 2025-2026 Eugenio Segala and contributors):
+  GPL-3.0-or-later. Its spatial reconstruction shader (`engine/mako-render/src/shaders/spatial_scaling.comp`) as
+  `app/src/renut_engine/gpu/shaders/host/ui_upscale_mako_ps.hlsl` (banjo_renut_upscale_filter 6), the same arithmetic
+  as a pixel pass.
 - **Dear ImGui** (`app/thirdparty/imgui`, the PC build's overlay): MIT.
 - **The game menu's fonts** (Dear ImGui's `misc/fonts`, embedded in the build by `app/CMakeLists.txt`): ProggyTiny by
   Tristan Grimmer (free, its licence: MIT-style); Roboto by Christian Robertson (Apache License 2.0); Karla by Jonathan

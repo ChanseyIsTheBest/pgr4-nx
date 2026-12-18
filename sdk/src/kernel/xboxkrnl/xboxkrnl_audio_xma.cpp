@@ -130,6 +130,16 @@ struct XMA_CONTEXT_INIT {
 };
 static_assert_size(XMA_CONTEXT_INIT, 56);
 
+// Port 767 (2026-12-14, upstream ReXGlue SDK v0.15.0, its 7e3ecfa5 of 2026-12-07, with dwreckgg; BSD 3-Clause): the decoder's
+// clear resets the context's read offsets to the first frame, and it ran after the caller's values were stored: a sound the
+// game starts in the middle of its buffer (a seek, or a wave inside a bank) played from the buffer's start. Now the clear
+// runs first. Exact.
+REXCVAR_DEFINE_BOOL(xma_init_keeps_read_offset, true, "Audio",
+                    "XMAInitializeContext clears the decoder's context first, then stores the caller's values, so the "
+                    "input read offset the game asks for stays (upstream ReXGlue v0.15.0). false: the clear last, which "
+                    "put the read offset back to the first frame, as before. Read at the first call")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_INIT> context_init) {
   // Input buffers may be null (buffer 1 in 415607D4).
   // Convert to host endianness.
@@ -169,6 +179,10 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
     return X_E_FALSE;
   }
 
+  static const bool clear_first = REXCVAR_GET(xma_init_keeps_read_offset);  // port 767
+  if (clear_first)
+    StoreXmaContextIndexedRegister(REX_KERNEL_STATE(), 0x1A80, context_ptr.guest_address());
+
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
 
   XMA_CONTEXT_DATA context(context_ptr);
@@ -194,7 +208,8 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
 
   context.Store(context_ptr);
 
-  StoreXmaContextIndexedRegister(REX_KERNEL_STATE(), 0x1A80, context_ptr.guest_address());
+  if (!clear_first)
+    StoreXmaContextIndexedRegister(REX_KERNEL_STATE(), 0x1A80, context_ptr.guest_address());
 
   return 0;
 }
@@ -237,6 +252,10 @@ u32 XMAGetInputBufferReadOffset_entry(mapped_void context_ptr) {
 }
 
 u32 XMASetInputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
+  if (rex::audio::ContextWordUpdates()) {  // port 775: here and in the calls below
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 2, 0x03FFFFFFu, value);
+    return 0;
+  }
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_read_offset = value;
   context.Store(context_ptr);
@@ -255,6 +274,11 @@ u32 XMASetInputBuffer0_entry(mapped_void context_ptr, mapped_void buffer, u32 pa
     return X_E_FALSE;
   }
 
+  if (rex::audio::ContextWordUpdates()) {
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 5, ~0u, buffer_physical_address);
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 0, 0xFFFu, packet_count);
+    return 0;
+  }
   XMA_CONTEXT_DATA context(context_ptr);
 
   context.input_buffer_0_ptr = buffer_physical_address;
@@ -271,6 +295,10 @@ u32 XMAIsInputBuffer0Valid_entry(mapped_void context_ptr) {
 }
 
 u32 XMASetInputBuffer0Valid_entry(mapped_void context_ptr) {
+  if (rex::audio::ContextWordUpdates()) {
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 0, 1u << 20, 1u << 20);
+    return 0;
+  }
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_0_valid = 1;
   context.Store(context_ptr);
@@ -289,6 +317,11 @@ u32 XMASetInputBuffer1_entry(mapped_void context_ptr, mapped_void buffer, u32 pa
     return X_E_FALSE;
   }
 
+  if (rex::audio::ContextWordUpdates()) {
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 6, ~0u, buffer_physical_address);
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 1, 0xFFFu, packet_count);
+    return 0;
+  }
   XMA_CONTEXT_DATA context(context_ptr);
 
   context.input_buffer_1_ptr = buffer_physical_address;
@@ -304,6 +337,10 @@ u32 XMAIsInputBuffer1Valid_entry(mapped_void context_ptr) {
 }
 
 u32 XMASetInputBuffer1Valid_entry(mapped_void context_ptr) {
+  if (rex::audio::ContextWordUpdates()) {
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 0, 1u << 21, 1u << 21);
+    return 0;
+  }
   XMA_CONTEXT_DATA context(context_ptr);
   context.input_buffer_1_valid = 1;
   context.Store(context_ptr);
@@ -316,6 +353,10 @@ u32 XMAIsOutputBufferValid_entry(mapped_void context_ptr) {
 }
 
 u32 XMASetOutputBufferValid_entry(mapped_void context_ptr) {
+  if (rex::audio::ContextWordUpdates()) {
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 1, 1u << 31, 1u << 31);
+    return 0;
+  }
   XMA_CONTEXT_DATA context(context_ptr);
   context.output_buffer_valid = 1;
   context.Store(context_ptr);
@@ -464,6 +505,10 @@ u32 XMAGetOutputBufferReadOffset_entry(mapped_void context_ptr) {
 }
 
 u32 XMASetOutputBufferReadOffset_entry(mapped_void context_ptr, u32 value) {
+  if (rex::audio::ContextWordUpdates()) {
+    rex::audio::UpdateContextWord(context_ptr.host_address(), 9, 0x1Fu, value);
+    return 0;
+  }
   XMA_CONTEXT_DATA context(context_ptr);
   context.output_buffer_read_offset = value;
   context.Store(context_ptr);

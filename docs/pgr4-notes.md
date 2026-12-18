@@ -1215,3 +1215,88 @@ mark in its alpha; the result is their mean with the pixel itself. The other pix
 - **For a release:** the web installer has its own copy of the shader tool (`pgr4-nx-installer/py`, kept in step by its
   `tools/sync_from_base.py`); without the pass the row does nothing for a package made there. The console's variant cache
   compiles the shader's new variants on first use.
+
+## The base at 5adb06d02 (ports to 907), for 1.0.1 (2026-12-18, the user: "Sync up with the base and prepare instrumented builds for both PGR3 and PGR4 and make a final build for both bumped up by 0.0.1 with PGO+LTO when rr6 session tells you")
+
+**What was taken, and how.** Until now each sync brought only the base's changes since the one before (a three-way merge a
+file), so PGR4 never had the base's ports 551-662 (other games' fixes) and kept its own names (`pgr4_*`) for what the
+base took from it under `renut_*`. This time:
+- **The SDK (`sdk/`), Renut's renderer (`app/src/renut_engine/`) and the third-party code (`app/thirdparty/`: uam,
+  XenosRecomp, plume) are the base's files.** Not Direct3D's hook layer, which follows a game's XDK (`gpu/d3d/hooks/`,
+  `d3d.h`, `d3d_native.h`, `d3d_native_state.cpp`; tools/ult_port_sync.py's DEFAULT_HAND): those stay PGR4's (the base's are
+  Katamari's; with them the game's Vd* calls went unhooked and nothing was drawn). The base did not change them since a9b58d998. A comparison of every setting's default (out/pgo_tools/cvar_defaults.py, PGR4's
+  names turned into the base's) found PGR4's renderer to be the base's apart from names and A/B numbers, with four
+  defaults that differ (below); PGR4's renderer changes since its last hand-off were the base's own fixes, the motion blur
+  setting and the natives' A/B switches.
+- **Put back on top of the base's files:** the motion blur setting (`render/draw.cpp` SasrtSpecWordsOf and the key,
+  `render/pipeline.cpp` constant 1420), the natives' group switches (`banjo_renut_tuning.cpp/.h`), and PGR4's shader
+  inputs in XenosRecomp: `RENUT_VERTEX_INPUT_NORMAL2`, `RENUT_VERTEX_INPUTS_POSITION5_6` (`shader_common.h`) and
+  `RENUT_INTERPOLATOR_TANGENT1` (`renut_interpolators.h`) at 1 (0 in the base).
+- **PGR4's own in-run A/B targets moved** (the base now uses 620-622, 630-642 and up): the SDK natives' groups 620-625 are
+  670-675, the faster natives' 626-631 are 676-681, the motion blur's 632 is 682.
+- **LSFG under the base's names:** `pgr4_lsfg_*` keys are `renut_lsfg_*`, `PGR4_LSFG` is `RENUT_LSFG`, the menu flag
+  `g_renut_game_menu_open`; the base's LSFG GPU round (waves, direct output, the heights per console mode) comes with it.
+- **The rest of the tree:** the files PGR4 never changed (161: tools, the profiler, `app/src/me`, `app/cmake`) are the
+  base's; the files with PGR4's own lines (the natives, `hand.txt`, `localized*.txt`, `prefetch_ahead.txt`, `game_menu.cpp`,
+  `renut_app.h`, `app/CMakeLists.txt`, `tools/deko3d_glsl_opt.py` with pass `mbloop`, `tools/localize_native.py`) took the
+  base's changes since a9b58d998 by a three-way merge (out/pgo_tools/sync_1218.py). Left out: Katamari's own files (its SDK
+  natives ported from PGR4, `banjo_hot_opt.inc`, `prefetch_ab.txt`, its tomls), the natives library, the docs.
+- **Code generation:** the base's generator (ports 585-589's jump tables and gap fill, 769, 906's batch 8 among them),
+  rebuilt here (`app/out/pcgen`, target rexglue), then a fresh generation, Geometry Wars' code and post_codegen once.
+- **Settings PGR4 keeps where the base's default differs** (app/pgr4_switch_defaults.toml): `renut_immediate_packet_keys`
+  and `renut_marks_learn` (PGR4's device chunk +0x2F80, written unmarked) on, `ssasr_oob_triangles` on (as 1.0.0 had it;
+  off in the base since port 600), `renut_prefetch_selftest` off (1.0.0 tried the look-ahead's bad read only on request:
+  Ryujinx ends the program there). `renut_handover_min_texels` is the base's 4097.
+- **Shaders:** the base's cache tag is `uam110-sw8-bnx7` (port 612: every float multiply in the Xenos' rule), PGR4 had
+  bnx6: a 1.0.0 shader cache is compiled again by 1.0.1. uam has patches 16-18 now (PGR3's: fetch folds, dFdy as the GPU
+  takes it, the post-RA schedule). The shader package and the variant cache were made again with the new XenosRecomp and uam.
+- **A base bug fixed here (sent to the base):** port 906's `tools/codegen_batch8.py` (idea 310) writes `REX_R1(l_r1.u32)` into
+  the copies but defined `REX_R1` only in the pch's Switch branch, so a PC build of a regenerated tree failed. It now also
+  puts `#define REX_R1(x) ((u32)(x))` in the PC's branch (the same address; the Switch's code unchanged).
+- **A second base bug, a wrong result (sent to the base):** port 906's idea 359 (the vec3 load) rewrote two interleaved
+  lvlx / lvrx / vor sequences into nested scopes with the same names, so the outer load read the inner one's address (PGR3's
+  guarded run caught it). 12 of PGR4's copies had such nests (18 places): undone in them (out/pgo_tools/vec3_unnest.py), and
+  `codegen_batch8.py` now leaves a load whose stretch overlaps a rewritten one as it was.
+- **Shaders:** `tools/switch_shaders.ps1` with the new XenosRecomp (1,004 shaders; app/out/renut_switch: deko3d_glsl.bin 2.36 MB,
+  the shader table from the PC build's new one, app/out/pcgen), and the variant cache from the card's pipeline list of
+  12-16 (out/con_1216/card): 3,243 variants, 16.3 MB, none failed (out/sync1218_shaders/deko3d_shaders.bin).
+
+## Release 1.0.1 (2026-12-18, the user: "now finish the PGR 4 1.0.1 release")
+
+**What is new against 1.0.0:** the base to its port 907 (above) and its ports 945-948 (the user: "put in the MAKO and uam
+commits ... don't bother with retraining"): MAKO Scaler as a choice in the game menu's Upscaling row (`banjo_renut_upscale_filter`
+6; the default stays bilinear) and uam patch 19 (packed halves from TEXS / TLDS, MAKO's FP16 form; a shader that packs no
+texture result is unchanged). The motion blur setting (12-17). The race music's volume (below). MAKO's notice in
+THIRD_PARTY_NOTICES.md and dist/switch/LICENSES.txt (the installer's package carries the latter).
+
+**The music volume (the user: "fix the audio slider in pgr4 like pgr3", "make sure the default volume is the same as pgr3"):**
+app/src/cpu/pgr4_music_volume.cpp hooks sub_827FFBB8, the audio engine's volume for the submix the captured XMP music goes
+through, and gives the volume, times `pgr4_music_volume_gain`, to the host's WMA player (WmaPlayer::SetTitleScale, as
+pgr3-nx's). Only the races' music is an XMP playlist (the log's `[xmp] playing` comes at a race's start); the menus' music is
+the game's own audio, mixed by the port at the game's voice volumes, so Menu Music Volume needed nothing (moved and saved in
+the options it calls nothing here). On the console (rel101b, 18:47-18:51: Music Volume saved from 8 down to 2, then the St
+Petersburg race): the race's music started at the old level, 0.384, and the game stepped it to the new one, one step every
+2 s: 0.294, 0.216, 0.150, 0.096, 0.054, 0.024, i.e. 0.006 times the setting squared (10: 0.6). A first try (rel101, 18:14)
+had looked as if the setting reached nothing: its blind menu presses had not reached the slider (its screenshot is the
+Single Player menu). `pgr4_music_volume_gain` is 2.604 (1 / 0.384): Music Volume 8, the game's default, plays at the
+decoder's full scale as all music did before; 9 and 10 are held there too, the lower settings, the pause and the fades keep
+their shape. The game's sound engine keeps named variables as PGR3's does (`MusicVolumeIn/Out`, `UIMusicVolumeIn/Out`,
+`MusicVolumeOption`, `MenuMusicVolume`; sub_826A0870, sub_8269FFE0, sub_82689B18; the profile's bytes written by
+sub_825E59E8). The hook's log (info, none in a release) gives each change of 0.005 or more.
+
+**Build:** the instrumented build of the synced tree (switch-pgo-gen1218) trained on the St Petersburg race on the console
+(13:22-13:27, driven by the minimap to its end, 4th; CPU 1020 / GPU 460.8 / memory 1600 MHz), merged into pgo-inplace
+(568 .gcda files, 1.0.0's profile kept as pgo-inplace_100), then `-DBANJO_PGO=use -DBANJO_SWITCH_LTO=ON
+-DBANJO_RENUT_RELEASE_SHADERS=ON -DSASRT_HOT_IN_PLACE=ON -DSASRT_HOT_GUARD_FORMS=OFF -DPGR4_PIN_HOT_CODE=OFF` on the fast
+PC (24 minutes, no profile mismatch warnings; then the gain's one file again): out/con_1218/rel101.nro (1.0.0: 126,082,392
+bytes), symbols out/prof/rel101.elf. Built-in settings: `log_level = "off"`, `log_file_writer = false` (crash logs only).
+
+**The installer (pgr4-nx-installer 1.0.1):** the DKSH cache tag bnx7 (1.0.0's NRO read bnx6), wasm/uam and wasm/renut_hlsl
+built from this tree (uam patches 1-19), py/ synced (tools/sync_from_base.py now names glsl_pass_exclude.txt and
+twinsel_shaders.txt). Shaders predicted again from the console's pipeline list (out/release1218/console_list.bin, 4,768
+records): tools/deko3d_variant_predict.py with the build's shader table (23,538 pipelines), crossed by
+tools/deko3d_variant_cross.py --merge (42,475 lines in out/release1218/cross.txt); 97 %: 6,949 variants, 98 %: 15,387
+(1.0.0: 8,780 and 18,742). test/full_node.mjs with the disc, the update and the DLC: 980 shaders, 7,698 variants, the page's
+GLSL the port's for 768 shaders, 210 differing only in the numbering of temporaries (DXC's version) and 2 in a vector's
+spelling; test/check_zip.py OK. The NRO in the repository as gzip (44.9 MB; GitHub takes no file over 100 MB).
+

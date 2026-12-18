@@ -66,6 +66,41 @@ REXCVAR_DEFINE_BOOL(banjo_renut_keep_unused_targets, true, "Banjo/Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_renut_kept_targets, 24, "Banjo/Renut",
                      "With banjo_renut_keep_unused_targets: how many unused targets are kept at most (the oldest goes)");
+// pgr3-nx (2026-12-03, the user: "increase the games internal 3d res to 720 so it matches the 720p res handheld
+// option"): the internal resolution's heights are for the 3D frame a game draws at 720 lines; a game whose own 3D frame
+// is shorter (PGR3: 1024x600, upscaled to 720 like the Xbox 360's scaler) sets its height here, and a chosen height h
+// then scales its targets by h / that height, so the menu's 1280x720 gives PGR3 720 lines of 3D (its targets x1.2).
+// pgr3-nx (2026-12-03, the user: "fix all the menu options for resolution to match for PGR3 like making docked 1080
+// actually docked 1080"): the 360-1080 limit is on the 3D frame's lines, not on the scale's height (that capped PGR3 at
+// x1.5, 900 lines: docked 936 to 1080 all gave 900), and such a game's heights are not rounded to a multiple of 9 (that
+// gave 1024x576 578 lines, 1408x792 795): each of the menu's rows is the 3D frame's own lines (1080: PGR3's 1024x600
+// targets at 1843x1080, x1.8).
+REXCVAR_DEFINE_INT32(banjo_renut_game_3d_height, 720, "Banjo/Renut",
+                     "The height of the 3D frame the game draws on the Xbox 360 (720: a 720p game; PGR3: 600): "
+                     "banjo_renut_render_height_* (and the dynamic resolution's heights) are the 3D frame's heights "
+                     "in lines, its targets scaled by height / this. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static int32_t Game3DHeight() {
+  static const int32_t base = std::clamp(int32_t(REXCVAR_GET(banjo_renut_game_3d_height)), 360, 1080);
+  return base;
+}
+// The height the internal resolution scales by (h / 720: render_scale.h's settable codes, the shaders' factor) for a
+// chosen 3D height 'want' in lines (the menu's rows, the dynamic resolution's ends), 360 to 1080. A game drawing its 3D
+// at 720: a multiple of 9, as before (package 36z2: whole host pixels at every 16:9 size the game uses). Another
+// (PGR3, 600): want x 720 / its height to the nearest (a half at most from it, so its frame is want lines exactly:
+// RenderScale::Coord); its frame's sizes are not all whole at any of the menu's heights (1024 x 1.2 = 1228.8).
+static int32_t ScaleHeightForLines(int32_t want) {
+  const int32_t base = Game3DHeight();
+  const int32_t lines = std::clamp(want, 360, 1080);
+  if (base == 720)
+    return std::clamp((lines + 4) / 9 * 9, 360, 1080);
+  return int32_t((int64_t(lines) * 720 + base / 2) / base);
+}
+// The game's 3D frame's lines at scale height h (the logs).
+static int32_t LinesForScaleHeight(int32_t h) {
+  const int32_t base = Game3DHeight();
+  return base == 720 ? h : int32_t((int64_t(h) * base + 360) / 720);
+}
 REXCVAR_DEFINE_STRING(renut_resolution, "720p", "Nuts&Bolts/Graphics",
                       "Internal render resolution, by its height: 480p, 720p (the game's own), "
                       "1080p, 1440p or 4K (2160 lines). Applies from the next frame.")
@@ -157,6 +192,18 @@ struct UiTarget {
 // The composite's target's, and (made when a draw after the composite tests depth: the menus' 3D icons) the depth
 // target's bound with it.
 UiTarget g_ui, g_ui_depth;
+// The user (2026-12-18, Katamari; banjo_renut_ui_follow_ps): a final copy's target after the redirect (FollowUiLocked).
+UiTarget g_ui_follow;
+uint64_t g_ui_follows = 0;
+// (diagnostic, banjo_renut_ui_follow_ps's refusals: how the frame's redirect ended before a final copy, 1 its composite
+// target retired, 2 the Swap; and the guest address of the retired one)
+uint32_t g_ui_redirect_end = 0;
+uint32_t g_ui_redirect_end_va = 0;
+}  // namespace
+bool DrawLogFrameLocked(uint64_t frame);  // render/draw.cpp (banjo_renut_diag_draw_log_s)
+namespace {
+// The draw log's frames also log the UI redirect's start, end and banjo_renut_ui_follow_ps's every decision, in order.
+bool UiTraceLocked() { return DrawLogFrameLocked(TextureFrameLocked()); }
 bool g_composite_seen = false;
 uint32_t g_frames_without_composite = kMenuFrames;
 
@@ -287,8 +334,14 @@ uint64_t g_sasrt_table_epoch = 1;
 void RetireTarget(HostSurface &surface) {
   ++g_sasrt_table_epoch;  // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54)
   // banjo-nx (2026-10-21, internal resolution): the composite's target goes, and its UI target with it.
-  for (UiTarget *u : {&g_ui, &g_ui_depth}) {
+  for (UiTarget *u : {&g_ui, &g_ui_depth, &g_ui_follow}) {
     if (&surface == u->scene) {
+      if (u == &g_ui && u->redirect) {
+        g_ui_redirect_end = 1;
+        g_ui_redirect_end_va = surface.guest_va;
+        if (UiTraceLocked())
+          RGPU_INFO("[drawlog] UI redirect off: the composite's target {:08X} retired", surface.guest_va);
+      }
       u->scene = nullptr;
       u->redirect = false;
       if (u->surface && u->surface->texture)
@@ -549,6 +602,17 @@ REXCVAR_DEFINE_INT32(sasrt_retire_current_idle_frames, 1800, "SASRT/Graphics",
                      "next use); 0 keeps them unless memory is low")
     .range(0, 1000000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 593 (Theft4-NX U44, fa808f3, its t4_drs_keep_sets): Theft4's console run had 46 height changes in ~5 minutes,
+// and each move to a height whose set was gone made its targets again on the render thread (deko3d memory blocks of 5-10
+// ms each, once 242 ms): a set that was neither the 3D's nor its previous one went sasrt_retire_stale_frames (8) frames
+// after the move. With this on, while dynamic resolution acts and memory is not low, the sets of the codes the range
+// uses (2, 4, 6) are kept as the 3D's own set is (sasrt_retire_current_idle_frames). A code given another height
+// releases its targets there and then (CodeForHeightLocked), so a kept set is always at its code's current height.
+REXCVAR_DEFINE_BOOL(renut_dynamic_keep_sets, true, "Renut",
+                    "banjo_renut_dynamic_resolution: keep the render targets of the range's heights (scale codes 2, 4, "
+                    "6) while memory is not low, as the 3D's own set is, instead of releasing a set 8 frames after the "
+                    "height moves on (each return then made it again on the render thread). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // sasrt-nx 1.0.1 (2026-11-24): see the dynamic resolution's start in the latch below. Off in the base (on in SASRT,
 // where it does nothing now: SASRT 1.0.1's docked range ends at 720, where the climb starts anyway).
@@ -577,6 +641,10 @@ void RetireIdleTargetsLocked(bool emergency = false) {
   // while memory is low, targets of the 3D's or the HUD's own scale go too after 900 frames (30 s) unused (a menu's or a
   // cutscene's targets during a race); made again at their next use.
   const bool low = banjo::renut_gpu::MemoryLow();
+  // Port 593 (renut_dynamic_keep_sets): the range's sets kept while dynamic resolution acts (not when memory is low or in
+  // an emergency: those release them as before).
+  static const bool keep_drs = REXCVAR_GET(renut_dynamic_keep_sets);
+  const bool drs_keep_on = keep_drs && !low && !emergency && g_dynamic_active.load(std::memory_order_relaxed) > 0;
   for (auto &[key, surface] : g_targets) {
     if (!surface || !surface->texture)
       continue;
@@ -585,18 +653,21 @@ void RetireIdleTargetsLocked(bool emergency = false) {
     if (surface->scale == g_resolution_scale)
       current_bytes += target_bytes;  // sasrt_dynamic_up_memory's figure
     const bool current = surface->scale == g_resolution_scale || surface->scale == g_ui_scale;
+    const uint32_t code = surface->scale.code;  // port 593
+    const bool drs_set = drs_keep_on && !current &&
+                         (code == 2u || code == RenderScale::kHandheldCode || code == RenderScale::kDockedCode);
     // sasrt_retire_current_idle_frames: the 3D's and the HUD's own scale's targets too after that long unused whatever
-    // memory says (900 frames when low)
-    if (current && !low && current_idle <= 0)
+    // memory says (900 frames when low); port 593: the range's kept sets the same
+    if ((current || drs_set) && !low && current_idle <= 0)
       continue;
     // sasrt_retire_stale_sets: the 3D's previous set keeps 'idle' (not in an emergency, nor while memory is low); any
     // other set 'stale'
-    int32_t limit = current ? (low ? std::max(idle, 900) : current_idle) : idle;
-    if (!current && stale_sets && (emergency || low || !(surface->scale == g_prev_resolution_scale)))
+    int32_t limit = current ? (low ? std::max(idle, 900) : current_idle) : drs_set ? std::max(idle, current_idle) : idle;
+    if (!current && !drs_set && stale_sets && (emergency || low || !(surface->scale == g_prev_resolution_scale)))
       limit = emergency ? 4 : stale;
     if (g_sasrt_frames - surface->sasrt_used_frame < uint64_t(limit))
       continue;
-    if (surface.get() == g_ui.scene || surface.get() == g_ui_depth.scene)
+    if (surface.get() == g_ui.scene || surface.get() == g_ui_depth.scene || surface.get() == g_ui_follow.scene)
       continue;
     bytes += target_bytes;
     RetireTarget(*surface);
@@ -679,10 +750,13 @@ void LatchResolutionScaleLocked() {
       int32_t handheld, docked;
       bool dynamic[2];  // banjo-nx (2026-10-28): banjo_renut_dynamic_resolution's range for [handheld, docked]
     } heights = [] {
+      // pgr3-nx (2026-12-03): the chosen heights are the game's 3D frame's lines (banjo_renut_game_3d_height); h is the
+      // scale's height (ScaleHeightForLines)
       auto pick = [](int32_t want, const char *name) {
-        const int32_t h = std::clamp((std::clamp(want, 360, 1080) + 4) / 9 * 9, 360, 1080);
-        if (h != want)
-          RGPU_INFO("banjo_renut_render_height_{} = {}: {} (a multiple of 9 from 360 to 1080)", name, want, h);
+        const int32_t h = ::ScaleHeightForLines(want);
+        if (::LinesForScaleHeight(h) != want)
+          RGPU_INFO("banjo_renut_render_height_{} = {}: {} ({} from 360 to 1080)", name, want,
+                    ::LinesForScaleHeight(h), ::Game3DHeight() == 720 ? "a multiple of 9" : "lines");
         return h;
       };
       int32_t hh = pick(banjo::renut_gpu::RenderHeightHandheld(), "handheld");
@@ -703,8 +777,10 @@ void LatchResolutionScaleLocked() {
           if (!on_now)
             continue;
 #endif
-          const int32_t low = pick(DynamicHeight(docked_mode, false), docked_mode ? "dynamic docked low" : "dynamic handheld low");
-          const int32_t high = pick(DynamicHeight(docked_mode, true), docked_mode ? "dynamic docked high" : "dynamic handheld high");
+          const int32_t low = pick(DynamicHeight(docked_mode, false),
+                                   docked_mode ? "dynamic docked low" : "dynamic handheld low");
+          const int32_t high = pick(DynamicHeight(docked_mode, true),
+                                    docked_mode ? "dynamic docked high" : "dynamic handheld high");
           // sasrt-nx (2026-11-09, the user's ranges: handheld 480-720, docked 540-1080; port 52): on deko3d a range need
           // not have 720 at one end (CodeForHeightLocked gives any height a code); a mode then starts at its step nearest
           // below 720 (the 720 end where it has one, as before).
@@ -716,7 +792,8 @@ void LatchResolutionScaleLocked() {
           // rr6-nx (2026-11-09): low = high, no range: that mode keeps its fixed height (banjo_renut_render_height_*).
           if (low == high) {
             RGPU_INFO("[renut] dynamic resolution, {} mode: no range (low = high = {}): the fixed {} lines",
-                      docked_mode ? "docked" : "handheld", low, docked_mode ? dh : hh);
+                      docked_mode ? "docked" : "handheld", ::LinesForScaleHeight(low),
+                      ::LinesForScaleHeight(docked_mode ? dh : hh));
             continue;
           }
           if (low >= high || (needs_720 && low != 720 && high != 720)) {
@@ -745,7 +822,7 @@ void LatchResolutionScaleLocked() {
           g_dynamic_count[m] = n;
           std::string list;
           for (int i = 0; i < n; ++i)
-            list += fmt::format("{}{}", i ? " " : "", g_dynamic_steps[m][i]);
+            list += fmt::format("{}{}", i ? " " : "", ::LinesForScaleHeight(g_dynamic_steps[m][i]));  // pgr3-nx: the 3D's
           RGPU_INFO("[renut] dynamic resolution, {} mode: 3D at {} lines, by the GPU's time a frame against {} ms "
                     "({} now: banjo_renut_dynamic_resolution_{}){}",
                     docked_mode ? "docked" : "handheld", list, DynamicGpuMs(), on_now ? "on" : "off",
@@ -765,8 +842,13 @@ void LatchResolutionScaleLocked() {
       g_code_height[1] = dh;
 #endif
       g_internal_heights = uint32_t(hh) | uint32_t(dh) << 16;
-      RGPU_INFO("Internal heights: handheld {}x{}, docked {}x{}", RenderScale{RenderScale::kHandheldCode}.Size(1280),
-                hh, RenderScale{RenderScale::kDockedCode}.Size(1280), dh);
+      RGPU_INFO("Internal heights: handheld {}x{}, docked {}x{}{}", RenderScale{RenderScale::kHandheldCode}.Size(1280),
+                hh, RenderScale{RenderScale::kDockedCode}.Size(1280), dh,
+                ::Game3DHeight() == 720
+                    ? std::string()
+                    : fmt::format(" (the game's {}-line 3D frame at {} lines handheld, {} docked)", ::Game3DHeight(),
+                                  RenderScale{RenderScale::kHandheldCode}.Size(uint32_t(::Game3DHeight())),
+                                  RenderScale{RenderScale::kDockedCode}.Size(uint32_t(::Game3DHeight()))));
       return Heights{hh, dh, {dynamic[0], dynamic[1]}};
     }();
     // banjo-nx (2026-10-28, GPU block, banjo_renut_dynamic_resolution): the mode's range by the GPU's time; a change of
@@ -810,9 +892,8 @@ void LatchResolutionScaleLocked() {
 #if defined(PLUME_DEKO3D)
     // blur-nx (2026-11-18, the game menu: the resolutions at once): the configured heights read at every latch, rounded
     // as at start; CodeForHeightLocked gives a new one a code (the dynamic resolution's way), its targets made anew.
-    auto rounded = [](int32_t want) { return std::clamp((std::clamp(want, 360, 1080) + 4) / 9 * 9, 360, 1080); };
-    const int32_t configured = docked ? rounded(banjo::renut_gpu::RenderHeightDocked())
-                                      : rounded(banjo::renut_gpu::RenderHeightHandheld());
+    const int32_t configured = docked ? ::ScaleHeightForLines(banjo::renut_gpu::RenderHeightDocked())
+                                      : ::ScaleHeightForLines(banjo::renut_gpu::RenderHeightHandheld());
 #else
     const int32_t configured = docked ? heights.docked : heights.handheld;
 #endif
@@ -843,7 +924,10 @@ void LatchResolutionScaleLocked() {
 #endif
   }
   // The frame's redirect to the UI target ends with it.
-  for (UiTarget *u : {&g_ui, &g_ui_depth}) {
+  g_ui_redirect_end = g_ui.redirect ? 2u : 0u;
+  if (g_ui.redirect && UiTraceLocked())
+    RGPU_INFO("[drawlog] UI redirect off at the Swap");
+  for (UiTarget *u : {&g_ui, &g_ui_depth, &g_ui_follow}) {
     if (u->redirect) {
       u->redirect = false;
       ++g_surface_epoch;
@@ -855,8 +939,10 @@ void LatchResolutionScaleLocked() {
     RGPU_INFO("HUD resolution {}x{} ({:.3g}x)", ui.Size(GuestScreenWidth()), ui.Size(720), ui.Factor());
   }
   if (!g_resolution_latched || scale != g_resolution_scale) {
-    RGPU_INFO("Render resolution {}x{} ({:.3g}x)", scale.Size(GuestScreenWidth()), scale.Size(720),
-              scale.Factor());
+    RGPU_INFO("Render resolution {}x{} ({:.3g}x){}", scale.Size(GuestScreenWidth()), scale.Size(720), scale.Factor(),
+              ::Game3DHeight() == 720 ? std::string()
+                                      : fmt::format("; the game's {}-line 3D frame at {} lines", ::Game3DHeight(),
+                                                    scale.Size(uint32_t(::Game3DHeight()))));
     if (g_resolution_latched)
       g_prev_resolution_scale = g_resolution_scale;  // sasrt-nx (2026-11-09 night; port 58)
     g_resolution_scale = scale;
@@ -1035,12 +1121,47 @@ REXCVAR_DEFINE_BOOL(sasrt_dynamic_up_one_step, true, "Nuts&Bolts/Graphics",
                     "from sasrt-nx)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 593 (Theft4-NX U45, 93e5710, its t4_drs_game_frames_only): see NoteGpuFrameForDynamicResolution.
+REXCVAR_DEFINE_BOOL(renut_dynamic_game_frames_only, true, "Renut",
+                    "banjo_renut_dynamic_resolution averages only the GPU frames that carry a new game frame (a "
+                    "D3DDevice_Swap since the last): while the game stalls, the renderer's repeated presents (~1 ms of "
+                    "GPU each) took the average down and the height to the range's top, where the GPU then cost 41-43 ms "
+                    "a frame for seconds after the stall (Theft4-NX's console). false: every GPU frame, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 593 (Theft4-NX U40, 06ef979, its t4_drs_cpu_mode): Theft4's GTA IV waits 37-40 % of its game-thread frame on
+// its own render thread and workers, and the game thread's time leaves out only its fence waits: the CPU-aware budget
+// became ~55 ms against a 49 ms GPU and the height never stepped down (with the render thread's time alone it went to
+// 540 lines, GPU 48.8 -> 43.2 ms, the frame 9.6 % shorter). Read once a frame (the game menu may change it).
+REXCVAR_DEFINE_INT32(renut_dynamic_cpu_side, -1, "Renut",
+                     "banjo_renut_dynamic_resolution's CPU side: -1 sasrt_dynamic_cpu_aware's (the larger of the render "
+                     "thread's busy time and the game thread's frame less its fence waits), 0 none (the GPU budget "
+                     "alone), 1 the render thread's busy time only (a game whose own thread waits on its workers)")
+    .range(-1, 1);
 // sasrt-nx (2026-11-09 night, SASRT's run mem12; port 58): see the step-up branch below.
 REXCVAR_DEFINE_BOOL(sasrt_dynamic_up_memory, true, "SASRT/Graphics",
                     "banjo_renut_dynamic_resolution: a step up only when the heap and the GPU region have its set of "
                     "targets free above sasrt_memory_low_mb (the 3D's set now times the pixel ratio)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 617 (f3-nx v1.0.1 / v1.0.2, YottaImoto/F3NX 5c276b60, its surfaces.cpp; its player: "fps rises slowly, as if the
+// resolution changes slowly"): a frame over the budget waited 5 s after the last change before the height went down, and
+// went down only to the height predicted to just fit (the pixel ratio's prediction is optimistic: often over again,
+// another 5 s), and the moving average took about half a second to follow a change of scene. All three settable; the
+// defaults are the behaviour before (F3NX sets 0.5 s, true and 0.15).
+REXCVAR_DEFINE_DOUBLE(banjo_renut_dynamic_down_s, 5.0, "Nuts&Bolts/Graphics",
+                      "banjo_renut_dynamic_resolution: seconds since the last change before a frame time over the "
+                      "budget takes the height down (0.5 to 60)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_dynamic_down_to_room, false, "Nuts&Bolts/Graphics",
+                    "banjo_renut_dynamic_resolution: a step down goes to the highest height predicted under the step-up "
+                    "limit (the budget less sasrt_dynamic_up_room_ms), not under the budget itself: one step down "
+                    "instead of two, and no step straight back up")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(banjo_renut_dynamic_average_weight, 0.06, "Nuts&Bolts/Graphics",
+                      "banjo_renut_dynamic_resolution: the weight of each frame's GPU time in the moving average the "
+                      "height is chosen by (0.01 to 0.5; 0.06 follows a change of scene in about half a second at 30 "
+                      "fps, 0.15 in about a fifth)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 719 (FNV-NX v1.1, its 6b932cf, from F3NX 1.0.1's controller): the controller starts again when dynamic resolution
 // comes back on (rr6-nx's menu switch, a port's own) and at a change of mode (docked, handheld): the moving average
 // (GPU and CPU side) restarts at the frame, and the hold before a change counts from then. Before, the average carried
@@ -1063,6 +1184,17 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   // Port 719: a time that is not a number would stay in the average for good.
   if (!std::isfinite(gpu_ms) || gpu_ms <= 0.0)
     return;
+  // Port 593 (renut_dynamic_game_frames_only): a GPU frame with no game frame since the last one (a repeated present
+  // while the game is stopped) says nothing about the 3D's cost. A port whose game frames are not counted (0 so far:
+  // no D3DDevice_Swap) averages every GPU frame, as before.
+  static const bool game_frames_only = REXCVAR_GET(renut_dynamic_game_frames_only);
+  if (game_frames_only) {
+    static uint64_t last_game_frames = 0;
+    const uint64_t game_frames = frame_stats::GameFrames();
+    if (game_frames != 0 && game_frames == last_game_frames)
+      return;
+    last_game_frames = game_frames;
+  }
   // banjo-nx (2026-10-28): up after banjo_renut_dynamic_up_s in a row of fitting, 1 s by default (the user: "be
   // aggressive"). h9 had 20 s, after a loading screen's light frames took the city's 540 to 720 for 12 s (each change
   // makes a set of targets); the h10 GPU region is what keeps that memory in check now.
@@ -1071,7 +1203,8 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   static std::chrono::steady_clock::time_point last_change = std::chrono::steady_clock::now();
   static std::chrono::steady_clock::time_point fits_since = last_change;
   static int last_mode = mode;
-  static constexpr double weight = 0.06;  // (port 617's banjo_renut_dynamic_average_weight is not here)
+  // Port 617 (banjo_renut_dynamic_average_weight): the weight of this frame, 0.06 as before.
+  static const double weight = std::clamp(double(REXCVAR_GET(banjo_renut_dynamic_average_weight)), 0.01, 0.5);
   const auto now = std::chrono::steady_clock::now();
   const bool reset = restart && (!was_active || mode != last_mode);  // port 719
   was_active = true;
@@ -1089,12 +1222,14 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   double budget = DynamicGpuMs();
   // sasrt-nx (2026-11-09, sasrt_dynamic_cpu_aware; port 52): the CPU side's time a frame, when longer, as the budget.
   static const bool cpu_aware = REXCVAR_GET(sasrt_dynamic_cpu_aware);
-  if (cpu_aware) {
+  const int32_t cpu_mode = REXCVAR_GET(renut_dynamic_cpu_side);  // port 593 (Theft4-NX U40)
+  if (cpu_mode == 1 || (cpu_mode < 0 && cpu_aware)) {
     static double cpu_average = 0.0;
     if (reset)
       cpu_average = 0.0;  // port 719
     const frame_stats::Snapshot fs = frame_stats::Get();
-    const double cpu_side = std::max(fs.render_thread_known ? fs.render_thread_ms : 0.0, fs.cpu_ms);
+    const double render_side = fs.render_thread_known ? fs.render_thread_ms : 0.0;
+    const double cpu_side = cpu_mode == 1 ? render_side : std::max(render_side, fs.cpu_ms);
     if (cpu_side > 0.0)
       cpu_average = cpu_average > 0.0 ? cpu_average * 0.94 + cpu_side * 0.06 : cpu_side;
     budget = std::max(budget, cpu_average);
@@ -1108,6 +1243,7 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
     return average * r * r;
   };
   int next = step;
+  static const double down_s = std::clamp(double(REXCVAR_GET(banjo_renut_dynamic_down_s)), 0.5, 60.0);  // port 617
   const int32_t test = DynamicTestSeconds();
   if (test > 0) {
     // The test walks the steps one at a time, up to an end and back.
@@ -1120,10 +1256,14 @@ void NoteGpuFrameForDynamicResolution(double gpu_ms) {
   } else if (step > 0 && banjo::renut_gpu::MemoryCritical() &&
              (since >= 2.0 || g_dynamic_emergency_step.exchange(false, std::memory_order_relaxed))) {
     next = step - 1;  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58): a smaller set of targets for the heap
-  } else if (step > 0 && since >= 5.0 && average > budget) {
+  } else if (step > 0 && since >= down_s && average > budget) {  // port 617: banjo_renut_dynamic_down_s, 5 s as before
+    // Port 617 (banjo_renut_dynamic_down_to_room): under the step-up limit, so the step down has the room a step up
+    // asks for (the budget when that limit is not above 0).
+    static const bool down_to_room = REXCVAR_GET(banjo_renut_dynamic_down_to_room);
+    const double down_limit = down_to_room && up_limit > 0.0 ? up_limit : budget;
     next = 0;
     for (int s = step - 1; s >= 0; --s) {
-      if (predicted(s) <= budget) {
+      if (predicted(s) <= down_limit) {
         next = s;
         break;
       }
@@ -1432,7 +1572,7 @@ inline bool StackVa(u32 va) { return va >= 0x70000000u && va < 0x80000000u; }
 // surface's layout when it is bound (SetRenderTarget / SetDepthStencilSurface write RB_SURFACE_INFO and RB_COLOR_INFO).
 // With the key on, every bound surface's header is kept as it was at its bind (NoteSurfaceHeader) and captured with each
 // operation (CaptureStackHeaders), not only the stack's (blur_renut_stack_surface_headers). Off: as before.
-PGR4_SWITCH_HOT(AllSurfaceHeadersOn, ::banjo::renut_gpu::kDsAllSurfaceHeaders)  // pgr4-nx (2026-12-09, the inlining pass)
+RENUT_SWITCH_HOT(AllSurfaceHeadersOn, ::banjo::renut_gpu::kDsAllSurfaceHeaders)  // pgr4-nx (2026-12-09, the inlining pass)
 bool AllSurfaceHeadersOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_all_surface_headers);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsAllSurfaceHeaders, on);
@@ -1720,6 +1860,8 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
       return g_ui.surface.get();
     if (g_ui_depth.redirect && m.surface == g_ui_depth.scene)
       return g_ui_depth.surface.get();
+    if (g_ui_follow.redirect && m.surface == g_ui_follow.scene)  // the user (2026-12-18)
+      return g_ui_follow.surface.get();
     return m.surface;
   }
   HostSurface *result = GetHostSurfaceSlow(surface_va, desc);
@@ -1738,6 +1880,8 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
     return g_ui.surface.get();  // banjo-nx (2026-10-21, internal resolution)
   if (g_ui_depth.redirect && result && result == g_ui_depth.scene)
     return g_ui_depth.surface.get();
+  if (g_ui_follow.redirect && result && result == g_ui_follow.scene)  // the user (2026-12-18)
+    return g_ui_follow.surface.get();
   return result;
 }
 
@@ -1751,6 +1895,9 @@ void NoteCompositeLocked() { g_composite_seen = true; }
 void RedirectToUiSurfaceLocked() {
   if (g_ui.scene && g_ui.surface && g_ui.surface->texture && !g_ui.redirect) {
     g_ui.redirect = true;
+    g_ui_redirect_end = 0;
+    if (UiTraceLocked())
+      RGPU_INFO("[drawlog] UI redirect on: {:08X} answers its UI target", g_ui.scene->guest_va);
     ++g_surface_epoch;
   }
 }
@@ -1865,6 +2012,52 @@ HostSurface *MakeUiTarget(UiTarget &u, HostSurface *scene) {
 
 HostSurface *UiSurfaceLocked(HostSurface *scene) {
   return scene && !scene->depth ? MakeUiTarget(g_ui, scene) : nullptr;
+}
+
+// The user (2026-12-18, Katamari; banjo_renut_ui_follow_ps): see surfaces.h. Only after the frame's redirect, once a frame,
+// for a colour target other than the composite's of exactly its guest size, format and samples, still at the internal
+// resolution; anything else (or a UI target that cannot be made) leaves the draw as it was.
+bool FollowUiLocked(HostSurface *target) {
+  const HostSurface *scene = g_ui.scene;
+  // (the first refusals logged with their reason: a game's final copy that never follows says why)
+  const char *no = !g_ui.redirect ? (g_ui_redirect_end == 1 ? "the redirect ended: its composite target retired"
+                                      : g_ui_redirect_end == 2 ? "no redirect this frame (the last ended at a Swap)"
+                                                               : "no redirect yet")
+                   : g_ui_follow.redirect ? nullptr  // (followed already)
+                   : !scene ? "no composite target" : !target ? "no target"
+                   : target == scene || target == g_ui.surface.get() || target == g_ui_depth.surface.get() ? nullptr
+                   : target->depth ? "a depth target" : !target->texture ? "no image"
+                   : target->scale == g_ui_scale ? "already at the display's resolution"
+                   : target->width != scene->width || target->height != scene->height ? "another size"
+                   : target->format != scene->format ? "another format"
+                   : target->samples != scene->samples ? "other samples" : "";
+  if (!no || *no) {
+    // (each reason counted apart: the copy shader's first draw, before its own composite, refuses every frame)
+    static std::unordered_map<const char *, uint32_t> refused;
+    if (UiTraceLocked())
+      RGPU_INFO("[drawlog] follow {:08X}: {} (redirect {}, composite target {:08X})", target ? target->guest_va : 0u,
+                no ? no : "the composite's target itself", g_ui.redirect, scene ? scene->guest_va : 0u);
+    if (no) {
+      const uint32_t n = ++refused[no];
+      if (n <= 4 || (n & (n - 1)) == 0)
+        RGPU_INFO("[renut] banjo_renut_ui_follow_ps: the copy into {:08X} not followed: {} ({} so far; retired {:08X})",
+                  target ? target->guest_va : 0u, no, n, g_ui_redirect_end_va);
+    }
+    return false;
+  }
+  HostSurface *ui = MakeUiTarget(g_ui_follow, target);
+  if (!ui || !ui->texture)
+    return false;
+  g_ui_follow.redirect = true;
+  ++g_surface_epoch;
+  if (UiTraceLocked())
+    RGPU_INFO("[drawlog] follow {:08X}: followed (its UI target {}x{})", target->guest_va, ui->scale.Size(ui->width),
+              ui->scale.Size(ui->height));
+  const uint64_t n = ++g_ui_follows;
+  if (n <= 2 || (n & (n - 1)) == 0)
+    RGPU_INFO("[renut] banjo_renut_ui_follow_ps: the final copy into {:08X} drawn at the display's resolution ({} so far)",
+              target->guest_va, n);
+  return true;
 }
 
 HostSurface *UiDepthSurfaceLocked(HostSurface *scene_depth) {
@@ -2080,7 +2273,7 @@ HostSurface *SurfaceByGenerationLocked(uint64_t generation) {
   for (const auto &[key, surface] : g_targets)
     if (surface && surface->texture && surface->generation == generation)
       return surface.get();
-  for (const UiTarget *u : {&g_ui, &g_ui_depth})  // banjo-nx (2026-10-21): the UI targets are no view's
+  for (const UiTarget *u : {&g_ui, &g_ui_depth, &g_ui_follow})  // banjo-nx (2026-10-21): the UI targets are no view's
     if (u->surface && u->surface->texture && u->surface->generation == generation)
       return u->surface.get();
   return nullptr;
@@ -2097,7 +2290,7 @@ void SurfaceMemoryLocked(size_t &targets, uint64_t &bytes) {
     bytes += uint64_t(surface->scale.Size(surface->width)) * surface->scale.Size(surface->height) *
              texel * surface->samples;
   }
-  for (const UiTarget *u : {&g_ui, &g_ui_depth}) {  // banjo-nx (2026-10-21)
+  for (const UiTarget *u : {&g_ui, &g_ui_depth, &g_ui_follow}) {  // banjo-nx (2026-10-21)
     if (const HostSurface *ui = u->surface.get(); ui && ui->texture) {
       ++targets;
       bytes += uint64_t(ui->scale.Size(ui->width)) * ui->scale.Size(ui->height) *
@@ -2116,9 +2309,12 @@ void ReleaseHostSurfaceLocked(u32 surface_va) {
   UnuseTarget(key);
 }
 
+HostSurface *g_pgr3_pending_surface = nullptr;  // surfaces.h
 uint32_t SurfaceSampleSlotLocked(HostSurface *surface) {
   if (!surface || !surface->texture)
     return kInvalidDescriptor;
+  if (surface == g_pgr3_pending_surface) [[unlikely]]
+    Pgr3PendingBeforeReadLocked();
   if (surface->sample_slot != UINT32_MAX)
     return surface->sample_slot;
   // The depth format views the depth plane.
@@ -2174,9 +2370,22 @@ void TransitionSurfaceSlowLocked(HostSurface *surface, plume::RenderTextureLayou
            l == plume::RenderTextureLayout::RESOLVE_SOURCE || l == plume::RenderTextureLayout::RESOLVE_DEST;
   };
   const bool from_copy = IsDeko3D() && banjo::renut_gpu::Deko3DCopyWaitOn() && copy_layout(surface->layout);
+  // Port 587 (ds2-nx 4a53af4, ds2_depth_write_after_read_idle): read before the barrier is recorded, whose layout change
+  // does not say it was a read.
+  const bool depth_write_after_read = IsDeko3D() && layout == plume::RenderTextureLayout::DEPTH_WRITE &&
+                                      ReadOnlyLayout(surface->layout) &&
+                                      banjo::renut_gpu::DepthWriteAfterReadIdleOn();
   cmd->barriers(copy_layout(layout) || from_copy ? plume::RenderBarrierStage::COPY
                                                  : plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(surface->texture.get(), layout));
+  // Port 587 (ds2-nx 4a53af4, 2026-11-22): a depth target that was read (a depth resolve sampled it) and is written next
+  // (a clear, a draw) waits for the GPU to be idle of primitives, not for the fragments only (the layout's barrier,
+  // DkBarrier_Fragments). With the fragments only, the clear that followed each face of ds2-nx's shadow cube reached the
+  // depth before the resolve had read all of it: rows of the shadow atlas got the cleared depth, no shadow, and a wall
+  // torch's light switched pixels on and off. Merged with the barrier above by the deko3d back end (a COMPUTE-stage
+  // barrier with no resources is a DkBarrier_Primitives).
+  if (depth_write_after_read)
+    cmd->barriers(plume::RenderBarrierStage::COMPUTE, static_cast<const plume::RenderBufferBarrier *>(nullptr), 0u);
   surface->layout = layout;
 }
 

@@ -199,41 +199,41 @@ uint64_t g_played = 0;     // chunks played (worker, under g_mutex)
 std::atomic<uint64_t> g_commands{0}, g_chunks{0}, g_drains{0}, g_drain_wait_us{0}, g_worker_busy_us{0}, g_lists{0},
     g_direct_lists{0}, g_wakes{0};
 
-// pgr4-nx (2026-12-08, pgr4_proxy_op_census, diagnostics): the commands the stage played, by kind (the 10 s line's most
+// pgr4-nx (2026-12-08, renut_proxy_op_census, diagnostics): the commands the stage played, by kind (the 10 s line's most
 // frequent), to find commands recorded at every draw that change nothing. Counted on the stage's thread.
-REXCVAR_DEFINE_BOOL(pgr4_proxy_op_census, false, "PGR4/Diagnostics",
+REXCVAR_DEFINE_BOOL(renut_proxy_op_census, false, "Renut/Diagnostics",
                     "Renut's deko3d command stage: a 10 s count of the commands it played by kind (the record worker's "
                     "line). Diagnostics")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool OpCensusOn() {
-  static const bool on = REXCVAR_GET(pgr4_proxy_op_census);
+  static const bool on = REXCVAR_GET(renut_proxy_op_census);
   return on;
 }
 // pgr4-nx (2026-12-10, core 3's host threads; A/B 599): see Play's kPeekLead.
-REXCVAR_DEFINE_BOOL(pgr4_stage_peek_lead, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_stage_peek_lead, true, "Renut",
                     "Renut's deko3d command stage: the stream's line a few hundred bytes past the peek cursor is asked "
                     "for as the cursor moves on, so the next headers it reads are in. A hint only. In-run A/B 599")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool PeekLeadOn() {
-  static const bool on = REXCVAR_GET(pgr4_stage_peek_lead);
+  static const bool on = REXCVAR_GET(renut_stage_peek_lead);
   return on;
 }
 // pgr4-nx (2026-12-10, core 3's host threads; A/B 602, 603): plume's bindTextures asks for the newly bound textures'
 // objects early (Deko3DSetMarkPrefetch); the peek cursor's lead asks for a second line, further on.
-REXCVAR_DEFINE_BOOL(pgr4_stage_mark_prefetch, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_stage_mark_prefetch, true, "Renut",
                     "Renut's deko3d command stage: bindTextures asks for each newly bound texture's object as soon as "
                     "its handle is known (its sampled marks then). A hint only. In-run A/B 602")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(pgr4_stage_peek_lead_far, true, "PGR4/Enhancements",
-                    "Renut's deko3d command stage, with pgr4_stage_peek_lead: a second stream line, further past the "
+REXCVAR_DEFINE_BOOL(renut_stage_peek_lead_far, true, "Renut",
+                    "Renut's deko3d command stage, with renut_stage_peek_lead: a second stream line, further past the "
                     "peek cursor, asked for too. A hint only. In-run A/B 603")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool MarkPrefetchOn() {
-  static const bool on = REXCVAR_GET(pgr4_stage_mark_prefetch);
+  static const bool on = REXCVAR_GET(renut_stage_mark_prefetch);
   return on;
 }
 bool PeekLeadFarOn() {
-  static const bool on = REXCVAR_GET(pgr4_stage_peek_lead_far);
+  static const bool on = REXCVAR_GET(renut_stage_peek_lead_far);
   return on;
 }
 std::atomic<uint64_t> g_op_counts[kOpCount] = {};
@@ -257,7 +257,7 @@ std::string OpCensusReport() {
     if (const uint64_t n = g_op_counts[i].exchange(0, std::memory_order_relaxed))
       ops.emplace_back(n, i);
   std::sort(ops.begin(), ops.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-  std::string out = "; commands played by kind (pgr4_proxy_op_census):";
+  std::string out = "; commands played by kind (renut_proxy_op_census):";
   for (size_t k = 0; k < ops.size() && k < 16; ++k)
     out += fmt::format(" {} {},", kOpNames[ops[k].second], ops[k].first);
   return out;
@@ -545,7 +545,7 @@ void Play(plume::RenderCommandList *cmd, const uint8_t *p, const uint8_t *end) {
     const Header &h = *reinterpret_cast<const Header *>(p);
     const uint8_t *next = p + h.size;
     p += sizeof(Header);
-    if (op_census && h.op < kOpCount) [[unlikely]]  // pgr4-nx (2026-12-08, pgr4_proxy_op_census): the stage's count
+    if (op_census && h.op < kOpCount) [[unlikely]]  // pgr4-nx (2026-12-08, renut_proxy_op_census): the stage's count
       g_op_counts[h.op].store(g_op_counts[h.op].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     switch (Op(h.op)) {
     case kBegin: cmd->begin(); break;
@@ -1373,7 +1373,7 @@ void OnKickCopierStart() {
                                         : RexSwitchSetCurrentThreadCoresWithSystem(core, 1u << core) &&
                                               RexSwitchSetCurrentThreadPriorityOk(priority);
   NameHostThread("renut kick copies");
-  REXLOG_INFO("[renut] kick copier (pgr4_kick_copies_off_thread): thread on {} core {}{} at priority 0x{:X}",
+  REXLOG_INFO("[renut] kick copier (renut_kick_copies_off_thread): thread on {} core {}{} at priority 0x{:X}",
               system ? "the system" : core >= 0 ? "the fallback" : "no", core, moved ? "" : " (NOT accepted)", priority);
 #endif
 }

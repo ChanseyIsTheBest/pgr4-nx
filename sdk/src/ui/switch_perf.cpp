@@ -39,6 +39,8 @@
  * libraries, and the wrappers have to be defined before libnx.a enters the link.
  */
 
+#include <rex/sys_counters.h>  // game-code batch 4, idea 260
+#include <rex/perf/report_interval.h>  // port 792
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
@@ -58,6 +60,9 @@ extern "C" int RexSwitchSystemCore(void);
 extern "C" int RexSwitchApplyNamedPriority(unsigned handle, const char* name);  // blur-nx: switch_thread_priorities
 extern "C" int RexSwitchSystemCoreMode(void);
 extern "C" unsigned RexSwitchAppCoreMask(void);
+extern "C" unsigned RexSwitchProcessCoreMask(void);
+extern "C" unsigned RexSwitchSystemCoreThread(void);  // port 758
+extern "C" void RexSwitchForgetSystemCoreThread(unsigned handle);
 extern "C" bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned long long* at_ticks);
 #include "rex/ui/switch_saltynx.h"
 #include "rex/ui/switch_sysclk.h"
@@ -77,6 +82,7 @@ int RexGmProtectionMode(void);
 Result __real_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
                            size_t stack_sz, int prio, int cpuid);
 Result __real_threadClose(Thread* t);
+Result __real_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask);  // port 758
 Result __real_nvFenceWait(NvFence* f, s32 timeout_us);
 Result __real_nvGpuChannelKickoff(NvGpuChannel* c);
 Result __real_nvMapCreate(NvMap* m, void* cpu_addr, u32 size, u32 align, NvKind kind, bool is_cpu_cacheable);
@@ -92,6 +98,11 @@ void __real_svcSleepThread(s64 nano);
 }
 
 // banjo-nx (as futari-nx): declared here rather than through rex/cvar.h (this file is built without fmt's include path).
+// Game-code batch 4, idea 260: rex/sys_counters.h.
+namespace rex::syscount {
+std::atomic<bool> g_switch_counting{true};
+}  // namespace rex::syscount
+
 namespace rex::cvar {
 std::string GetFlagByName(std::string_view name);
 }  // namespace rex::cvar
@@ -146,13 +157,16 @@ constexpr size_t kFrames = 10;
 constexpr unsigned kCounterCount = 64;
 }  // namespace
 extern "C" const char* RexAppBuildStamp(void);  // port 193: switch_crash_hooks.c (weak), app/src/build_stamp.cpp
+extern "C" void RexReadCensusDump(FILE* f);  // kanelynch-nx: exception_handler_switch.cpp
 extern "C" void RexSpecLoadReport(FILE* f);  // renut-ultimate: exception_handler_switch.cpp
+extern "C" uint32_t g_rex_read_census;
 extern "C" uint8_t* RexGmBase(void);            // ssasr-nx (loads batch M1): guest_memory_switch.cpp, the guest window
 namespace {
 // banjo-nx (2026-11-01, the public build; port 230): whether rex_profile.log is written (logging on, or stack
 // sampling).
 bool g_write_reports = true;
-std::atomic<bool> g_perf_add_on{true};  // port 459: RexSwitchPerfAdd's counting, g_write_reports once latched
+// port 459: RexSwitchPerfAdd's counting, g_write_reports once latched (rex/sys_counters.h's since idea 260)
+std::atomic<bool>& g_perf_add_on = rex::syscount::g_switch_counting;
 
 // In <NRO folder>/logs/rex/ (switch_crash_hooks.c computes it at startup).
 std::string ReportPath() {
@@ -793,8 +807,14 @@ void AddressCensus(FILE* f, const std::vector<Sample>& samples, const std::vecto
   }
 }
 
+// Port 792 (pgr3-nx's finding): the interval from the last read of the ticks and counters, not from the end of the
+// last report (rex/perf/report_interval.h); the key switch_profile_exact_interval = false gives the old figure.
+rex::perf::ReportInterval g_report_interval;
+bool g_report_exact_interval = true;
+
 void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
             const char* mode) {
+  elapsed_ticks = g_report_interval.Take(elapsed_ticks, armGetSystemTick(), g_report_exact_interval);
   const double seconds = double(elapsed_ticks) / double(tick_freq);
 
   u64 counters_now[kCounterCount];
@@ -886,6 +906,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                 double(counters_now[19] - counters_last[19]) / seconds);
   // Work the game sends to the GPU, per presented frame. One screen is
   RexSpecLoadReport(f);  // game-code ideas 174 to 177 (exception_handler_switch.cpp): the prefetch rules' guesses that fault
+  RexReadCensusDump(f);  // kanelynch-nx (2026-12-05): switch_read_fault_census (exception_handler_switch.cpp)
   // 1280x720 = 921,600 pixels.
   const auto delta = [&](unsigned id) { return double(counters_now[id] - counters_last[id]); };
   const double frames = delta(0);
@@ -1425,6 +1446,64 @@ FpcrCost MeasureFpcrCost(u64 tick_freq) {
   return out;
 }
 
+/*
+ * Port 758 (NFSMW-Renut, StevensND, 2026-12-09), off unless switch_overlay_own_thread is true (the user, 2026-12-14): the
+ * overlay on a thread of its own. It shares the profiler's loop, which
+ * every 10 s writes its report at the game's lowest priority (port 71): with the cores full that waited seconds for a
+ * turn, and Status Monitor's number freezes with it. This thread stays at 0x2A and sleeps 100 ms between passes.
+ *
+ * And a gap on the system core. Status Monitor makes all its numbers on a thread of priority 0x3F that only runs on core
+ * 3; a heavy game thread there (RexSwitchShareSystemCore, or one a port noted) leaves it no time and the overlay shows
+ * old ones. Every 500 ms that thread runs on the other cores for switch_overlay_core_gap_ms, then gets back what it had.
+ * Nothing at all without such a thread, and only with the overlay on its own one. NFSMW measured no cost (27.3 against 27.4 fps).
+ *
+ * The profiler's loop has the overlay from the first frame and gives it away after the warm-up (no key is read before
+ * that), when the key is on and the thread could be made. g_overlay_own: it has.
+ */
+TicOverlay g_overlay;
+std::atomic<bool> g_overlay_own{false};
+Thread g_overlay_thread;
+constexpr u64 kOverlayGapPasses = 5;
+
+u64 OverlayKey(const char* name, u64 fallback) {  // the title's cvar, or what it is without one
+  const std::string value = rex::cvar::GetFlagByName(name);
+  if (value.empty()) return fallback;
+  if (value == "true") return 1;
+  if (value == "false") return 0;
+  return u64(std::strtoull(value.c_str(), nullptr, 10));
+}
+
+void SystemCoreGap(u64 gap_ns) {
+  const u32 heavy = RexSwitchSystemCoreThread();
+  const int core = RexSwitchSystemCore();
+  if (!heavy || core < 0) return;
+  const u32 others = RexSwitchProcessCoreMask() & ~(1u << core);
+  s32 preferred = -1;
+  u64 mask = 0;
+  if (!others || R_FAILED(svcGetThreadCoreMask(&preferred, &mask, heavy)) || (mask & (1ull << core)) == 0) return;
+  if (R_FAILED(__real_svcSetThreadCoreMask(heavy, -1, others))) return;
+  __real_svcSleepThread(s64(gap_ns));
+  // Back to what it had, unless it was closed or chose other cores meanwhile.
+  s32 preferred_now = -1;
+  u64 mask_now = 0;
+  if (RexSwitchSystemCoreThread() == heavy && R_SUCCEEDED(svcGetThreadCoreMask(&preferred_now, &mask_now, heavy)) &&
+      mask_now == others) {
+    // (The system core alone first: a wider mask leaves the thread where it runs now.)
+    if (preferred == core && mask != (1ull << core)) (void)__real_svcSetThreadCoreMask(heavy, core, 1u << core);
+    (void)__real_svcSetThreadCoreMask(heavy, preferred, u32(mask));
+  }
+}
+
+void OverlayMain(void*) {
+  const u64 tick_freq = armGetSystemTickFreq();
+  const u64 gap_ns = std::min<u64>(OverlayKey("switch_overlay_core_gap_ms", 20), 100) * 1000000ULL;
+  for (u64 pass = 1;; ++pass) {
+    __real_svcSleepThread(kPassiveIntervalNs);
+    g_overlay.Step(armGetSystemTick(), tick_freq, true);
+    if (gap_ns && pass % kOverlayGapPasses == 0) SystemCoreGap(gap_ns);
+  }
+}
+
 void ProfilerMain(void*) {
   const u64 tick_freq = armGetSystemTickFreq();
 
@@ -1435,14 +1514,23 @@ void ProfilerMain(void*) {
    * During warm-up the tick keeps running every second, so attaching the block is also retried if
    * SaltyNX is slow.
    */
-  TicOverlay overlay;
   const u64 start = armGetSystemTick();
-  overlay.Boot(start);
+  g_overlay.Boot(start);
   const u64 warmup = (kStartDelayNs / 1000000ULL) * tick_freq / 1000ULL;
   while (armGetSystemTick() - start < warmup) {
     __real_svcSleepThread(kPassiveIntervalNs);
-    overlay.Step(armGetSystemTick(), tick_freq, false);
+    g_overlay.Step(armGetSystemTick(), tick_freq, false);
   }
+  // Port 758: the overlay's own thread, when the title asks for it; without one this loop goes on as it did.
+  if (OverlayKey("switch_overlay_own_thread", 0) &&
+      R_SUCCEEDED(__real_threadCreate(&g_overlay_thread, OverlayMain, nullptr, nullptr, 0x10000, 0x2A, -2))) {
+    g_overlay_own.store(true, std::memory_order_release);
+    if (R_FAILED(threadStart(&g_overlay_thread))) {
+      g_overlay_own.store(false, std::memory_order_release);
+      threadClose(&g_overlay_thread);
+    }
+  }
+  const auto overlay_here = [] { return !g_overlay_own.load(std::memory_order_acquire); };
 
   // blur-nx (2026-11-17, audit #29): switch_perf_count_calls (the title's cvar; true when it has none).
   {
@@ -1463,9 +1551,17 @@ void ProfilerMain(void*) {
     if (value == "true" || value == "1") sample_stacks = true;
   }
   g_stacks_active.store(sample_stacks, std::memory_order_relaxed);  // asura-nx (RexSwitchPerfStacksActive)
+  {  // port 792: the reports' interval from the last read (default), or from the end of the last report (false)
+    const std::string value = rex::cvar::GetFlagByName("switch_profile_exact_interval");
+    g_report_exact_interval = !(value == "false" || value == "0");
+  }
   {  // ssasr-nx (2026-11-27, loads batch M1): the address census (the title's cvar switch_profile_addresses)
     const std::string value = rex::cvar::GetFlagByName("switch_profile_addresses");
     g_addr_census = sample_stacks && (value == "true" || value == "1");
+  }
+  {  // kanelynch-nx (2026-12-05): the emulated-read census (the title's cvar switch_read_fault_census)
+    const std::string value = rex::cvar::GetFlagByName("switch_read_fault_census");
+    if (value == "true" || value == "1") g_rex_read_census = 1;
   }
   // blur-nx (2026-11-16, the 15 ms batch): the interval between two stack samples, from the title's cvar
   // switch_profile_stacks_ms (1 when it has none). Each sample pauses one game thread (svcSetThreadActivity), reads its
@@ -1477,6 +1573,10 @@ void ProfilerMain(void*) {
     const long ms = value.empty() ? 0 : std::strtol(value.c_str(), nullptr, 10);
     if (ms >= 1 && ms <= 100) sample_interval_ns = u64(ms) * 1000000ULL;
   }
+  // renut-ultimate (2026-12-14, game-code batch 6): switch_profile_stacks_thread (the title's cvar): every sample from the
+  // threads whose name starts so, for a thread whose instructions are to be told apart (a thousand a second instead of
+  // a share of them).
+  const std::string sample_thread = rex::cvar::GetFlagByName("switch_profile_stacks_thread");
 
   u64 counters_last[kCounterCount]{};
   for (unsigned i = 0; i < kCounterCount; ++i) {
@@ -1528,6 +1628,9 @@ void ProfilerMain(void*) {
       Slot& s = g_slots[idx];
       const u32 h = s.handle.load();
       if (!h || !s.busy) {
+        continue;
+      }
+      if (!sample_thread.empty() && std::strncmp(s.name, sample_thread.c_str(), sample_thread.size()) != 0) {
         continue;
       }
       if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
@@ -1586,7 +1689,7 @@ void ProfilerMain(void*) {
 
     const u64 now = armGetSystemTick();
     // Once per second, FPS and resolution for the overlay (the profile report runs every 10 s).
-    overlay.Step(now, tick_freq, true);
+    if (overlay_here()) g_overlay.Step(now, tick_freq, true);
     if (now - report_start >= kReportSeconds * tick_freq) {
       // sasrt-nx (2026-11-11, port 71): the report sorts and groups up to 32k stack samples and writes ~800 lines to
       // the SD, and it ran here at 0x2A, above every game thread, on a core the game's threads use. Only the 1 ms
@@ -1665,6 +1768,7 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
 Result __wrap_threadClose(Thread* t) {
   if (t) {
     Unregister(t->handle);
+    RexSwitchForgetSystemCoreThread(t->handle);  // port 758: no gap for a thread that is gone
     if (RexSwitchAppThreadClosed) {
       RexSwitchAppThreadClosed(t->handle);
     }

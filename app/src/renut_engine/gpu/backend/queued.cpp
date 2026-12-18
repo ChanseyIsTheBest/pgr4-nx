@@ -7,6 +7,9 @@
 #include "renut_engine/gpu/ssasr_host50.h"  // ssasr-nx (2026-11-26, batch 4)
 #include "renut_engine/gpu/backend/latched_switch.h"  // ssasr-nx (2026-11-27, loads batch L107)
 #include "renut_engine/gpu/backend/delta_layout_guard.h"  // port 391 (2026-11-28)
+#include "renut_engine/gpu/backend/unmarked_groups.h"  // port 834 (pes13-nx)
+#include "renut_engine/gpu/backend/marked_compare_rule.h"  // port 594
+#include "renut_engine/gpu/render/draw.h"  // port 601 (kanelynch-nx): kDeviceOwnDeclarationBegin / End
 
 #include <algorithm>
 #include <array>
@@ -110,6 +113,22 @@ REXCVAR_DEFINE_INT32(renut_delta_layout_guard_looks, 1024, "Banjo/Enhancements",
                      "With renut_delta_layout_guard: the clean looks (with changed groups seen) after which it stops "
                      "looking for the rest of the run (1024 at 256: about 262,000 captures). 0: it looks all run")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 834 (pes13-nx f44d36ae, 2026-12-11, GPL-3.0; the lineups' blue veil and the match's missing HUD): PES 2013 writes
+// the vertex shader's float constants c0-c3 (its 2D draws' pixel-to-clip scale and offset: c1, c2) with no dirty mark (the
+// layout guard tripped on vertex group 0). The delta chain sends only marked groups, so those draws took another pass's
+// c0-c3 (positions in pixels, w 1/32: off screen). The groups named here are compared at each of the chain's captures with
+// what the last one saw (64 bytes a group) and marked when they changed. Hex masks, bit 63 - group (as m_Pending). Off (0)
+// by default: it costs a 64-byte compare a named group a capture, and a game turns it on after its guard trips (PES 2013's
+// toml: vs "8000000000000000").
+REXCVAR_DEFINE_STRING(pes13_renut_unmarked_vs_groups, "0", "Banjo/Enhancements",
+                      "The vertex shader float constant groups (hex, bit 63 - group of four registers) a game writes "
+                      "with no dirty mark: compared at each capture of the delta chain and marked when they changed "
+                      "(PES 2013: 8000000000000000, group 0). A text that is no hex number of up to 16 digits turns it "
+                      "off. 0: off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(pes13_renut_unmarked_ps_groups, "0", "Banjo/Enhancements",
+                      "As pes13_renut_unmarked_vs_groups, for the pixel shader's float constants. 0: off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // bangaio-nx (2026-10-29, v6): see PrefetchDeltaLines.
 REXCVAR_DEFINE_BOOL(banjo_renut_delta_prefetch, true, "Banjo/Enhancements",
                     "Renut's renderer (banjo_renut_snapshot_deltas): a queued draw first asks for the device and shadow "
@@ -119,7 +138,9 @@ REXCVAR_DEFINE_BOOL(banjo_renut_delta_prefetch, true, "Banjo/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // pgr4-nx (2026-12-07, the emulation plan's part 1, docs/render-thread-emulation-plan.md): the host packets' key for the
 // delta chain's immediate draws. See ImmediatePacketKey below.
-REXCVAR_DEFINE_BOOL(pgr4_immediate_packet_keys, true, "Renut",
+// Port 656 (the base): off. pgr4-nx measured it +7.5 % a draw with host packets on (A/B 478; host packets themselves
+// off and neutral), so a game that turns host packets on does not take it by default.
+REXCVAR_DEFINE_BOOL(renut_immediate_packet_keys, false, "Renut",
                     "Renut's renderer (with banjo_renut_host_packets on): the immediate draws of the delta chain get a "
                     "host-packet key too, made on the render thread as it applies each draw's delta (only the changed "
                     "chunks that hold a packet word are hashed), so a draw whose shaders, declaration, targets, packets, "
@@ -165,6 +186,12 @@ REXCVAR_DEFINE_BOOL(banjo_renut_neon_compare, true, "Banjo/Enhancements",
 // ssasr-nx's PC census: at 32 MB thousands made and deleted every 10 s; at 96 MB none after warm-up. Mind the heap.
 // The user (2026-11-27): 64 MB by default (Beautiful Katamari: 30.5 MB held at 32 with none made, 47.8 MB with the
 // submit worker on).
+REXCVAR_DEFINE_INT32(renut_capture_pool_count, 8192, "Renut",
+                     "Renut's renderer, without banjo_renut_small_captures: how many queued draws' captures the pool keeps for "
+                     "later (2,048 before: a game that draws more a frame had the rest deleted by the render thread and made "
+                     "again by its own, every frame). Past 2,048 only while ssasr_capture_pool_mb has room")
+    .range(2048, 16384)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(ssasr_capture_pool_mb, 64, "Banjo/Enhancements",
                      "The capture pool's byte cap in MB (8-512): 64 (the user's default, 2026-11-27; 32 before); ssasr-nx "
                      "uses 96 (its census: the pool's churn gone). Check the game's heap headroom first (ssasr_renut_host50_census's capture pool line)")
@@ -173,6 +200,23 @@ REXCVAR_DEFINE_BOOL(banjo_renut_snapshot_deltas_verify, false, "Banjo/Enhancemen
                     "Tests (banjo_renut_snapshot_deltas): every draw also keeps the whole copy, and the render thread "
                     "counts the draws whose rebuilt device differs from it in any byte (the 10 s \"[renut] device "
                     "snapshots\" line)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 594 (Theft4-NX U45): see ReadAlwaysCompareBits.
+REXCVAR_DEFINE_STRING(ssasr_renut_host50_always_compare, "", "Banjo/Enhancements",
+                      "ssasr_renut_host50 #2 (the marked deltas): device chunk offsets compared at every delta, as "
+                      "\"0x3140,0x3180\" (Theft4-NX's GTA IV): the chunks a game changes with no mark, which the sparse "
+                      "check would otherwise find and turn the marked compare off for the run. Empty: none")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 594 (BigTheftNX-4 beta 1, Theft4-NX's U45 session 1: its PGO training run lost the marked compare to a third
+// unmarked chunk, 0x3100, the texture words): see MarkMissed.
+REXCVAR_DEFINE_INT32(ssasr_renut_host50_learn_chunks, 0, "Banjo/Enhancements",
+                     "ssasr_renut_host50 #2 (the marked deltas): a chunk the sparse check finds changed with no mark "
+                     "joins the chunks compared at every delta, up to this many, instead of turning the marked compare "
+                     "off for the run (past that many: off, as before). Each new such chunk can be a delta behind for up "
+                     "to ssasr_renut_host50_mark_check deltas before it is found, so 0 (off) by default: a port that loses "
+                     "its marked compare to a few chunks (the warning names them) lists them in "
+                     "ssasr_renut_host50_always_compare first")
+    .range(0, 16)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // banjo-nx (2026-10-20, from futari-nx's futari_renut_deferred_chain): see QueueDeferredDraw.
 REXCVAR_DEFINE_BOOL(banjo_renut_deferred_chain, false, "Banjo/Enhancements",
@@ -295,14 +339,14 @@ inline bool BindingResetOn() {
 // pgr4-nx (2026-12-08): see CapturePool::Give.
 // Console e48 +1.0 % a draw (73 cycles, about one standard error, the old A/B's fixed order); measured again with the
 // balanced A/B (e129, 2026-12-10): -0.67 % (se 0.13 %): on by default.
-REXCVAR_DEFINE_BOOL(pgr4_capture_give_readonly, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_capture_give_readonly, true, "Renut",
                     "Renut's renderer: the render thread writes nothing into a capture it gives back to the pool (the "
                     "game thread clears its binding and measured flag when it takes it again). The same values. "
                     "In-run A/B 520")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-PGR4_SWITCH_HOT(GiveReadonlyOn, ::banjo::renut_gpu::kDsGiveReadonly)  // pgr4-nx (2026-12-09, the inlining pass)
+RENUT_SWITCH_HOT(GiveReadonlyOn, ::banjo::renut_gpu::kDsGiveReadonly)  // pgr4-nx (2026-12-09, the inlining pass)
 bool GiveReadonlyOn_slow_() {
-  static const bool on = REXCVAR_GET(pgr4_capture_give_readonly);
+  static const bool on = REXCVAR_GET(renut_capture_give_readonly);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsGiveReadonly, on && banjo::renut_gpu::g_ab_off_plain != 520);
 }
 // pgr4-nx (2026-12-09, A/B 570): a capture's 'measured', 'held' and 'big' as RunCaptureItem read them before the draw
@@ -311,7 +355,7 @@ struct GiveHint {
   u32 held;
   bool measured, big;
 };
-// pgr4-nx (2026-12-11, the main game thread's host code; pgr4_capture_reuse_older, A/B 604/605): the chain's batch of
+// pgr4-nx (2026-12-11, the main game thread's host code; renut_capture_reuse_older, A/B 604/605): the chain's batch of
 // captures came off the end of the free list, the ones the render thread gave back last (128 at a time, A/B 592): their
 // lines, and their delta buffers', were the most recently read on its core, so the game thread's stores to them waited
 // for those lines (the ring push's compare-and-swap, 1.3 % of e153's main thread, and the chain lock's release, ~0.5 %,
@@ -321,14 +365,14 @@ struct GiveHint {
 // it draws. e154's balanced A/B (05:58-06:13, 28-29 pairs): 512 against the end, main thread +0.328 ms (se 0.012), render
 // thread +0.129 ms (se 0.027); 512 against 128, main +0.181 ms: the older the capture, the slower (the newest are still
 // in the shared L2, the older ones in memory). Off by default (0).
-REXCVAR_DEFINE_INT32(pgr4_capture_reuse_older, 0, "PGR4/Enhancements",
+REXCVAR_DEFINE_INT32(renut_capture_reuse_older, 0, "Renut",
                      "Renut's renderer: the game thread's captures are taken this many captures before the end of the "
                      "pool's free list (not the ones the render thread gave back last, still in its core's cache). 0: "
                      "from the end, as before. In-run A/B 604 (its off half: 0) and 605 (128)")
     .range(0, 4096)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 size_t CaptureReuseOlder() {
-  static const size_t v = size_t(REXCVAR_GET(pgr4_capture_reuse_older));
+  static const size_t v = size_t(REXCVAR_GET(renut_capture_reuse_older));
   const int ab = banjo::renut_gpu::g_ab_off_plain;
   return ab == 604 ? 0 : ab == 605 ? std::min<size_t>(v, 128) : v;
 }
@@ -336,7 +380,7 @@ class CapturePool {
 public:
   // pgr4-nx (2026-12-05): see DrawCapture::measured.
   static void Measure(DrawCapture &c) {
-    if (banjo::renut_gpu::g_ab_off_plain == 462) [[unlikely]]  // A/B 462: measured in Give, as before
+    if (banjo::renut_gpu::g_ab_off_plain == 245) [[unlikely]]  // A/B 245: measured in Give, as before
       return;
     c.held = HeldBytes(c);
     c.big = IsBig(c);
@@ -483,7 +527,7 @@ public:
         capture->indices.clear();
         capture->narrowed = false;  // blur-nx (2026-11-13, #13)
       }
-      // pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_capture_give_readonly, A/B 520): the render thread's give-back
+      // pgr4-nx (2026-12-08, the 16.5 ms goal; renut_capture_give_readonly, A/B 520): the render thread's give-back
       // writes nothing into the capture (its binding reset and measured flag are Fresh's, on the game thread, which
       // writes the capture's lines next anyway): each such store took the line back from the game thread's core for a
       // field read again only after the capture is taken again. The same values when it is taken.
@@ -508,7 +552,7 @@ public:
           given.push_back({capture, hint->held, hint->big});
         else
           given.push_back({capture, capture->held, capture->big});
-        // pgr4-nx (2026-12-10, pgr4_capture_give_batch_128, A/B 592): the render thread's give-back 128 at a time:
+        // pgr4-nx (2026-12-10, renut_capture_give_batch_128, A/B 592): the render thread's give-back 128 at a time:
         // the pool's lock (its line last the game thread's, which takes captures under it) was Give's hottest line in
         // e138 (~0.5 % of the render thread at ~88 locks a frame); a quarter as many.
         const size_t give_batch =
@@ -554,6 +598,14 @@ private:
   // 12.9 KB each: the byte cap holds them to about as many as before (32 MB: 2,048 of those were 26 MB).
   static constexpr size_t kMaxFree = 2048;        // more than a frame's draws in flight (banjo-nx: ~2,000 a frame)
   static constexpr size_t kMaxFreeSmall = 8192;   // bangaio-nx: twice the storm's
+  // pgr3-nx (2026-12-14, renut_capture_pool_count): without banjo_renut_small_captures the pool kept 2,048. PGR3's eight cars draw
+  // 3,000 to 4,600 times a frame, so the render thread deleted a thousand captures and more every frame (each a free under the
+  // malloc lock: _free_r and its mutex 5 % of its samples on the console) and the game thread made them again, 12.9 KB zeroed
+  // each. Past 2,048 the byte cap holds (ssasr_capture_pool_mb).
+  static size_t MaxFree() {
+    static const size_t v = size_t(std::clamp(int(REXCVAR_GET(renut_capture_pool_count)), 2048, 16384));
+    return v;
+  }
   // ssasr-nx (2026-11-27, the malloc follow-up's third fix): 96 MB, was 32. The PC census: the pool at 28-31 MB of the
   // 32 in five reports of six, making and deleting 3,700-4,700 captures a report (each new one empty, grown again on the
   // game thread). The console's heap at its race peak: 1,244 MB in use of 3,030 (14 MB of it free in 83,568 pieces:
@@ -578,7 +630,8 @@ private:
     std::vector<DrawCapture *> &list = big ? big_ : free_;
     std::vector<u32> &held = big ? big_held_ : free_held_;
     const size_t count = free_.size() + big_.size();
-    if (small ? count >= kMaxFreeSmall || held_ + c_held > MaxHeldBytes() : count >= kMaxFree)
+    if (small ? count >= kMaxFreeSmall || held_ + c_held > MaxHeldBytes()
+              : count >= MaxFree() || (count >= kMaxFree && held_ + c_held > MaxHeldBytes()))  // pgr3-nx (2026-12-14)
       return false;
     list.push_back(c);
     held.push_back(c_held);
@@ -876,7 +929,7 @@ constexpr u32 DeltaChunkSize(u32 i) {
                               : std::min(kDeltaUnitBytes, kDeltaTailBytes - (i - kDeltaHeadChunks) * kDeltaUnitBytes);
 }
 
-// pgr4-nx (2026-12-07, the emulation plan's part 2; pgr4_chain_word_fields, A/B 485): the chain's changed fields from
+// pgr4-nx (2026-12-07, the emulation plan's part 2; renut_chain_word_fields, A/B 485): the chain's changed fields from
 // the words that changed, not from their chunks. ChainFields gives a chunk's every field when any of its 16 words
 // changed, and several chunks mix a field that rarely changes with words that change at nearly every draw: the index
 // buffer word with the target words (0x3080-0x30BF), the stream words with texture slots 0-1's words (0x30C0-0x30FF),
@@ -885,7 +938,7 @@ constexpr u32 DeltaChunkSize(u32 i) {
 // the device copy's before they are copied over it (both at hand), and only the fields of the words that differ are
 // marked. Exact: a field is its device bytes (draw.h FieldOfOffset), and the fields are what changed since the chain's
 // previous draw, which the device copy is. The changed chunks (ChainHint::changed) stay as they were.
-REXCVAR_DEFINE_BOOL(pgr4_chain_word_fields, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_chain_word_fields, true, "Renut",
                     "Renut's renderer (banjo_renut_snapshot_deltas): a delta's changed device fields found from the "
                     "words that changed, not from every field of a changed 64-byte chunk. Exact. false: by chunk")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -925,7 +978,7 @@ constexpr ChunkFieldTable MakeChunkFieldTable() {
 }
 constexpr ChunkFieldTable kChunkFieldTable = MakeChunkFieldTable();
 static_assert(kChunkFieldTable.fits, "a chain chunk holds more fields than kChunkFieldParts");
-// pgr4-nx (2026-12-09, pgr4_chunk_field_one, A/B 573): a word a chunk: 0, none of its words is in a field; else, when
+// pgr4-nx (2026-12-09, renut_chunk_field_one, A/B 573): a word a chunk: 0, none of its words is in a field; else, when
 // they are all of one field (a single bit), that field's bit number << 16 | their mask; else kChunkFieldMulti (the
 // parts' table). 512 bytes, kept in L1, where the parts' table is 40 bytes a chunk (5 KB).
 constexpr u32 kChunkFieldMulti = 1u << 31;
@@ -948,13 +1001,13 @@ constexpr ChunkFieldOneTable MakeChunkFieldOneTable() {
   return t;
 }
 alignas(64) constexpr ChunkFieldOneTable kChunkFieldOneTable = MakeChunkFieldOneTable();
-REXCVAR_DEFINE_BOOL(pgr4_chunk_field_one, true, "PGR4/Enhancements",
-                    "Renut's renderer, with pgr4_chain_word_fields: a delta chunk whose words are of one field "
+REXCVAR_DEFINE_BOOL(renut_chunk_field_one, true, "Renut",
+                    "Renut's renderer, with renut_chain_word_fields: a delta chunk whose words are of one field "
                     "answers from a 512-byte table, not the 5 KB parts table. Exact. In-run A/B 573")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-PGR4_SWITCH_HOT(ChunkFieldOneOn, ::banjo::renut_gpu::kDsChunkFieldOne)  // pgr4-nx (A/B 573)
+RENUT_SWITCH_HOT(ChunkFieldOneOn, ::banjo::renut_gpu::kDsChunkFieldOne)  // pgr4-nx (A/B 573)
 bool ChunkFieldOneOn_slow_() {
-  static const bool on = REXCVAR_GET(pgr4_chunk_field_one);
+  static const bool on = REXCVAR_GET(renut_chunk_field_one);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChunkFieldOne,
                                             on && banjo::renut_gpu::g_ab_off_plain != 573);
 }
@@ -969,16 +1022,16 @@ bool ChunkFieldOneOn_slow_() {
   }
   return diff;
 }
-// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_chunk_words_neon, A/B 517): a whole chunk's 16 words compared as four
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_chunk_words_neon, A/B 517): a whole chunk's 16 words compared as four
 // vectors, their equal lanes narrowed to bytes and weighted into the mask (ChunkChangedFields' scalar loop was ~1.8 %
 // of the render thread in e37: 16 loads, compares and shifts a changed chunk). The same mask.
-REXCVAR_DEFINE_BOOL(pgr4_chunk_words_neon, true, "PGR4/Enhancements",
-                    "Renut's renderer (pgr4_chain_word_fields): a whole changed chunk's 16 words compared in vectors. "
+REXCVAR_DEFINE_BOOL(renut_chunk_words_neon, true, "Renut",
+                    "Renut's renderer (renut_chain_word_fields): a whole changed chunk's 16 words compared in vectors. "
                     "The same mask. In-run A/B 517")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-PGR4_SWITCH_HOT(ChunkWordsNeonOn, ::banjo::renut_gpu::kDsChunkWordsNeon)  // pgr4-nx (2026-12-09, the inlining pass)
+RENUT_SWITCH_HOT(ChunkWordsNeonOn, ::banjo::renut_gpu::kDsChunkWordsNeon)  // pgr4-nx (2026-12-09, the inlining pass)
 bool ChunkWordsNeonOn_slow_() {
-  static const bool on = REXCVAR_GET(pgr4_chunk_words_neon);
+  static const bool on = REXCVAR_GET(renut_chunk_words_neon);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChunkWordsNeon, on && banjo::renut_gpu::g_ab_off_plain != 517);
 }
 #if defined(__aarch64__)
@@ -1006,7 +1059,7 @@ bool ChunkWordsNeonOn_slow_() {
     static uint32_t logged = 0;
     const u32 scalar = ChunkWordsDiffer(words, old, now);
     if (diff != scalar && logged++ < 8)
-      RGPU_WARN("[renut] pgr4_chunk_words_neon: chunk {} mask {:04X}, the scalar compare's {:04X}", c, diff, scalar);
+      RGPU_WARN("[renut] renut_chunk_words_neon: chunk {} mask {:04X}, the scalar compare's {:04X}", c, diff, scalar);
   }
 #else
   const u32 diff = ChunkWordsDiffer(words, old, now);
@@ -1024,16 +1077,16 @@ bool ChunkWordsNeonOn_slow_() {
   return fields;
 }
 std::atomic<uint64_t> g_word_fields_deltas{0}, g_word_fields_narrowed{0};  // the 10 s line's
-// pgr4-nx (2026-12-07, pgr4_word_census, off): how often each device word outside the float constants changed from a
-// chain draw to the next (a changed chunk's words compared as pgr4_chain_word_fields does), the 10 s line's most changed
+// pgr4-nx (2026-12-07, renut_word_census, off): how often each device word outside the float constants changed from a
+// chain draw to the next (a changed chunk's words compared as renut_chain_word_fields does), the 10 s line's most changed
 // ones with their offset and field bits: what still marks fields at most draws. Diagnostics only.
-REXCVAR_DEFINE_BOOL(pgr4_word_census, false, "PGR4/Diagnostics",
+REXCVAR_DEFINE_BOOL(renut_word_census, false, "Renut/Diagnostics",
                     "Renut's renderer (banjo_renut_snapshot_deltas): a 10 s census of the device words that changed from "
                     "one chain draw to the next (outside the float constants), the most changed with their offset and "
                     "field. Diagnostics")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool WordCensusOn() {
-  static const bool on = REXCVAR_GET(pgr4_word_census);
+  static const bool on = REXCVAR_GET(renut_word_census);
   return on;
 }
 std::mutex g_word_census_mutex;  // the render thread counts, the 10 s line reads
@@ -1058,7 +1111,7 @@ std::string WordCensusReport() {
       if (g_word_census[c][w])
         top.emplace_back(g_word_census[c][w], c * 16 + w);
   std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-  std::string out = fmt::format("; word census (pgr4_word_census), {} deltas, most changed words:", g_word_census_deltas);
+  std::string out = fmt::format("; word census (renut_word_census), {} deltas, most changed words:", g_word_census_deltas);
   for (size_t i = 0; i < top.size() && i < 24; ++i) {
     const u32 c = top[i].second / 16, w = top[i].second % 16, at = DeltaChunkOffset(c) + 4 * w;
     out += fmt::format(" +{:04X} (fields {:X}) {:.1f} %{}", at, FieldOfOffset(at),
@@ -1068,25 +1121,25 @@ std::string WordCensusReport() {
   g_word_census_deltas = 0;
   return out;
 }
-PGR4_SWITCH_HOT(ChainWordFieldsOn, ::banjo::renut_gpu::kDsChainWordFields)  // pgr4-nx (2026-12-09, the inlining pass)
+RENUT_SWITCH_HOT(ChainWordFieldsOn, ::banjo::renut_gpu::kDsChainWordFields)  // pgr4-nx (2026-12-09, the inlining pass)
 bool ChainWordFieldsOn_slow_() {
-  static const bool on = REXCVAR_GET(pgr4_chain_word_fields);
+  static const bool on = REXCVAR_GET(renut_chain_word_fields);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainWordFields, on && banjo::renut_gpu::g_ab_off_plain != 485);  // A/B 485
 }
-// pgr4-nx (2026-12-09, pgr4_chain_fields_skip, A/B 583): see DeviceForDraw.
-REXCVAR_DEFINE_BOOL(pgr4_chain_fields_skip, true, "PGR4/Enhancements",
-                    "Renut's renderer, with pgr4_chain_word_fields: a delta's chunks' fields not worked out beside "
+// pgr4-nx (2026-12-09, renut_chain_fields_skip, A/B 583): see DeviceForDraw.
+REXCVAR_DEFINE_BOOL(renut_chain_fields_skip, true, "Renut",
+                    "Renut's renderer, with renut_chain_word_fields: a delta's chunks' fields not worked out beside "
                     "its words' (they fed only the 10 s line's narrowed count, which then reads 0). Exact. In-run "
                     "A/B 583")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-PGR4_SWITCH_HOT(ChainFieldsSkipOn, ::banjo::renut_gpu::kDsChainFieldsSkip)  // pgr4-nx (A/B 583)
+RENUT_SWITCH_HOT(ChainFieldsSkipOn, ::banjo::renut_gpu::kDsChainFieldsSkip)  // pgr4-nx (A/B 583)
 bool ChainFieldsSkipOn_slow_() {
-  static const bool on = REXCVAR_GET(pgr4_chain_fields_skip);
+  static const bool on = REXCVAR_GET(renut_chain_fields_skip);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainFieldsSkip,
                                             on && banjo::renut_gpu::g_ab_off_plain != 583);
 }
 
-// pgr4-nx (2026-12-07, the emulation plan's part 1; pgr4_immediate_packet_keys): the host packets' key for the delta
+// pgr4-nx (2026-12-07, the emulation plan's part 1; renut_immediate_packet_keys): the host packets' key for the delta
 // chain's draws. A packet (render/draw.cpp HostPacket) keeps a draw's derived answers (the shaders' records, host shaders
 // and cache entries, the declaration and strides, the targets, the depth-only answer and texture mask, the bools and
 // alpha test, the viewport, the render-state words) by the device words they are derived from: the recorded command
@@ -1153,7 +1206,7 @@ std::atomic<uint64_t> g_immediate_key_checked{0}, g_immediate_key_differ{0};  //
 bool ImmediatePacketKeysOn() {
   static std::atomic<int8_t> on{0};
   return LatchedSwitch(on, [] {
-    return bool(REXCVAR_GET(pgr4_immediate_packet_keys)) && bool(REXCVAR_GET(banjo_renut_host_packets));
+    return bool(REXCVAR_GET(renut_immediate_packet_keys)) && bool(REXCVAR_GET(banjo_renut_host_packets));
   });
 }
 // pgr4-nx (2026-12-09, A/B 564): the same answer (fixed at start) from the switch table, asked before the key's own
@@ -1192,7 +1245,7 @@ void UpdateImmediatePacketKey(const u8 *device, const uint64_t changed[2]) {
   }
 }
 
-// pgr4-nx (2026-12-07, pgr4_material_states / pgr4_material_census; the user's 20 ms goal): the material key, the
+// pgr4-nx (2026-12-07, renut_material_states / renut_material_census; the user's 20 ms goal): the material key, the
 // device words a draw's derived state reads besides its geometry and float constants (every field but the vertex
 // fetch constants, the streams, the index buffer and the unread words), kept a delta at a time as the packet key is:
 // the XOR of each such chunk's part (its material words hashed with the chunk's number). Equal keys: the same shaders,
@@ -1238,13 +1291,13 @@ struct alignas(64) MaterialKey {
   uint64_t part[kDeltaChunks] = {};
 };
 MaterialKey g_material_key;
-REXCVAR_DEFINE_BOOL(pgr4_material_census, false, "PGR4/Diagnostics",
+REXCVAR_DEFINE_BOOL(renut_material_census, false, "Renut/Diagnostics",
                     "Renut's renderer: a 10 s census of the material key (the device words a draw's derived state "
                     "reads besides its geometry and float constants): how often it changes from a draw to the next, and "
                     "how 2-way pools of 64, 128 and 256 materials would hold the materials met again. Diagnostics")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool MaterialKeyOn() {
-  static const bool on = REXCVAR_GET(pgr4_material_census);
+  static const bool on = REXCVAR_GET(renut_material_census);
   return on;
 }
 void RebuildMaterialKey(const u8 *device) {
@@ -1302,7 +1355,7 @@ void MaterialCensusNote(uint64_t key) {
     }
   }
 }
-// pgr4-nx (2026-12-07, pgr4_material_classes; the user's 16.5 ms goal): which device fields keep a material from being
+// pgr4-nx (2026-12-07, renut_material_classes; the user's 16.5 ms goal): which device fields keep a material from being
 // met again. The material key split by field (each material word in the field of its lowest DrawField bit): a key a
 // field, kept a delta at a time as the material key is, and variants of the whole (the whole; the whole but one field;
 // the whole but both texture fields; the shaders and declaration alone). At each change of a variant's key, a table of
@@ -1390,13 +1443,13 @@ struct MaterialClasses {
   std::atomic<uint64_t> changes[kClassVariantCount] = {}, met[kClassVariantCount][kClassAges] = {}, frames{0};
 };
 MaterialClasses *g_material_classes = nullptr;
-REXCVAR_DEFINE_BOOL(pgr4_material_classes, false, "PGR4/Diagnostics",
+REXCVAR_DEFINE_BOOL(renut_material_classes, false, "Renut/Diagnostics",
                     "Renut's renderer: a 10 s census of which device fields keep a material from being met again "
                     "(the material key split by field; at each change of the whole key, of the key without one field, "
                     "and of the shaders' alone: whether it was met this frame or the frame before). Diagnostics")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool MaterialClassesOn() {
-  static const bool on = REXCVAR_GET(pgr4_material_classes);
+  static const bool on = REXCVAR_GET(renut_material_classes);
   return on;
 }
 inline uint64_t MaterialClassPart(const u8 *chunk, u32 c, u32 f, u16 words) {
@@ -1491,7 +1544,7 @@ std::string MaterialClassesReport() {
     return {};
   MaterialClasses &m = *g_material_classes;
   const uint64_t frames = m.frames.exchange(0, std::memory_order_relaxed);
-  std::string line = fmt::format("; material classes (pgr4_material_classes), {} frames, changes a frame and met again "
+  std::string line = fmt::format("; material classes (renut_material_classes), {} frames, changes a frame and met again "
                                  "this frame / 1 / 2 / 3 frames before:", frames);
   for (u32 v = 0; v < kClassVariantCount; ++v) {
     const uint64_t changes = m.changes[v].exchange(0, std::memory_order_relaxed);
@@ -1517,7 +1570,7 @@ std::string MaterialCensusReport() {
   for (u32 p = 0; p < 3; ++p)
     hits[p] = c.hits[p].exchange(0, std::memory_order_relaxed);
   const auto pct = [](uint64_t a, uint64_t b) { return b ? 100.0 * double(a) / double(b) : 0.0; };
-  return fmt::format("; material census (pgr4_material_census): {} deltas, the material changed at {} ({:.1f} %); met "
+  return fmt::format("; material census (renut_material_census): {} deltas, the material changed at {} ({:.1f} %); met "
                      "again in a pool of 64 {:.1f} %, 128 {:.1f} %, 256 {:.1f} %",
                      deltas, changes, pct(changes, deltas), pct(hits[0], changes), pct(hits[1], changes),
                      pct(hits[2], changes)) +
@@ -1697,7 +1750,7 @@ struct DeltaChain {
   // tell without the lock that a recorded op's device is not the chain's; written under the lock only.
   std::atomic<const d3d::Device *> device{nullptr};
   uint64_t vs = 0, ps = 0;              // groups whole captures consumed since its last draw: they follow
-  // pgr4-nx (2026-12-10, pgr4_marks_learn): the chunks compared at every marked delta though nothing marked them, and
+  // pgr4-nx (2026-12-10, renut_marks_learn): the chunks compared at every marked delta though nothing marked them, and
   // whether a missed one joins them (the key's answer), both set at the rebase: on this line, which every delta reads
   // anyway (e144's MarksLearnOn() static guard was 0.45 % of the main game thread, on a line of its own).
   uint64_t learned = 0;
@@ -1711,6 +1764,7 @@ struct DeltaChain {
   bool verify = false;        // pgr4-nx (2026-12-10): DeltasVerifyOn() (latched: init-only), set at the rebase
   bool blind = false;            // pgr4-nx (2026-12-10, A/B 596): MarkedDelta's #45, set at the rebase
   bool groups_compared = true;   // pgr4-nx (2026-12-10, A/B 597): MarkedDelta's #5, set at the rebase
+  bool fallback_groups = false;  // port 759: the same in the compare without marks, set at the rebase
   bool kick_notes = false;       // pgr4-nx (2026-12-10): SasrtKickNotesOn() (latched: init-only), set at the rebase
   bool next_delta_prefetch = false;  // pgr4-nx (2026-12-10, A/B 601): QueueDraw's end, set at the rebase
   uint64_t deltas = 0, rebases = 0, bytes = 0, chunks = 0, groups = 0;  // the 10 s report's
@@ -1839,12 +1893,12 @@ bool CaptureBatchesOn() {
   return banjo::renut_gpu::Latch().capture_batches;
 }
 // pgr4-nx (2026-12-10): see CapturePool::Give.
-REXCVAR_DEFINE_BOOL(pgr4_capture_give_batch_128, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_capture_give_batch_128, true, "Renut",
                     "Renut's renderer: the render thread gives its drawn captures back to the pool 128 at a time, not "
                     "32 (a quarter of the pool lock's trips between the game thread's core and its own). In-run A/B 592")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool GiveBatchBigOn() {
-  static const bool on = REXCVAR_GET(pgr4_capture_give_batch_128);
+  static const bool on = REXCVAR_GET(renut_capture_give_batch_128);
   return on && banjo::renut_gpu::g_ab_off_plain != 592;
 }
 bool SmallCapturesOn() {
@@ -1874,6 +1928,49 @@ bool DeltasVerifyOn() {
   });
 }
 
+// Port 834 (pes13-nx): see pes13_renut_unmarked_vs_groups. Under g_delta.mutex (CaptureDelta's callers, and ClearPending's
+// with the deltas on). One device, the last seen; another starts again with all its groups marked.
+struct UnmarkedGroups {
+  uint64_t vs = 0, ps = 0;
+  const void *device = nullptr;
+  uint64_t caught = 0;
+  alignas(64) u8 seen[renut::gpu::unmarked::kSeenBytes];
+};
+UnmarkedGroups g_unmarked;
+void MarkUnmarkedGroups(d3d::Device *device) {
+  static const bool init = [] {
+    renut::gpu::unmarked::ParseMask(REXCVAR_GET(pes13_renut_unmarked_vs_groups).c_str(), g_unmarked.vs);
+    renut::gpu::unmarked::ParseMask(REXCVAR_GET(pes13_renut_unmarked_ps_groups).c_str(), g_unmarked.ps);
+    if (g_unmarked.vs | g_unmarked.ps)
+      RGPU_INFO("[renut] unmarked float constant groups compared at each capture: vertex {:016X}, pixel {:016X} "
+                "(pes13_renut_unmarked_vs_groups / _ps_groups)", g_unmarked.vs, g_unmarked.ps);
+    return true;
+  }();
+  (void)init;
+  if (!(g_unmarked.vs | g_unmarked.ps)) [[likely]]
+    return;
+  const u8 *region = reinterpret_cast<const u8 *>(device) + kDeltaVertexF;
+  if (g_unmarked.device != device) {
+    g_unmarked.device = device;
+    std::memcpy(g_unmarked.seen, region, sizeof(g_unmarked.seen));
+    device->m_Pending[0] = u64(device->m_Pending[0]) | g_unmarked.vs;
+    device->m_Pending[1] = u64(device->m_Pending[1]) | g_unmarked.ps;
+    return;
+  }
+  for (u32 stage = 0; stage < 2; ++stage) {
+    const uint64_t changed = renut::gpu::unmarked::CompareGroups(
+        stage ? g_unmarked.ps : g_unmarked.vs, g_unmarked.seen + stage * renut::gpu::unmarked::kStageBytes,
+        region + stage * renut::gpu::unmarked::kStageBytes);
+    if (changed) {
+      const uint64_t was = uint64_t(device->m_Pending[stage]);
+      device->m_Pending[stage] = u64(was | changed);
+      if ((changed & ~was) && g_unmarked.caught++ < 4) [[unlikely]]
+        RGPU_INFO("[renut] unmarked float constant groups changed with no dirty mark: {} {:016X}, marked "
+                  "(pes13_renut_unmarked_vs_groups)", stage ? "pixel" : "vertex", changed & ~was);
+    }
+  }
+}
+
 // The original draw calls consume the device's dirty masks as they write
 // their packets; a snapshot taken after this has them clear, as the command
 // buffer ops' do.
@@ -1881,6 +1978,7 @@ void ClearPending(d3d::Device *device, u32 device_va) {
   // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas): the dirty constant groups a whole capture consumes go with the chain's next
   // delta (its callers hold g_delta.mutex when the deltas are on).
   if (device == g_delta.device.load(std::memory_order_relaxed)) {
+    MarkUnmarkedGroups(device);  // port 834 (pes13-nx)
     g_delta.vs |= uint64_t(device->m_Pending[0]);
     g_delta.ps |= uint64_t(device->m_Pending[1]);
   }
@@ -1903,7 +2001,7 @@ void ClearPending(d3d::Device *device, u32 device_va) {
     mask = 0;
 }
 
-// pgr4-nx (2026-12-09, the 20 ms goal; pgr4_chain_resume, A/B 541): a whole copy between two of the chain's draws (a
+// pgr4-nx (2026-12-09, the 20 ms goal; renut_chain_resume, A/B 541): a whole copy between two of the chain's draws (a
 // Begin*Vertices draw, 60-100 a frame in PGR4's race, captured narrowed at its End: CaptureDeferred) took a number of
 // its own with every chunk and field marked changed, and the chain's next draw, whose number then did not follow the
 // chain's, every chunk and field again: two draws in which the fast path made everything again. Here the whole copy's
@@ -1919,14 +2017,14 @@ void ClearPending(d3d::Device *device, u32 device_va) {
 // draws come in runs (~8,900 whole copies a 10 s half, ~790 chain draws resumed), each copy differs from the chain's
 // device in most fields (little narrowed), and the compare read 39 lines the game thread had just written (~4.5 us a
 // copy). banjo_renut_deferred_chain (A/B 543) makes those draws chain deltas instead.
-REXCVAR_DEFINE_BOOL(pgr4_chain_resume, false, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_chain_resume, false, "Renut",
                     "Renut's renderer (banjo_renut_snapshot_deltas): a whole copy between two of the delta chain's draws "
                     "(Begin*Vertices) marks only the chunks and fields where its device differs from the chain's, and the "
                     "chain's next draw its own and those, not every one. Exact. In-run A/B 541")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-PGR4_SWITCH_HOT(ChainResumeOn, ::banjo::renut_gpu::kDsChainResume)  // pgr4-nx (2026-12-09, the inlining pass)
+RENUT_SWITCH_HOT(ChainResumeOn, ::banjo::renut_gpu::kDsChainResume)  // pgr4-nx (2026-12-09, the inlining pass)
 bool ChainResumeOn_slow_() {
-  static const bool on = REXCVAR_GET(pgr4_chain_resume);
+  static const bool on = REXCVAR_GET(renut_chain_resume);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainResume, on && banjo::renut_gpu::g_ab_off_plain != 541);
 }
 struct ChainResume {
@@ -1953,7 +2051,7 @@ void ResumeVerify(const u8 *before, const u8 *now, const char *what) {
     g_resume_differ.fetch_add(1, std::memory_order_relaxed);
     static uint32_t logged = 0;
     if (logged++ < 16)
-      RGPU_WARN("[renut] pgr4_chain_resume: {} changed chunks {:016X}{:016X} fields {:05X}, marked {:016X}{:016X} {:05X}", what,
+      RGPU_WARN("[renut] renut_chain_resume: {} changed chunks {:016X}{:016X} fields {:05X}, marked {:016X}{:016X} {:05X}", what,
                 chunks[1], chunks[0], fields, g_chain_hint.changed[1], g_chain_hint.changed[0], g_chain_hint.fields);
   }
 }
@@ -2050,11 +2148,11 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_resume_verify_have = false;
     if (ImmediatePacketKeysOn())  // pgr4-nx (2026-12-07): every packet chunk again
       RebuildImmediatePacketKey(g_delta_device);
-    if (sw.material_key) {  // pgr4-nx (2026-12-07, pgr4_material_census): every material chunk again
+    if (sw.material_key) {  // pgr4-nx (2026-12-07, renut_material_census): every material chunk again
       RebuildMaterialKey(g_delta_device);
       MaterialCensusNote(g_material_key.state);
     }
-    if (sw.material_classes) [[unlikely]]  // pgr4-nx (2026-12-07, pgr4_material_classes): a frame's first draw
+    if (sw.material_classes) [[unlikely]]  // pgr4-nx (2026-12-07, renut_material_classes): a frame's first draw
       MaterialClassesNote(g_delta_device, nullptr);
   } else {
     const u8 *from = capture.state.data();
@@ -2077,10 +2175,10 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.seq = g_chain_seq = seq;
     g_chain_hint.changed[0] = consecutive ? h.chunks[0] | resume0 : ~uint64_t(0);
     g_chain_hint.changed[1] = consecutive ? h.chunks[1] | resume1 : ~uint64_t(0);
-    // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the fields of the words that changed, before each chunk is
+    // pgr4-nx (2026-12-07, renut_chain_word_fields, A/B 485): the fields of the words that changed, before each chunk is
     // copied over the device copy (which is the chain's previous draw's device when consecutive).
     const bool word_fields = consecutive && ChainWordFieldsOn();
-    // pgr4-nx (2026-12-09, pgr4_chain_fields_skip, A/B 583): with the words' fields, the chunks' fields (a table load a
+    // pgr4-nx (2026-12-09, renut_chain_fields_skip, A/B 583): with the words' fields, the chunks' fields (a table load a
     // changed chunk) fed only the 10 s line's narrowed count: worked out in 583's off half only.
     const bool chunk_fields = !word_fields || !ChainFieldsSkipOn();
     g_chain_hint.fields =
@@ -2120,18 +2218,18 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
                                      std::memory_order_relaxed);
       g_chain_hint.fields = changed_fields;
     }
-    // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): the chunks this delta changed (its own list: the device copy's,
+    // pgr4-nx (2026-12-07, renut_immediate_packet_keys): the chunks this delta changed (its own list: the device copy's,
     // consecutive or not) into the packet key. Not in the A/B off half's test: the key stays the device's either way.
     if (ImmediateKeysFirst() && g_immediate_key.valid && ImmediatePacketKeysOn())  // (A/B 564)
       UpdateImmediatePacketKey(g_delta_device, h.chunks);
-    if (sw.material_key) {  // pgr4-nx (2026-12-07, pgr4_material_census)
+    if (sw.material_key) {  // pgr4-nx (2026-12-07, renut_material_census)
       if (g_material_key.valid)
         UpdateMaterialKey(g_delta_device, h.chunks);
       else
         RebuildMaterialKey(g_delta_device);
       MaterialCensusNote(g_material_key.state);
     }
-    if (sw.material_classes) [[unlikely]]  // pgr4-nx (2026-12-07, pgr4_material_classes)
+    if (sw.material_classes) [[unlikely]]  // pgr4-nx (2026-12-07, renut_material_classes)
       MaterialClassesNote(g_delta_device, h.chunks);
     for (const auto [dirty, base] : {std::pair{h.vs, kDeltaVertexF}, std::pair{h.ps, kDeltaPixelF}}) {
       ForEachGroupRun(dirty, [&](u32 first, u32 count) {
@@ -2164,7 +2262,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
       if (logged < 8) {
         ++logged;
         RGPU_WARN("[packets] the chain's packet key kept a delta at a time ({:016X}) differs from the device's "
-                  "({:016X}) after {} checked (pgr4_immediate_packet_keys)",
+                  "({:016X}) after {} checked (renut_immediate_packet_keys)",
                   g_immediate_key.state, whole, g_immediate_key_checked.load(std::memory_order_relaxed));
       }
     }
@@ -2230,7 +2328,7 @@ void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
   if (!capture->indices.empty())
     call.up_indices = capture->indices.data();
   const u8 *device = DeviceForDraw(*capture);
-  // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys / A/B 478): a chain draw's packet key (its device is the chain's,
+  // pgr4-nx (2026-12-07, renut_immediate_packet_keys / A/B 478): a chain draw's packet key (its device is the chain's,
   // whose key DeviceForDraw kept), and its packet's lines asked for while the draw's other lines come.
   if (capture->snapshot != SnapshotKind::Whole && ImmediateKeysFirst() && g_chain_hint.seq &&  // (A/B 564)
       g_immediate_key.valid && ImmediatePacketKeysOn() && banjo::renut_gpu::g_ab_off_plain != 478) {
@@ -2260,7 +2358,8 @@ void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
   }
   g_chain_hint = {};  // banjo-nx (from sa2-nx): only for the draw itself
   SetReplayStackHeaders(nullptr);  // blur-nx (2026-11-10, port 76; its key 215)
-  g_capture_pool.Give(capture, true, banjo::renut_gpu::g_ab_off_plain != 570 ? &give_hint : nullptr);
+  g_capture_pool.Give(capture, true,  // (port 659: renut_draw_round3_keeps)
+                      banjo::renut_gpu::g_ab_off_plain != 570 && ::banjo::renut_gpu::DrawRound3KeepsOn() ? &give_hint : nullptr);
 }
 
 void FinishStagedCapture(void *arg);  // ssasr-nx (2026-11-27, the thread batch T1): below, with CaptureDelta
@@ -2702,7 +2801,7 @@ void TakeDeltaMarks(u32 device_va) {
   if (::ssasr::host50::On(2) && DeltaMarksSink(device_va))
     DeltaMarksOf(device_va) = 0;
 }
-// pgr4-nx (2026-12-11, the main game thread's host code; pgr4_draw_hot_line, A/B 606): the switches every draw read
+// pgr4-nx (2026-12-11, the main game thread's host code; renut_draw_hot_line, A/B 606): the switches every draw read
 // were each a load from a line of their own, mostly gone from the L1 by the next draw (the game's ~5.5 us of code
 // between two draws): e153's main thread waited on ssasr_host50's latch and items (#2, #15, H9; the mark check's
 // period, 0.27 % of the thread), HookFastPathsOn's flag (0.15 %, beside the callbacks' counts), DeltaPrefetchOn's latch
@@ -2711,14 +2810,14 @@ void TakeDeltaMarks(u32 device_va) {
 // where a marks' failure flag is set, 'marked' is cleared too; the binding generation is raised beside
 // g_last_binding_gen (NoteDrawBindingsChanged), H9's kept answer beside it. The drawing thread's line (another
 // thread's draw reads the same values). Off: as before.
-REXCVAR_DEFINE_BOOL(pgr4_draw_hot_line, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_draw_hot_line, true, "Renut",
                     "Renut's renderer: the switches each draw reads (the marked compare's, the hooks' fast paths', the "
                     "delta prefetch's, the vertex shader binding's kept answer) read from one cache line, set once a "
                     "frame. Off: each from its own place, as before. In-run A/B 606")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 struct alignas(64) DrawHot {
   bool ready = false;           // set (RefreshDrawHot)
-  bool on = false;              // pgr4_draw_hot_line, less A/B 606's off half
+  bool on = false;              // renut_draw_hot_line, less A/B 606's off half
   bool fast15 = false;          // ssasr_host50 #15 and HookFastPathsOn()
   bool marked = false;          // MarkedDeltasOn's switches: #2, DeltasNarrowOn, neither failure flag
   bool delta_prefetch = false;  // DeltaPrefetchOn()
@@ -2728,26 +2827,26 @@ struct alignas(64) DrawHot {
   u32 marked_deltas = 0;        // the sparse check's count (g_marked_deltas, on the line)
   std::atomic<u32> binding_gen{0};  // NoteDrawBindingsChanged (with g_last_binding_gen)
   u32 cached_vs = 0, cached_id = 0, cached_gen = ~0u;  // H9's kept answer (QueueDraw)
-  bool stack_fast = false;      // pgr4_stack_headers_fast (A/B 609): #17, the stack's mode, not 215's off half
+  bool stack_fast = false;      // renut_stack_headers_fast (A/B 609): #17, the stack's mode, not 215's off half
 };
 DrawHot g_draw_hot;
-// pgr4-nx (2026-12-11, the main game thread's host code; pgr4_stack_headers_fast, A/B 609): CaptureStackHeaders at
+// pgr4-nx (2026-12-11, the main game thread's host code; renut_stack_headers_fast, A/B 609): CaptureStackHeaders at
 // every draw read ssasr_host50's #17 (its latch and item lines), the stack mode's latch and the A/B word (215's half),
 // each a line of its own (0.56 % of e153's main thread, most of it those three loads), to find that none of the five
 // bound surfaces is on the stack (the usual draw: the set left empty). Those three from the draw's line (DrawHot, once
 // a frame), the five words tested here; a surface on the stack goes to CaptureStackHeaders as before. Off: as before.
-REXCVAR_DEFINE_BOOL(pgr4_stack_headers_fast, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_stack_headers_fast, true, "Renut",
                     "Renut's renderer: a draw with none of its bound surfaces on the guest stack leaves its stack "
                     "header set empty with its switches read once a frame. Off: CaptureStackHeaders at every draw, as "
                     "before. In-run A/B 609")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool StackHeadersFastKey() {
-  static const bool on = REXCVAR_GET(pgr4_stack_headers_fast);
+  static const bool on = REXCVAR_GET(renut_stack_headers_fast);
   return on;
 }
 [[gnu::cold, gnu::noinline]] void RefreshDrawHot() {
   namespace h50 = ::ssasr::host50;
-  static const bool key = REXCVAR_GET(pgr4_draw_hot_line);
+  static const bool key = REXCVAR_GET(renut_draw_hot_line);
   DrawHot &h = g_draw_hot;
   h.on = key && banjo::renut_gpu::g_ab_off_plain != 606;
   h.fast15 = h50::On(15) && HookFastPathsOn();
@@ -2776,7 +2875,7 @@ bool StackHeadersFastKey() {
   if (::ssasr::host50::g_marks_failed.load(std::memory_order_relaxed))
     g_draw_hot.marked = false;
 }
-// pgr4-nx (2026-12-10, the game thread's host code; pgr4_marks_learn, A/B 593): PGR4 changes device chunk +0x2F80 at
+// pgr4-nx (2026-12-10, the game thread's host code; renut_marks_learn, A/B 593): PGR4 changes device chunk +0x2F80 at
 // its first frame with no mark (D3D's device set-up, which nothing hooked marks), so the first sparse check turned the
 // marked compare off for the whole run, and every delta compared all 40 read chunks (Lines64DifferMask was 7 % of the
 // main game thread on the line, CaptureDelta 4.8 % more; the deltas kept 1,821 bytes a draw, 4.3 chunks and 12.7
@@ -2784,15 +2883,18 @@ bool StackHeadersFastKey() {
 // race; 518,953 draws) found that one change and no other: 262 bytes a draw, 2.0 chunks and 1.5 groups. That chunk is
 // now compared at every marked delta (one line), and a chunk a later sparse check finds changed with no mark joins it
 // (logged) instead of turning the marks off: past kMarksLearnedMost learned chunks they go off as before. Off: as before.
-REXCVAR_DEFINE_BOOL(pgr4_marks_learn, true, "PGR4/Enhancements",
-                    "Renut's renderer: the device chunk PGR4 writes unmarked at its first frame (+0x2F80) is compared "
-                    "at every marked delta, and a chunk the marks' sparse check finds changed with no mark is compared "
-                    "at every delta from then on, so the marked compare (ssasr_renut_host50 #2) stays on. Off: one "
-                    "change with no mark turns the marked compare off for the run, as before. In-run A/B 593 (its "
-                    "off half: every chunk compared)")
+// The base (port 710, 2026-12-11): OFF by default, as port 594's own learning (ssasr_renut_host50_learn_chunks, 0):
+// a chunk changed with no mark is found only at the next sparse check, so each newly learned one may be a few deltas
+// behind first. A chunk a game is known to write unmarked is listed instead in ssasr_renut_host50_always_compare
+// (compared at every delta from the start: PGR4's "0x2F80"); pgr4-nx's 0x2F80 is not built in here.
+REXCVAR_DEFINE_BOOL(renut_marks_learn, false, "Renut",
+                    "Renut's renderer: a chunk the marks' sparse check finds changed with no mark is compared at every "
+                    "delta from then on, so the marked compare (ssasr_renut_host50 #2) stays on (past "
+                    "renut_marks_learn_most such chunks it goes off as before). Off: one change with no mark turns the marked compare off for the run, as "
+                    "before; a game's known unmarked chunks go in ssasr_renut_host50_always_compare. In-run A/B 593")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool MarksLearnOn() {
-  static const bool on = REXCVAR_GET(pgr4_marks_learn);
+  static const bool on = REXCVAR_GET(renut_marks_learn);
   return on;
 }
 // pgr4-nx (2026-12-10, the game thread's host code; A/B 594): MarkedDelta's first act (ssasr's N16) fetched the
@@ -2800,12 +2902,12 @@ bool MarksLearnOn() {
 // on (593) the deltas average ~280 bytes, and that loop's prefetches were the main thread's most sampled line of
 // CaptureDelta in e144 (2.2 % of the thread: the 8 write misses filling the A57's miss queue ahead of the compares'
 // own loads). On: not asked for (the stores take their misses where they are). Off: as before.
-REXCVAR_DEFINE_BOOL(pgr4_delta_out_prefetch_off, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_delta_out_prefetch_off, true, "Renut",
                     "Renut's renderer: a marked delta's buffer is not prefetched for writing before its chunks are "
                     "compared (ssasr_renut_host50 N16's 512 bytes). In-run A/B 594")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool DeltaOutPrefetchOffKey() {
-  static const bool on = REXCVAR_GET(pgr4_delta_out_prefetch_off);
+  static const bool on = REXCVAR_GET(renut_delta_out_prefetch_off);
   return on;
 }
 // pgr4-nx (2026-12-10, the game thread's host code; the census of e147c on the line, a second: 86,042 deltas, 2.50
@@ -2813,43 +2915,66 @@ bool DeltaOutPrefetchOffKey() {
 // device line and a shadow line, both out of the L1 by the next draw (the game's ~5.5 us of code between two draws):
 // ~42 ns each, the compares 2.9 % of the main thread. Two of ssasr's choices, measured here, each decided at the
 // chain's rebase (DeltaChain::blind, groups_compared: a chain keeps its choice, so the shadow stays whole):
-// 596 (pgr4_marks_blind_take, ssasr_renut_host50 #45): the chunks a setter marked are taken without a compare (a setter
+// 596 (renut_marks_blind_take, ssasr_renut_host50 #45): the chunks a setter marked are taken without a compare (a setter
 // marks only a new value; one changed back is taken again, which draws the same).
-// 597 (pgr4_groups_uncompared, #5 off): the dirty float constant groups are copied without a compare (and the shadow's
+// 597 (renut_groups_uncompared, #5 off): the dirty float constant groups are copied without a compare (and the shadow's
 // groups not kept): ~0.85 more groups a delta for the render thread to apply, 2.7 compares fewer here.
-REXCVAR_DEFINE_BOOL(pgr4_marks_blind_take, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_marks_blind_take, true, "Renut",
                     "Renut's renderer: the device chunks a setter marked go into the delta without a compare with the "
                     "shadow (ssasr_renut_host50 #45). The same pixels. In-run A/B 596")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // (2026-12-10, e148's balanced A/B, 39 pairs: main thread -0.319 ms (se 0.007), render thread +0.269 ms (se 0.021,
 // +1.1 %: it applies the ~0.85 groups a delta the compare left out): off by default, the render thread being the
 // frame's.)
-REXCVAR_DEFINE_BOOL(pgr4_groups_uncompared, false, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_groups_uncompared, false, "Renut",
                     "Renut's renderer: a delta's dirty float constant groups are copied without a compare with the "
                     "shadow (ssasr_renut_host50 #5 off for the chain). The same pixels. In-run A/B 597")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool MarksBlindTakeKey() {
-  static const bool on = REXCVAR_GET(pgr4_marks_blind_take);
+  static const bool on = REXCVAR_GET(renut_marks_blind_take);
   return on;
 }
 bool GroupsUncomparedKey() {
-  static const bool on = REXCVAR_GET(pgr4_groups_uncompared);
+  static const bool on = REXCVAR_GET(renut_groups_uncompared);
   return on;
 }
 // pgr4-nx (2026-12-10, A/B 601): see QueueDraw's end.
 // (e152's balanced A/B, 40 pairs: main thread +0.001 ms (se 0.008): no gain; off by default.)
-REXCVAR_DEFINE_BOOL(pgr4_next_delta_prefetch, false, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_next_delta_prefetch, false, "Renut",
                     "Renut's renderer: at a draw's end the next draw's delta buffer (four lines) is asked for for "
                     "writing. A hint only. In-run A/B 601")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool NextDeltaPrefetchKey() {
-  static const bool on = REXCVAR_GET(pgr4_next_delta_prefetch);
+  static const bool on = REXCVAR_GET(renut_next_delta_prefetch);
   return on;
 }
-constexpr uint64_t kPgr4StartupChunk = native::TouchBit(0x2F80);
-static_assert(kPgr4StartupChunk != 0 && (kPgr4StartupChunk & kReadTouchBits) == kPgr4StartupChunk);
-uint64_t g_marks_learned = kPgr4StartupChunk;  // under the chain's lock: touch bits compared at every marked delta
-constexpr int kMarksLearnedMost = 8;
+// (pgr4-nx pre-learns PGR4's +0x2F80 here; the base learns nothing ahead: ssasr_renut_host50_always_compare names such
+// chunks per game.)
+uint64_t g_marks_learned = 0;  // under the chain's lock: touch bits compared at every marked delta
+// Port 759 (NFSMW-Renut, StevensND, 2026-12-11): it was 8, and the game that writes a ninth lost the marked compare for the
+// whole run without a word anyone would see: NFSMW writes 10 (Heritage's start 28.1 fps; 29.0 with all of them
+// compared). Each learned chunk is one more line compared a draw, all of them fewer than the 40-odd of the compare without
+// marks. The warning has the list to put in the game's toml, where they are compared from the first draw.
+REXCVAR_DEFINE_INT32(renut_marks_learn_most, 16, "Renut",
+                     "Renut's renderer: with renut_marks_learn, the most device chunks learned before the marked compare "
+                     "goes off for the run. The log's list goes in ssasr_renut_host50_always_compare")
+    .range(1, 40)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 759 (the same, ff59b489): the compare without marks (the marks off, failed, or a game whose own D3D sets none) took
+// every dirty constant group whole. NFSMW's D3D marks far more than it changes: 76 groups a delta, 2.1 of them new;
+// compared, 5,064 -> 340 bytes a draw and its render thread 46 -> 36 ms a frame. MarkedDelta has compared them since
+// ssasr's #5; now this path does too, under the same choice (DeltaChain::groups_compared), and keeps the shadow's groups.
+// A value set and set back around a draw outside the chain needs nothing here: after one the render thread compares every
+// group with what it pushed last (draw.cpp, 'tracked').
+REXCVAR_DEFINE_BOOL(renut_fallback_groups_compared, true, "Renut",
+                    "Renut's renderer: a delta made without the marks takes the dirty float constant groups that differ "
+                    "from the last delta's only, as the marked one does (ssasr_renut_host50 #5). The same pixels. false: "
+                    "every dirty group, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool FallbackGroupsKey() {
+  static const bool on = REXCVAR_GET(renut_fallback_groups_compared);
+  return on;
+}
 // ssasr-nx (2026-11-27, batch 5): at a rebase (the shadow is about to be the whole device again): H32 the shadow's
 // place (see DeltaChain::shadow; the device's L1 set of each line known from its host address), and the drawing
 // device's slot for H2/H3 (the setters' tags kept out of it) and H31 (a new mark asks for its shadow line).
@@ -2880,17 +3005,17 @@ void PlaceShadowBuffer(const u8 *bytes) {
     }
   }
 }
-// pgr4-nx (2026-12-11, the main game thread's host code; pgr4_setter_shadow_prefetch_off, A/B 608): H31 has every
+// pgr4-nx (2026-12-11, the main game thread's host code; renut_setter_shadow_prefetch_off, A/B 608): H31 has every
 // setter write that changes the drawing device ask for the chain shadow's line of the same offset (the setters' most
 // sampled line in e153 after the compare-on-set itself: 0.68 % of the main thread on that prefetch and its pointer).
 // With the marks' blind take (596) a setter's chunk is taken without a compare: the shadow line is only written, by
 // MarkedDelta's copy, at the draw. On: no such prefetch (the slot left unset). A hint either way.
-REXCVAR_DEFINE_BOOL(pgr4_setter_shadow_prefetch_off, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_setter_shadow_prefetch_off, true, "Renut",
                     "Renut's renderer: the setters do not ask for the delta chain shadow's line at each write that "
                     "changes the drawing device (ssasr_renut_host50 H31). A hint only. In-run A/B 608")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SetterShadowPrefetchOffNow() {
-  static const bool key = REXCVAR_GET(pgr4_setter_shadow_prefetch_off);
+  static const bool key = REXCVAR_GET(renut_setter_shadow_prefetch_off);
   return key && banjo::renut_gpu::g_ab_off_plain != 608;
 }
 // 'staged' (the thread batch T1: the submit worker owns the shadow): the setters' slots only; no setter asks for a
@@ -2947,6 +3072,115 @@ constexpr TouchBitTable MakeTouchBitTable() {
 constexpr TouchBitTable kTouchBit = MakeTouchBitTable();
 static_assert(std::popcount(kTouchBit.short_bits & kReadTouchBits) <= 1);
 
+// Port 594 (Theft4-NX U45, ffaa3ac, its t4_marked_tail_compare; made general): the device chunks a port's game changes
+// with no setter mark or dirty tag, compared at every marked delta. Theft4's GTA IV writes its viewport chunk (0x3140)
+// inline and changes 0x3180 (scissor, shaders, predication) unmarked: every console run lost the marked deltas within
+// a minute to the sparse check's miss on one of the two, and compared the whole device at every draw after
+// (Lines64DifferMask 8.9 % of its game render thread). The check's warning ("device chunk +N (0xN) changed with no
+// mark") names the offsets to list here. Only read chunks are taken (another offset: a warning, left out).
+static_assert(kReadTouchBits != ~uint64_t(0), "UINT64_MAX marks the always-compare bits as not read yet");
+uint64_t ReadAlwaysCompareBits() {
+  const std::string text = REXCVAR_GET(ssasr_renut_host50_always_compare);
+  const uint64_t bits = marked_compare::ParseBits(text, kTouchBit.at, kReadTouchBits, [](const std::string &item) {
+    RGPU_WARN("[renut] ssasr_renut_host50_always_compare: \"{}\" is not a read chunk's device offset: left out", item);
+  });
+  if (bits)
+    RGPU_INFO("[renut] ssasr_renut_host50_always_compare: {} chunks compared at every marked delta (touch bits "
+                "{:016X})", std::popcount(bits), bits);
+  return bits;
+}
+std::atomic<uint64_t> g_always_compare_bits{UINT64_MAX};  // UINT64_MAX: not read yet
+std::atomic<uint64_t> g_learned_compare{0};  // ssasr_renut_host50_learn_chunks (MarkMissed)
+[[gnu::always_inline]] inline uint64_t AlwaysCompareBits() {
+  uint64_t v = g_always_compare_bits.load(std::memory_order_relaxed);
+  if (v == UINT64_MAX) [[unlikely]] {
+    v = ReadAlwaysCompareBits();  // (a late latch on two threads: the same value)
+    g_always_compare_bits.store(v, std::memory_order_relaxed);
+  }
+  return v | g_learned_compare.load(std::memory_order_relaxed);
+}
+// Port 601 (kanelynch-nx, 9d5186f, 2026-12-07, its base handoff; renut_marked_deltas_own_declaration): the XDK's
+// SetFVF is guest code (no hook, no setter mark). It builds its declaration inside the device (render/draw.h
+// kDeviceOwnDeclarationBegin / End, culdcept-nx's port 213), writes the FVF word next to it, and points the declaration
+// word at it with plain stores. The marked compare's check then found a chunk changed with no mark (Kane & Lynch: +0x2FC0,
+// about a minute into every run; a PC hardware watchpoint named the XDK's SetFVF) and turned the marked compare off for
+// the rest of the run. Now those chunks (the declaration's and the declaration word's) count as tagged once the
+// declaration word has pointed at the device's own declaration, for the rest of the run (a SetVertexDeclaration can
+// follow a SetFVF before any draw). A check that finds a change only in them before that turns this on instead of the
+// marks off. Exact: more chunks compared, never fewer. A game that never uses SetFVF pays one compare of a word a draw.
+REXCVAR_DEFINE_BOOL(renut_marked_deltas_own_declaration, true, "Renut",
+                    "The marked device compare (ssasr_renut_host50 #2) also compares the device's own vertex "
+                    "declaration (the XDK's SetFVF writes it with no setter mark) once a draw has used it, instead of "
+                    "turning the marked compare off at the first such change. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr uint64_t MakeOwnDeclarationBits() {
+  uint64_t m = 0;
+  for (u32 b = 0; b < 64; ++b) {
+    const u32 i = TouchBitChunk(b);
+    if (i >= kDeltaChunks)
+      continue;
+    const u32 at = DeltaChunkOffset(i), end = at + DeltaChunkSize(i);
+    const bool declaration = at < kDeviceOwnDeclarationEnd && end > kDeviceOwnDeclarationBegin;
+    const bool word = at <= d3d::kDeviceOffsetVertexDeclaration && d3d::kDeviceOffsetVertexDeclaration + 4 <= end;
+    if (declaration || word)
+      m |= uint64_t(1) << b;
+  }
+  return m & kReadTouchBits;
+}
+constexpr uint64_t kOwnDeclarationBits = MakeOwnDeclarationBits();
+static_assert(std::popcount(kOwnDeclarationBits) >= 2 && std::popcount(kOwnDeclarationBits) <= 7,
+              "the own declaration's chunks and the declaration word's are read touch chunks");
+std::atomic<bool> g_own_declaration_seen{false};
+std::atomic<uint64_t> g_own_declaration_learned{0};
+std::atomic<int8_t> g_own_declaration_latch{0};
+[[gnu::always_inline]] inline bool OwnDeclarationOn() {
+  return ::rex::LatchedFlag(g_own_declaration_latch,
+                            [] { return bool(REXCVAR_GET(renut_marked_deltas_own_declaration)); });
+}
+// The chunks to count as tagged at this draw.
+[[gnu::always_inline]] inline uint64_t OwnDeclarationBits(const u8 *bytes, u32 device_va) {
+  if (!OwnDeclarationOn())
+    return 0;
+  if (g_own_declaration_seen.load(std::memory_order_relaxed))
+    return kOwnDeclarationBits;
+  u32 word;
+  std::memcpy(&word, bytes + d3d::kDeviceOffsetVertexDeclaration, 4);
+  if (__builtin_bswap32(word) != device_va + kDeviceOwnDeclarationBegin)
+    return 0;
+  g_own_declaration_seen.store(true, std::memory_order_relaxed);
+  RGPU_INFO("[renut] marked compare: the device's own vertex declaration (SetFVF's) is in use; its chunks are compared "
+            "at every draw from now on (renut_marked_deltas_own_declaration)");
+  return kOwnDeclarationBits;
+}
+// A check's miss in one of those chunks before a draw used it: learnt, not a failure of the marks.
+bool OwnDeclarationLearn(u32 b) {
+  if (!OwnDeclarationOn() || !((kOwnDeclarationBits >> b) & 1))
+    return false;
+  g_own_declaration_seen.store(true, std::memory_order_relaxed);
+  if (g_own_declaration_learned.fetch_add(1, std::memory_order_relaxed) == 0)
+    RGPU_INFO("[renut] marked compare: a change in the device's own vertex declaration found by a check; its chunks are "
+              "compared at every draw from now on (renut_marked_deltas_own_declaration)");
+  return true;
+}
+
+// Port 594 (BigTheftNX-4 beta 1): a chunk the sparse check found changed with no mark (touch bit 'bit'; the delta that
+// found it takes it already). With ssasr_renut_host50_learn_chunks N > 0 it is compared at every delta from now on while
+// at most N are learnt; otherwise (or past N) the marked compare goes off for the run, as before. Port 601's own
+// declaration chunks first: those are learnt whatever N is.
+void MarkMissed(u32 bit, uint64_t marked) {
+  if (OwnDeclarationLearn(bit))
+    return;
+  static const int32_t learn = REXCVAR_GET(ssasr_renut_host50_learn_chunks);  // (a miss is rare: the guard's cost too)
+  if (learn > 0) {
+    const uint64_t b = uint64_t(1) << bit;
+    if (marked_compare::LearnFits(g_learned_compare.fetch_or(b, std::memory_order_relaxed), b, learn)) {
+      ::ssasr::host50::MarksMissed(kTouchBit.at[bit], marked, true);
+      return;
+    }
+  }
+  ::ssasr::host50::MarksMissed(kTouchBit.at[bit], marked);
+}
+
 // The chunks of 'bits' that differ from the shadow, as touch bits: every line asked for first, then the compares.
 [[gnu::always_inline]] inline uint64_t DifferingChunks(uint64_t bits, const u8 *bytes, const u8 *shadow, bool neon) {
   for (uint64_t m = bits; m; m &= m - 1) {
@@ -2989,16 +3223,19 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   return changed;
 }
 
-// pgr4-nx (2026-12-10, pgr4_marks_learn): a chunk the sparse check found changed with no mark, compared from now on.
+// pgr4-nx (2026-12-10, renut_marks_learn): a chunk the sparse check found changed with no mark, compared from now on.
 [[gnu::cold, gnu::noinline]] void LearnMarkMiss(u32 bit, uint64_t marks) {
   g_marks_learned |= uint64_t(1) << bit;
   g_delta.learned = g_marks_learned;  // (the chain's copy: under its lock, as this)
   const int learned = std::popcount(g_marks_learned);
-  RGPU_WARN("[renut] pgr4_marks_learn: device chunk +{} (0x{:X}) changed with no mark (marks {:016X}): compared at "
-            "every marked delta from now on ({} chunks learned){}",
-            kTouchBit.at[bit], kTouchBit.at[bit], marks, learned,
-            learned > kMarksLearnedMost ? "; too many: the marked compare is off for the rest of the run" : "");
-  if (learned > kMarksLearnedMost)
+  static const int most = REXCVAR_GET(renut_marks_learn_most);
+  RGPU_WARN("[renut] renut_marks_learn: device chunk +{} (0x{:X}) changed with no mark (marks {:016X}): compared at "
+            "every marked delta from now on ({} chunks learned of {}){}. For the game's toml: "
+            "ssasr_renut_host50_always_compare = \"{}\"",
+            kTouchBit.at[bit], kTouchBit.at[bit], marks, learned, most,
+            learned > most ? "; too many: the marked compare is off for the rest of the run" : "",
+            marked_compare::ListText(AlwaysCompareBits() | g_marks_learned, kTouchBit.at));
+  if (learned > most)
     ::ssasr::host50::g_marks_failed.store(true, std::memory_order_relaxed);
 }
 
@@ -3020,7 +3257,8 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   marks = 0;
   const uint64_t tag_states = uint64_t(device->m_Pending[2]), tag_fetch = uint64_t(device->m_Pending[3]),
                  tag_misc = uint64_t(device->m_Pending[4]);
-  const uint64_t tagged = native::TagChunks(tag_states, tag_fetch, tag_misc) & kReadTouchBits;
+  const uint64_t tagged = (native::TagChunks(tag_states, tag_fetch, tag_misc) & kReadTouchBits) |
+                          OwnDeclarationBits(bytes, device_va);  // port 601
   const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
   const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
   c.vs = c.ps = 0;
@@ -3028,8 +3266,9 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
     mask = 0;
   const bool blind = c.blind;  // pgr4-nx (A/B 596): #45, or the key, decided at the chain's rebase
   const uint64_t blind_take = blind ? touched : 0;
-  const uint64_t learned = c.learned;  // pgr4-nx (2026-12-10, pgr4_marks_learn: 0 with it off)
-  const uint64_t compare = ((tagged | touched) & ~blind_take) | learned;
+  const uint64_t always = AlwaysCompareBits();  // port 594 (ssasr_renut_host50_always_compare)
+  const uint64_t learned = c.learned;  // pgr4-nx (2026-12-10, renut_marks_learn: 0 with it off)
+  const uint64_t compare = ((tagged | touched | always) & ~blind_take) | learned;
   uint64_t take = blind_take | DifferingChunks(compare, bytes, c.shadow, neon);
   // The check: the chunks nothing named compared too (each a change the marks missed: taken, and counted).
   // pgr4-nx (A/B 606): the period, the verify switch and the count from the draw's line (QueueDraw read it)
@@ -3043,12 +3282,13 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
     marked_count = 0;
     if (h50::CensusOn())
       h50::Add(h50::kMarkChecks);
-    const uint64_t missed = DifferingChunks(kReadTouchBits & ~(tagged | touched | learned), bytes, c.shadow, neon);
+    const uint64_t missed =
+        DifferingChunks(kReadTouchBits & ~(tagged | touched | always | learned), bytes, c.shadow, neon);
     for (uint64_t m = missed; m; m &= m - 1) {
       if (c.learn && !h50::VerifyOn())  // pgr4-nx (2026-12-10): compared from now on, the marks kept on
         LearnMarkMiss(u32(std::countr_zero(m)), tagged | touched);
       else
-        h50::MarksMissed(kTouchBit.at[std::countr_zero(m)], tagged | touched);
+        MarkMissed(u32(std::countr_zero(m)), tagged | touched);  // port 594 (its own learning, ports 594 / 601)
     }
     take |= missed;
     if (missed)
@@ -3175,6 +3415,18 @@ bool StagingOn() {
   return on;
 }
 
+// Port 676 (prototype-nx, 2026-12-04, run61: 36 % of MarkedStage's samples on the loads of the dirty float constant
+// groups, which nothing asked for ahead): their lines asked for too, before the header and the chunks are copied. A
+// prefetch changes no byte staged; false: the chunks' lines only, as before.
+REXCVAR_DEFINE_BOOL(prototype_stage_const_prefetch, true, "Banjo/Enhancements",
+                    "Port 676 (prototype-nx): the staged capture's dirty float constant groups are prefetched with "
+                    "the chunks' lines (no byte differs). false: the chunks only, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool StageConstPrefetchOn() {
+  static const bool on = REXCVAR_GET(prototype_stage_const_prefetch);
+  return on;
+}
+
 // The game thread's part: the header and the raw bytes into the capture's state (grown only, as MarkedDelta's). F1
 // (sh.log): the chunks rebuilt from the log are not copied; the log's entries that touch them follow the raw chunks
 // (the setter log is then empty for the next draw: the caller's), and the state is grown to the finished delta's most
@@ -3199,6 +3451,15 @@ bool StagingOn() {
   // Every line asked for first (DifferingChunks' way), then the copies.
   for (uint64_t m = raw; m; m &= m - 1)
     __builtin_prefetch(bytes + kTouchBit.at[std::countr_zero(m)]);
+  if (StageConstPrefetchOn()) [[likely]] {  // port 676
+    for (const auto [dirty, base] : {std::pair{sh.vs, kDeltaVertexF}, std::pair{sh.ps, kDeltaPixelF}}) {
+      for (uint64_t m = dirty; m;) {
+        const u32 group = u32(std::countl_zero(m));
+        __builtin_prefetch(bytes + base + group * kDeltaUnitBytes);
+        m &= ~(uint64_t(1) << (63 - group));
+      }
+    }
+  }
   auto &out = capture->state;
   NoteGrow(kGrowStaged, out.capacity(), std::max(size, finished_most));  // ssasr-nx (the malloc census)
   GrowWithRoom(out, std::max(size, finished_most), 2048);
@@ -3259,15 +3520,17 @@ bool StagingOn() {
   marks = 0;
   const uint64_t st = uint64_t(device->m_Pending[2]), ft = uint64_t(device->m_Pending[3]),
                  mt = uint64_t(device->m_Pending[4]);  // (N18's census reads them after the clear below)
-  const uint64_t tagged = native::TagChunks(st, ft, mt) & kReadTouchBits;
+  const uint64_t tagged =
+      (native::TagChunks(st, ft, mt) & kReadTouchBits) | OwnDeclarationBits(bytes, device_va);  // port 601
   const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
   const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
   c.vs = c.ps = 0;
   for (auto &mask : device->m_Pending)
     mask = 0;
   const uint64_t blind_take = h50::On(45) ? touched : 0;
+  const uint64_t always = AlwaysCompareBits();  // port 594 (ssasr_renut_host50_always_compare)
   StageHeader sh;
-  sh.compare = (tagged | touched) & ~blind_take;
+  sh.compare = (tagged | touched | always) & ~blind_take;
   sh.blind = blind_take;
   const int every = h50::MarkCheckEvery();
   bool check_draw = false;
@@ -3275,7 +3538,7 @@ bool StagingOn() {
     g_marked_deltas = 0;
     if (h50::CensusOn())
       h50::Add(h50::kMarkChecks);
-    sh.check = kReadTouchBits & ~(tagged | touched);
+    sh.check = kReadTouchBits & ~(tagged | touched | always);
     check_draw = true;
   }
   sh.vs = vs;
@@ -3437,8 +3700,8 @@ void FinishStagedWithLog(DrawCapture *capture, const StageHeader &sh) {
     if (differs) {
       take |= uint64_t(1) << b;
       if ((sh.check >> b) & 1) {
-        h50::MarksMissed(at, sh.marked);
-        DrawHotMarksFailed();  // pgr4-nx (A/B 606)
+        MarkMissed(b, sh.marked);  // port 594
+        DrawHotMarksFailed();  // pgr4-nx (A/B 606): MarkMissed may have turned the marks off
       }
     }
   }
@@ -3549,8 +3812,8 @@ void FinishStagedCapture(void *arg) {
       if (differs) {
         take |= uint64_t(1) << b;
         if ((sh.check >> b) & 1) {
-          h50::MarksMissed(at, sh.marked);
-          DrawHotMarksFailed();  // pgr4-nx (A/B 606)
+          MarkMissed(b, sh.marked);  // port 594
+          DrawHotMarksFailed();  // pgr4-nx (A/B 606): MarkMissed may have turned the marks off
         }
       }
     }
@@ -3677,6 +3940,7 @@ void LayoutGuardInit() {
     LayoutGuardInit();
     c.guard_ready = true;
   }
+  MarkUnmarkedGroups(device);  // port 834 (pes13-nx): before the guard and the marks' readers
   if (g_layout_guard.period != 0) {
     const layout_guard::Result r =
         g_layout_guard.Note(device, reinterpret_cast<const u8 *>(device) + kDeltaVertexF,
@@ -3742,6 +4006,7 @@ void LayoutGuardInit() {
     c.blind = ::ssasr::host50::On(45) || (MarksBlindTakeKey() && banjo::renut_gpu::g_ab_off_plain != 596);
     c.groups_compared =
         ::ssasr::host50::On(5) && !(GroupsUncomparedKey() && banjo::renut_gpu::g_ab_off_plain != 597);
+    c.fallback_groups = c.groups_compared && FallbackGroupsKey();  // port 759
     c.out_prefetch = ::ssasr::host50::On(::ssasr::host50::N(16)) &&
                      !(DeltaOutPrefetchOffKey() && banjo::renut_gpu::g_ab_off_plain != 594);  // pgr4-nx (A/B 594)
     if (staging) {  // (the thread batch T1: the worker places the shadow and copies the device in)
@@ -3763,11 +4028,21 @@ void LayoutGuardInit() {
   } else if (staging) {
     CompareAllStage(device, bytes, capture);  // ssasr-nx (the thread batch T1)
   } else {
-    const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
-    const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
+    uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
+    uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
     c.vs = c.ps = 0;
     for (auto &mask : device->m_Pending)
       mask = 0;
+    if (c.fallback_groups) {  // port 759: only the groups that differ from the shadow's, which follows them
+      const bool neon_groups = NeonCompareOn();
+      vs = ChangedGroups(vs, bytes, c.shadow, kDeltaVertexF, neon_groups);
+      ps = ChangedGroups(ps, bytes, c.shadow, kDeltaPixelF, neon_groups);
+      for (const auto [changed, base] : {std::pair{vs, kDeltaVertexF}, std::pair{ps, kDeltaPixelF}})
+        for (uint64_t m = changed; m; m &= m - 1) {
+          const u32 at = base + (63 - u32(std::countr_zero(m))) * kDeltaUnitBytes;
+          std::memcpy(c.shadow + at, bytes + at, kDeltaUnitBytes);
+        }
+    }
     std::vector<u8> &out = capture->state;
     // bangaio-nx (2026-10-29, banjo_renut_small_captures): into the chain's scratch, copied into the capture at its size
     // below; off, into the capture's own storage at its greatest size.
@@ -3940,14 +4215,14 @@ std::string SnapshotDeltaReport() {
     line += fmt::format("; Begin*Vertices deltas in the chain (banjo_renut_deferred_chain), {} draws of another device "
                         "made whole while one waited", cross);
   line += DrawerCensus();  // blur-nx (2026-11-13, M-31)
-  line += WordCensusReport();  // pgr4-nx (2026-12-07, pgr4_word_census: off)
+  line += WordCensusReport();  // pgr4-nx (2026-12-07, renut_word_census: off)
   if (MaterialKeyOn() || MaterialClassesOn())
-    line += MaterialCensusReport();  // pgr4-nx (2026-12-07, pgr4_material_census: off)
-  // pgr4-nx (2026-12-07, pgr4_chain_word_fields, A/B 485): the deltas whose fields the words narrowed.
+    line += MaterialCensusReport();  // pgr4-nx (2026-12-07, renut_material_census: off)
+  // pgr4-nx (2026-12-07, renut_chain_word_fields, A/B 485): the deltas whose fields the words narrowed.
   if (const uint64_t wd = g_word_fields_deltas.exchange(0, std::memory_order_relaxed))
-    line += fmt::format("; fields by changed words (pgr4_chain_word_fields) {} deltas, {} with fewer fields than their "
+    line += fmt::format("; fields by changed words (renut_chain_word_fields) {} deltas, {} with fewer fields than their "
                         "chunks", wd, g_word_fields_narrowed.exchange(0, std::memory_order_relaxed));
-  // pgr4-nx (2026-12-07, pgr4_immediate_packet_keys): the kept packet keys checked against a full recompute.
+  // pgr4-nx (2026-12-07, renut_immediate_packet_keys): the kept packet keys checked against a full recompute.
   if (const uint64_t checked = g_immediate_key_checked.exchange(0, std::memory_order_relaxed))
     line += fmt::format("; packet keys kept a delta at a time checked {}, differ {}", checked,
                         g_immediate_key_differ.load(std::memory_order_relaxed));
@@ -3972,9 +4247,9 @@ std::string SnapshotDeltaReport() {
                         g_pool_deleted.exchange(0, std::memory_order_relaxed),
                         double(g_capture_pool.HeldBytesNow()) / 1048576.0);
   }
-  // pgr4-nx (2026-12-09, pgr4_chain_resume, A/B 541)
+  // pgr4-nx (2026-12-09, renut_chain_resume, A/B 541)
   line += fmt::format("; whole copies measured against the chain's device {}, chain draws resumed after them {} "
-                      "(pgr4_chain_resume, A/B 541)",
+                      "(renut_chain_resume, A/B 541)",
                       g_resume_wholes.exchange(0, std::memory_order_relaxed),
                       g_resume_chains.exchange(0, std::memory_order_relaxed));
   if (DeltasVerifyOn())
@@ -4025,7 +4300,7 @@ std::string SnapshotDeltaReport() {
   }
 }
 
-// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_ring_backlog_cap, A/B 518): the game thread ran up to ~1,500 items ahead
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_ring_backlog_cap, A/B 518): the game thread ran up to ~1,500 items ahead
 // of the render thread on average (5,800 at most) in the console's race (the ring holds 16,384): a draw's capture,
 // written on the game thread's core, was read by the render thread ~0.6 frame later, long out of the cores' shared L2
 // (the delta header, chunks and constant groups, and the ring slot: DeviceForDraw and the ring's loop read them cold).
@@ -4035,7 +4310,7 @@ std::string SnapshotDeltaReport() {
 // Off by default (0): console e45 -3.2 % a draw on the render thread (74 cycles, ~2.5 standard errors), but -0.9 fps
 // (the game threads waited ~1 s a 10 s: the game thread is on the frame's critical path too). A/B 519 asks for the
 // whole delta ahead instead.
-REXCVAR_DEFINE_INT32(pgr4_ring_backlog_cap, 0, "PGR4/Enhancements",
+REXCVAR_DEFINE_INT32(renut_ring_backlog_cap, 0, "Renut",
                      "Renut's renderer: the game thread waits at a draw (at most 2 ms) while more than this many items "
                      "are queued for the render thread, so the draws' captures are still in the cache when read. 0: "
                      "no cap. In-run A/B 518")
@@ -4051,7 +4326,7 @@ REXCVAR_DEFINE_INT32(pgr4_ring_backlog_cap, 0, "PGR4/Enhancements",
   render_thread::NoteBacklogWait(uint64_t(
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
 }
-// pgr4-nx (2026-12-10, the game thread's host code): pgr4_ring_backlog_cap read once into a plain global (~0: not read
+// pgr4-nx (2026-12-10, the game thread's host code): renut_ring_backlog_cap read once into a plain global (~0: not read
 // yet), not a static with a guard: the guard's acquire load at every draw was 0.11 % of the main game thread. Several
 // game threads may draw: each reads the same value.
 uint64_t g_backlog_cap = ~uint64_t(0);
@@ -4059,7 +4334,7 @@ uint64_t g_backlog_cap = ~uint64_t(0);
   {
     uint64_t cap = g_backlog_cap;
     if (cap == ~uint64_t(0)) [[unlikely]]
-      cap = g_backlog_cap = uint64_t(REXCVAR_GET(pgr4_ring_backlog_cap));
+      cap = g_backlog_cap = uint64_t(REXCVAR_GET(renut_ring_backlog_cap));
     static u32 tick = 0;  // (several game threads may draw: a lost count only moves the look)
     if (cap && (++tick & 31u) == 0 && banjo::renut_gpu::g_ab_off_plain != 518 && render_thread::Backlog() > cap)
       WaitForBacklog(cap);
@@ -4179,7 +4454,7 @@ uint64_t g_backlog_cap = ~uint64_t(0);
     QueueWholeOrDelta(capture);
   else
     QueueCapture(capture);
-  // pgr4-nx (2026-12-10, the main game thread's host code; pgr4_next_delta_prefetch, A/B 601): the next draw's delta
+  // pgr4-nx (2026-12-10, the main game thread's host code; renut_next_delta_prefetch, A/B 601): the next draw's delta
   // buffer (the chain's next capture, whose first line Take asked for a draw ago) is asked for for writing now: its
   // first four lines (a delta is ~300 bytes), a whole draw of game code ahead of the stores. The render thread read them
   // last, on another core. (594 left out N16's eight lines asked for right before the stores: those cost.)
@@ -4334,6 +4609,150 @@ void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float col
   });
 }
 
+// Port 796 (renut-ultimate, 2026-12-15, Beautiful Katamari's GPU at 4x MSAA): a resolve that clears after it (flags 0x100 colour,
+// 0x200 depth and stencil) has its clear held back while the resolves after it read rects it does not clear. Katamari resolves its
+// 1280x720 4x target in four 320-pixel strips, each strip's depth (no clear) and then its colour clearing both: every strip's depth
+// read came after the strip before was cleared, and the renderer decompressed the whole multisampled depth again
+// (dkCmdBufResolveDepthValues): 8 a frame, the depth resolves 5.3 ms of a 19.8 ms frame against 1.3 with MSAA off. Held, the
+// strips are resolved first and the clears made after, each into its own rect with its own values and the targets it would have
+// cleared (captured with it), in the same order. A held clear goes in before anything else is queued: a resolve whose rect is not
+// apart from every held one, or has none, and every other push (render_thread's third before-push hook). A resolve reads its own
+// rect and a clear writes its own, so with the rects apart nothing reads another order: the same bits.
+REXCVAR_DEFINE_BOOL(renut_resolve_clears_held, true, "Renut",
+                    "Port 796: a resolve's clear after it is made after the next resolves when they read other rects of "
+                    "the targets (strips of a tiled frame): a multisampled depth target is decompressed once instead of "
+                    "once a strip. Anything else first queues the held clears. Same pixels")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 797 (renut-ultimate, 2026-12-15, Katamari's GPU at 4x MSAA): the held clears joined as the held resolves are: strips next
+// to each other with the same targets, flags, values and stack headers are one clear of their union (Katamari's four strips are
+// then a whole-target clear, which the GPU makes from its compression and renut_clear_repeat can leave out). The same values in
+// the same pixels. In-run A/B 622. OFF by default: on the console (2026-12-17, Beautiful Katamari at 4x MSAA, normal clocks, the A/B
+// over one demo run) the GPU took 20.68 ms a frame with the joins and 20.47 without (+0.2 ms; the median of 3 windows +0.17).
+REXCVAR_DEFINE_BOOL(renut_resolve_clear_joins, false, "Renut",
+                    "Port 797, with renut_resolve_clears_held: held clears of strips side by side with the same targets and "
+                    "values are made as one clear (a tiled frame's strips: one whole-target clear). Same pixels. Off by "
+                    "default: Katamari's GPU was not faster with it (+0.2 ms a frame)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_resolve_joins, true, "Renut",
+                    "Port 796, with renut_resolve_clears_held: the resolves that pass held clears are held too, and strips of "
+                    "one source into one texture side by side are resolved as one (Katamari: 2 colour resolves a frame through "
+                    "the copy engine instead of 8). Same pixels. Off: each resolve as it comes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+constexpr u32 kMostHeldClears = 16;
+struct HeldClears {
+  u32 device_va = 0;
+  u32 count = 0;
+  DrawCapture *args[kMostHeldClears]{};
+  // Port 796, second form: the resolves that passed are held too, and a strip next to a held one of the same source, flags and
+  // destination (its offset the same) is joined to it: one resolve of the union, the same pixels.
+  u32 copies = 0;
+  DrawCapture *copy[kMostHeldClears]{};
+};
+std::mutex g_held_clears_mutex;
+HeldClears g_held_clears;                       // under g_held_clears_mutex
+std::atomic<bool> g_held_clears_armed{false};   // a clear is held (the hook's check without the lock)
+thread_local bool t_held_clears_push = false;   // this thread pushes a held clear or a resolve that may pass them
+std::atomic<uint64_t> g_resolve_clears_held{0}, g_resolve_clears_passed{0}, g_resolve_clear_flushes{0}, g_resolves_joined{0},
+    g_resolve_clears_joined{0};
+
+// The render thread's item of a resolve (or, without a destination, of its clear alone).
+void PushResolve(DrawCapture *args) {
+  render_thread::Queue([args] {
+    SetReplayStackHeaders(args->stack_headers.count ? &args->stack_headers : nullptr);
+    ResolveTargetsLocked(args->resolve_targets, args->flags, args->has_rect ? &args->rect : nullptr,
+                         args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
+                         args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
+                         args->has_color ? args->color : nullptr, args->depth, args->stencil);
+    SetReplayStackHeaders(nullptr);
+    g_capture_pool.Give(args, true);
+  });
+}
+
+bool JoinClear(DrawCapture &held, const DrawCapture &next);  // port 797 (below)
+
+// The held clears queued, in their order (render_thread's third before-push hook, and below).
+void FlushHeldClears() {
+  if (!g_held_clears_armed.load(std::memory_order_relaxed) || t_held_clears_push)
+    return;
+  std::lock_guard lock(g_held_clears_mutex);
+  HeldClears &h = g_held_clears;
+  if (!h.count && !h.copies)
+    return;
+  g_held_clears_armed.store(false, std::memory_order_release);
+  // Port 797: the held clears joined, each strip to the one before it when they are next to each other (renut_resolve_clear_joins)
+  static const bool clear_joins_key = REXCVAR_GET(renut_resolve_clear_joins);
+  u32 clears = h.count;
+  if (clear_joins_key && banjo::renut_gpu::g_ab_off_plain != 622 && h.count > 1) {
+    clears = 1;
+    for (u32 i = 1; i < h.count; ++i) {
+      if (JoinClear(*h.args[clears - 1], *h.args[i])) {
+        g_capture_pool.Give(h.args[i]);  // (this thread's give-back)
+        g_resolve_clears_joined.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        h.args[clears++] = h.args[i];
+      }
+    }
+  }
+  t_held_clears_push = true;
+  for (u32 i = 0; i < h.copies; ++i)  // the held resolves first (joined ones as one), in their order
+    PushResolve(h.copy[i]);
+  for (u32 i = 0; i < clears; ++i)
+    PushResolve(h.args[i]);
+  t_held_clears_push = false;
+  h = {};
+  g_resolve_clear_flushes.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool RectsApart(const ClearRect &a, const ClearRect &b) {
+  return a.x2 <= b.x1 || b.x2 <= a.x1 || a.y2 <= b.y1 || b.y2 <= a.y1;
+}
+
+// Port 797: the held clear 'next' joined to the held clear 'held' (both without a destination): the same targets, flags, values and
+// stack headers, its rect the next strip across or down. The union is one rect, cleared with the same values.
+bool JoinClear(DrawCapture &held, const DrawCapture &next) {
+  if (held.dest_texture_va || next.dest_texture_va || held.flags != next.flags || !held.has_rect || !next.has_rect ||
+      held.has_color != next.has_color || std::memcmp(held.color, next.color, sizeof(held.color)) != 0 ||
+      std::memcmp(&held.depth, &next.depth, sizeof(held.depth)) != 0 || held.stencil != next.stencil ||
+      std::memcmp(held.resolve_targets, next.resolve_targets, sizeof(held.resolve_targets)) != 0 ||
+      held.stack_headers.count != next.stack_headers.count ||
+      std::memcmp(&held.stack_headers, &next.stack_headers, sizeof(held.stack_headers)) != 0)
+    return false;
+  const ClearRect &a = held.rect, &b = next.rect;
+  if (b.x1 == a.x2 && b.y1 == a.y1 && b.y2 == a.y2) {
+    held.rect.x2 = b.x2;
+    return true;
+  }
+  if (b.y1 == a.y2 && b.x1 == a.x1 && b.x2 == a.x2) {
+    held.rect.y2 = b.y2;
+    return true;
+  }
+  return false;
+}
+
+// Port 796: 'next' (a resolve that passed) joined to the held resolve 'held': the same targets, flags, destination, level,
+// slice and format, its rect the next strip across or down with the same offset to the destination. The union is one rect.
+bool JoinResolve(DrawCapture &held, const DrawCapture &next) {
+  if (held.dest_texture_va != next.dest_texture_va || !held.dest_texture_va || held.flags != next.flags ||
+      held.dest_level != next.dest_level || held.dest_slice != next.dest_slice || !held.has_rect || !next.has_rect ||
+      held.has_dest_format != next.has_dest_format ||
+      (held.has_dest_format && std::memcmp(&held.dest_format, &next.dest_format, sizeof(held.dest_format)) != 0) ||
+      std::memcmp(held.resolve_targets, next.resolve_targets, sizeof(held.resolve_targets)) != 0 ||
+      held.dest_x - held.rect.x1 != next.dest_x - next.rect.x1 || held.dest_y - held.rect.y1 != next.dest_y - next.rect.y1)
+    return false;
+  const ClearRect &a = held.rect, &b = next.rect;
+  if (b.x1 == a.x2 && b.y1 == a.y1 && b.y2 == a.y2) {
+    held.rect.x2 = b.x2;
+    return true;
+  }
+  if (b.y1 == a.y2 && b.x1 == a.x1 && b.x2 == a.x2) {
+    held.rect.y2 = b.y2;
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
 void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 dest_texture_va,
                   i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
                   const float clear_color[4], float clear_depth, u32 clear_stencil) {
@@ -4342,6 +4761,25 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
+  // Port 796: may this resolve pass the held clears (its rect apart from all of theirs, the same device)? And may it hold its own?
+  static const bool hold_key = [] {
+    const bool on = REXCVAR_GET(renut_resolve_clears_held);
+    if (on)
+      render_thread::SetBeforePushHook3(&FlushHeldClears, &g_held_clears_armed);
+    return on;
+  }();
+  bool passes = false;
+  // (in-run A/B 620: its off half holds nothing, as before the port)
+  if (hold_key && banjo::renut_gpu::g_ab_off_plain != 620 && source_rect && source_rect->x2 > source_rect->x1 &&
+      source_rect->y2 > source_rect->y1) {
+    std::lock_guard lock(g_held_clears_mutex);
+    const HeldClears &h = g_held_clears;
+    passes = (h.count == 0 || h.device_va == device_va) && h.count < kMostHeldClears;
+    for (u32 i = 0; passes && i < h.count; ++i)
+      passes = RectsApart(*source_rect, h.args[i]->rect);
+  }
+  if (!passes)
+    FlushHeldClears();  // (the push below would do it too: here before this resolve's capture reads anything)
   // The destination header as it is now: the game often builds it on the
   // stack (as for recorded resolves).
   DrawCapture *args = g_capture_pool.Take();  // banjo-nx (2026-10-19): pooled, see DrawCapture
@@ -4366,15 +4804,87 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
   args->depth = clear_depth;
   args->stencil = clear_stencil;
   CaptureStackHeaders(device, args->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
-  render_thread::Queue([args] {
-    SetReplayStackHeaders(args->stack_headers.count ? &args->stack_headers : nullptr);
-    ResolveTargetsLocked(args->resolve_targets, args->flags, args->has_rect ? &args->rect : nullptr,
-                         args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
-                         args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
-                         args->has_color ? args->color : nullptr, args->depth, args->stencil);
-    SetReplayStackHeaders(nullptr);
-    g_capture_pool.Give(args, true);
-  });
+  if (!passes) {
+    PushResolve(args);
+    return;
+  }
+  // Port 796: this resolve goes before the held clears; a clear of its own is held with them (a capture of its own: the targets,
+  // rect and values as now, no destination: the renderer clears and copies nothing).
+  DrawCapture *held = nullptr;
+  if (flags & 0x300) {
+    held = g_capture_pool.Take();
+    ReadResolveTargets(device, held->resolve_targets);
+    held->has_rect = true;
+    held->rect = *source_rect;
+    held->has_color = args->has_color;
+    std::memcpy(held->color, args->color, sizeof(held->color));
+    held->has_dest_format = false;
+    held->flags = flags;
+    held->dest_texture_va = 0;
+    held->dest_x = held->dest_y = 0;
+    held->dest_level = held->dest_slice = 0;
+    held->depth = clear_depth;
+    held->stencil = clear_stencil;
+    held->stack_headers = args->stack_headers;  // (the surfaces the game described on its stack, as for the resolve)
+    args->flags = flags & ~0x300u;
+  }
+  g_resolve_clears_passed.fetch_add(1, std::memory_order_relaxed);
+  {
+    // Port 796, second form: the resolve held as well, joined to a held one of the same kind next to it (renut_resolve_joins); a
+    // group is joined only while no other held resolve writes its destination texture, so no write passes another of the same place.
+    static const bool joins_key = REXCVAR_GET(renut_resolve_joins);
+    const bool joins = joins_key && banjo::renut_gpu::g_ab_off_plain != 621;  // (in-run A/B 621: the off half joins nothing)
+    std::unique_lock lock(g_held_clears_mutex);
+    HeldClears &h = g_held_clears;
+    bool joined = false;
+    if (joins && h.copies) {
+      DrawCapture &last_same = *h.copy[h.copies - 1];
+      for (u32 i = 0; i < h.copies && !joined; ++i) {
+        DrawCapture &c = *h.copy[i];
+        if (c.dest_texture_va != args->dest_texture_va)
+          continue;
+        bool alone = true;  // the only held resolve into this texture
+        for (u32 j = 0; j < h.copies; ++j)
+          alone = alone && (j == i || h.copy[j]->dest_texture_va != args->dest_texture_va);
+        joined = alone && JoinResolve(c, *args);
+      }
+      (void)last_same;
+    }
+    if (joined) {
+      g_capture_pool.Give(args);  // (the game thread's give-back: Give(.., true) is the render thread's own list)
+      g_resolves_joined.fetch_add(1, std::memory_order_relaxed);
+    } else if (h.copies < kMostHeldClears && (joins || h.copies)) {
+      // held (behind any held resolve: a resolve never passes another one)
+      h.device_va = device_va;
+      h.copy[h.copies++] = args;
+    } else if (!h.copies) {  // (not joining, none held: pushed now, ahead of the held clears, as the first form did)
+      lock.unlock();
+      t_held_clears_push = true;
+      PushResolve(args);
+      t_held_clears_push = false;
+      lock.lock();
+    } else {  // (no room: everything held goes first, then this one)
+      lock.unlock();
+      FlushHeldClears();
+      PushResolve(args);
+      lock.lock();
+    }
+    if (h.copies)
+      g_held_clears_armed.store(true, std::memory_order_release);
+  }
+  if (held) {
+    std::lock_guard lock(g_held_clears_mutex);
+    HeldClears &h = g_held_clears;
+    h.device_va = device_va;
+    h.args[h.count++] = held;
+    g_held_clears_armed.store(true, std::memory_order_release);
+    const uint64_t n = g_resolve_clears_held.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 20000 == 0)
+      RGPU_INFO("[renut] renut_resolve_clears_held: {} clears made after the resolves that followed them ({} resolves passed held "
+                "clears, {} joined to the one before, {} clears joined, {} flushes)", n,
+                g_resolve_clears_passed.load(std::memory_order_relaxed), g_resolves_joined.load(std::memory_order_relaxed),
+                g_resolve_clears_joined.load(std::memory_order_relaxed), g_resolve_clear_flushes.load(std::memory_order_relaxed));
+  }
 }
 
 } // namespace renut::gpu

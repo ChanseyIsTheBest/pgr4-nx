@@ -35,6 +35,9 @@ void SetBeforePushHook(void (*hook)());
 // banjo-nx (2026-11-23, banjo_renut_tile_twin_merge): a second such hook, called before the first. pgr4-nx (2026-12-11,
 // A/B 611): 'armed', when given, is false whenever the hook would do nothing (the push then skips the call).
 void SetBeforePushHook2(void (*hook)(), const std::atomic<bool> *armed = nullptr);
+// Port 796 (queued.cpp's held resolve clears, renut_resolve_clears_held): a third such hook, called first; 'armed' false
+// whenever it would do nothing.
+void SetBeforePushHook3(void (*hook)(), const std::atomic<bool> *armed);
 // pgr4-nx (2026-12-11, A/B 611): the push's switches on one line, once a frame (queued.cpp's RefreshDrawHot).
 void RefreshPushHot();
 // banjo-nx (2026-11-23): one of the two hooks now (1: SetBeforePushHook's, 2: SetBeforePushHook2's), when set: work held
@@ -81,10 +84,23 @@ void QueueCallbackMarker(uint64_t seq);
 uint64_t CallbacksReached();
 void CallbacksRun(uint64_t seq);
 
+// pgr3-nx (2026-12-02, the per-draw batch's #119, pgr3_fills_off_thread): guest reads the render thread handed to
+// another thread (the kick's vertex conversions, on the ring cleaner), numbered from 1 in the order handed. A fence
+// completion queued after such a hand-over is written only once those reads are done (the game may rewrite what they
+// read once it sees the fence), and Drain waits for them too. NoteDeferredReads: the render thread, after handing over
+// 'seq'; DeferredReadsDone: any thread, once every read up to 'seq' is done.
+void NoteDeferredReads(uint64_t seq);
+void DeferredReadsDone(uint64_t seq);
+
 // Waits up to 'timeout' for the render thread to complete another fence or
 // reach another callback. Returns false when it is not running (nothing would
 // ever complete).
 bool WaitForFenceProgress(std::chrono::milliseconds timeout);
+// Port 563 (fnv-nx): the progress count now (any thread). Taken BEFORE a waiter checks its fence and runs the ready
+// callbacks, and handed to the overload below, which returns at once when anything completed since: a completion
+// between the check and the wait no longer costs the whole timeout (renut_fence_wait_snapshot).
+uint64_t FenceProgress();
+bool WaitForFenceProgress(uint64_t seen, std::chrono::milliseconds timeout);
 
 // A guest frame: 'work' (the Swap) is queued; then the game thread waits while
 // more than kMaxFramesAhead frames are queued but not yet done. Returns the
@@ -106,7 +122,7 @@ void NoteBacklogWait(uint64_t us);
 // Waits until everything queued so far has run.
 void Drain();
 
-// pgr4-nx (2026-12-08, pgr4_kick_copies_off_thread, A/B 526): a kick's vertex fetch copies made on a helper thread on
+// pgr4-nx (2026-12-08, renut_kick_copies_off_thread, A/B 526): a kick's vertex fetch copies made on a helper thread on
 // the command stage's core instead of the render thread. 'readable' bytes of 'src' are copied, the rest of 'size' zeroed,
 // and the lines cleaned for the GPU. Enqueue returns the job's ticket (0 for none); Wait(ticket) returns once every job
 // up to it is made (UINT64_MAX: every job so far), making the queued ones on the calling thread. The kick's submit waits

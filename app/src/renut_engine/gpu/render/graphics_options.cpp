@@ -12,6 +12,8 @@
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/guest/widescreen.h"
 #include "renut_engine/gpu/render/format.h"
+#include "renut_engine/gpu/render/offscreen_scale_rule.h"  // port 835
+#include "renut_engine/gpu/log.h"
 
 REXCVAR_DEFINE_STRING(renut_shadow_resolution, "Resolution", "Nuts&Bolts/Graphics",
                       "Shadow map resolution, as a multiple of the console's: Resolution follows "
@@ -116,6 +118,25 @@ REXCVAR_DEFINE_STRING(renut_post_process_precision, "High", "Nuts&Bolts/Graphics
                       "uses 16 bits.")
     .allowed({"Game", "High"});
 
+// Port 598 (BigTheftNX-4 beta 2, its LU1, U51; console-proven there: the measured luminance 1.0-7.0 at 540/648 lines
+// where it was 0): see SurfaceRenderScale.
+REXCVAR_DEFINE_BOOL(renut_msaa_view_grid_scale, true, "Renut",
+                    "A 4x (2x) colour surface whose sample grid (2x2 / 1x2 pixels a pixel: port 76's sample-grid alias) "
+                    "is a post-processing buffer takes that buffer's scale (1x) instead of the scene's, so the alias is "
+                    "found at any render scale: below 720 lines (dynamic resolution) or at a docked internal height GTA "
+                    "IV's luminance views were resolved from images nothing draws, its measured luminance read 0 and the "
+                    "picture washed out white. false: the scene's scale, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 835 (pes13-nx f44d36ae, 2026-12-11, GPL-3.0; sw12's log: "depth target smaller than its colour target (1024x1024 at
+// 1.5x, depth 1024x1024 at 1x)" at docked 1080): see offscreen_scale_rule.h. Off by default: it changes the scale of
+// targets a game draws (PES 2013: shadows cut and the crowd missing at docked 1080 without it; a game's toml turns it on).
+REXCVAR_DEFINE_BOOL(pes13_offscreen_scale, false, "PES13",
+                    "A target that is not shaped like the screen (16:9, at least 640x360) takes the shadow maps' scale "
+                    "when that is not the resolution's (deko3d: 1x, the console's): the shadow pass's colour target and "
+                    "the crowd's atlases. false: the 3D's scale, as before. Read at each frame's latch, its targets "
+                    "made again when it changes");
+
 namespace renut::gpu {
 
 namespace {
@@ -172,6 +193,7 @@ struct Latched {
   bool full_ambient_occlusion = false;
   uint32_t min_anisotropy = 1;
   bool high_precision_post = true;
+  bool offscreen_scale = false;  // port 835: pes13_offscreen_scale
 };
 Latched g_latched;
 
@@ -198,8 +220,12 @@ bool LatchGraphicsOptionsLocked() {
   const int anisotropy = std::atoi(REXCVAR_GET(renut_anisotropic_filtering).c_str());
   g_latched.min_anisotropy = anisotropy >= 2 ? uint32_t(anisotropy) : 1;
   g_latched.high_precision_post = REXCVAR_GET(renut_post_process_precision) != "Game";
+  g_latched.offscreen_scale = REXCVAR_GET(pes13_offscreen_scale);
+  if (latched_once && before.offscreen_scale != g_latched.offscreen_scale)
+    RGPU_INFO("[pes13] pes13_offscreen_scale {} from this frame (the targets made again)", g_latched.offscreen_scale);
   const bool changed = latched_once &&
-                       (before.shadow_follows_resolution != g_latched.shadow_follows_resolution ||
+                       (before.offscreen_scale != g_latched.offscreen_scale ||
+                        before.shadow_follows_resolution != g_latched.shadow_follows_resolution ||
                         !(before.shadow_scale == g_latched.shadow_scale) ||
                         before.full_ambient_occlusion != g_latched.full_ambient_occlusion ||
                         before.min_anisotropy != g_latched.min_anisotropy ||
@@ -209,12 +235,28 @@ bool LatchGraphicsOptionsLocked() {
 }
 
 RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolution) {
-  if ((u32(desc.SurfaceInfo) >> 16) & 3)
-    return resolution;  // multisampled: the scene's
   const u32 width = d3d::SurfaceWidth(desc.Size);
   const u32 height = d3d::SurfaceHeight(desc.Size);
+  if (const u32 msaa = (u32(desc.SurfaceInfo) >> 16) & 3) {
+    // Port 598 (BigTheftNX-4's LU1): SampleGridAliasLocked keys the grid's single-sampled target on the scale code, and
+    // the post-processing buffers stay at 1x: a view over one (GTA IV's 160x90 and 20x20 luminance views over its
+    // 320x180 and 80x45 targets) at the scene's code (4 or 6 below / above 720 lines) never found it. The grid: 2x2
+    // pixels a pixel at 4x (msaa 2), 1x2 at 2x (msaa 1), as SampleGridAliasLocked reads the pitch. At code 0 a no-op.
+    static const bool grid_scale = REXCVAR_GET(renut_msaa_view_grid_scale);
+    if (grid_scale && msaa <= 2 && IsPostProcessBuffer(desc, msaa == 2 ? width * 2 : width, height * 2))
+      return {};
+    return resolution;  // multisampled: the scene's
+  }
   if (IsShadowMap(desc, width, height))
     return g_latched.shadow_follows_resolution ? resolution : g_latched.shadow_scale;
+  // Port 835 (pes13-nx, 2026-12-11): targets not shaped like the screen (pes13_offscreen_scale above).
+  if (g_latched.offscreen_scale && !g_latched.shadow_follows_resolution && !IsScreenShaped(width, height)) {
+    static uint32_t logged = 0;
+    if (logged++ < 32)
+      RGPU_INFO("[pes13] target {}x{} ({}) at the shadow maps' scale {:.3g}x (pes13_offscreen_scale)", width, height,
+                d3d::IsDepthFormat(desc.Format) ? "depth" : "colour", g_latched.shadow_scale.Factor());
+    return g_latched.shadow_scale;
+  }
   if (g_latched.full_ambient_occlusion && IsAmbientOcclusion(desc, width, height))
     return resolution.Times(2);
   if (IsPostProcessBuffer(desc, width, height))

@@ -318,6 +318,8 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} texture_mip_ps ps_6_0)
     renut_host_shader(${TARGET} resolve_copy_ps ps_6_0)  # banjo-nx (2026-10-18)
     renut_host_shader(${TARGET} stencil_from_colour_ps ps_6_0)  # port 550 (fnxf_xiii-2): renut_edram_stencil
+    renut_host_shader(${TARGET} resolve_ms2_ps ps_6_0)  # port 752 (Project G.E.C.K.): renut_ms_resolve_draw
+    renut_host_shader(${TARGET} resolve_ms4_ps ps_6_0)
     renut_host_shader(${TARGET} view_fp10_encode_ps ps_6_0)  # halo3-nx (2026-11-03)
     renut_host_shader(${TARGET} view_fp10_encode_1x_ps ps_6_0)  # asura-nx (asura_renut_view_sync_32bpp)
     renut_host_shader(${TARGET} view_fp10_decode_ps ps_6_0)  # asura-nx: 32bpp <-> 7e3 / 8888 <-> 2101010 EDRAM views
@@ -337,7 +339,7 @@ function(renut_gpu_setup TARGET)
     # pgr4-nx (2026-12-11, SMAA cheaper at the same quality): on the deko3d back end these read the push's textures as
     # BOUND ones (render/bound_textures.h: every draw of them binds the push's slots, render/smaa.cpp's Draw and
     # render/fxaa.cpp): uam's short texture forms, 15-18 % fewer instructions, the same samples.
-    set(RENUT_DEKO3D_BOUND_HOST_SHADERS smaa_edge_ps smaa_edge_quad_ps smaa_weights_ps smaa_weights_high_ps smaa_blend_ps
+    set(RENUT_DEKO3D_BOUND_HOST_SHADERS smaa_edge_ps smaa_edge_quad_ps smaa_edge_quad_rows_ps smaa_weights_ps smaa_weights_high_ps smaa_blend_ps
         fxaa_ps fxaa_inplace_ps fxaa_upscale_ps smaa_upscale_ps fxaa_mark_ps)
     # banjo-nx (2026-10-21, banjo_renut_smaa): SMAA 1x (render/smaa.cpp; app/thirdparty/smaa, MIT).
     renut_host_shader(${TARGET} smaa_vs vs_6_0)
@@ -347,10 +349,17 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} smaa_blend_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_edge_ref_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_edge_quad_ps ps_6_0)  # sasrt-nx (2026-12-03, sasrt_gpu_smaa_quad_edges)
+    renut_host_shader(${TARGET} smaa_edge_quad_rows_ps ps_6_0)  # pgr3-nx (2026-12-15, pgr3_gpu_smaa_quad_rows)
     renut_host_shader(${TARGET} smaa_edge_quad_verify_ps ps_6_0)  # sasrt-nx (2026-12-03, its diagnostic)
     # banjo-nx (2026-10-21, internal resolution): the 3D image scaled to the display's resolution (render/ui_scale.cpp).
     renut_host_shader(${TARGET} ui_upscale_ps ps_6_0)
     renut_host_shader(${TARGET} ui_upscale_bicubic_ps ps_6_0)
+    # the user (2026-12-18): MAKO Scaler (banjo_renut_upscale_filter 6; github.com/eugeniosegala/MAKO, GPL-3.0-or-later)
+    renut_host_shader(${TARGET} ui_upscale_mako_ps ps_6_0)
+    # (the user, 2026-12-18: its fast form, renut_mako_fast; on deko3d shaders/host/ui_upscale_mako_fast_ps.deko3d.glsl)
+    renut_host_shader(${TARGET} ui_upscale_mako_fast_ps ps_6_0)
+    # (its FP16 sum, renut_mako_fp16: on deko3d shaders/host/ui_upscale_mako_fp16_ps.deko3d.glsl, uam patch 19's TEXS.F16)
+    renut_host_shader(${TARGET} ui_upscale_mako_fp16_ps ps_6_0 ui_upscale_mako_fast_ps.hlsl)
     renut_host_shader(${TARGET} fxaa_upscale_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fxaa_fused)
     renut_host_shader(${TARGET} smaa_upscale_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_smaa_fused)
     # pgr4-nx (2026-12-11): FXAA (render/fxaa.cpp; fxaa.hlsli, two forms) and FSR 1's two passes (render/ui_scale.cpp,
@@ -362,11 +371,12 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} fsr_flat_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fsr_masked)
     renut_host_shader(${TARGET} fxaa_mark_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fxaa_copy 4)
     renut_host_shader(${TARGET} ui_depth_upscale_ps ps_6_0)
-    renut_host_shader(${TARGET} rectangle_list_gs gs_6_0)
-    renut_host_shader(${TARGET} point_sprite_gs gs_6_0)
+    # Port 576: the geometry shaders read renut_interpolators.h (RENUT_INTERPOLATOR_TANGENT1), as XenosRecomp does.
+    renut_host_shader(${TARGET} rectangle_list_gs gs_6_0 ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
+    renut_host_shader(${TARGET} point_sprite_gs gs_6_0 ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
     # ilomilo-nx (2026-11-25, ilomilo_renut_gs_no_clip): the two without the clip distance.
-    renut_host_shader(${TARGET} rectangle_list_noclip_gs gs_6_0 rectangle_list_gs.hlsl)
-    renut_host_shader(${TARGET} point_sprite_noclip_gs gs_6_0 point_sprite_gs.hlsl)
+    renut_host_shader(${TARGET} rectangle_list_noclip_gs gs_6_0 rectangle_list_gs.hlsl ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
+    renut_host_shader(${TARGET} point_sprite_noclip_gs gs_6_0 point_sprite_gs.hlsl ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
     renut_host_shader(${TARGET} stream_convert_cs cs_6_0)
     renut_host_shader(${TARGET} fetch_copy_cs cs_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_fetch_copy_compute)
     renut_host_shader(${TARGET} texel_readback_cs cs_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_texel_readback_compute)

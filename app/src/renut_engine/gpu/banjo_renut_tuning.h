@@ -34,6 +34,8 @@ struct RenderPipeline;
 
 // banjo-nx (2026-10-19): whether the generated code marks the store cards (app/src/cpu/banjo_hot_guest.cpp).
 extern "C" const bool g_banjo_store_cards;
+// Port 655: whether every card mark also zeroes its group (banjo_hot_guest.cpp; renut_card_groups acts only then).
+extern "C" const bool g_banjo_card_groups;
 
 namespace banjo::renut_gpu {
 
@@ -124,8 +126,6 @@ namespace banjo::renut_gpu {
 extern std::atomic<int> g_ab_off;
 // banjo-nx (2026-11-20, render-thread batch #3): g_ab_off as a plain int, written with it at each A/B switch (AbApply, on
 // the render thread): the draw path's checks read this one, which the compiler can keep in a register between them.
-extern int g_ab_off_plain;
-#endif
 // pgr4-nx (2026-12-16): the SDK library natives' groups (cpu/hot/sdk/pgr4_sdk_natives.h), a bit each: set, off. -1: not read yet.
 extern int g_pgr4_sdk_off;
 int Pgr4SdkInit();
@@ -134,7 +134,9 @@ extern uint64_t g_pgr4_fast_off;
 uint64_t Pgr4FastInit();
 // pgr4-nx (2026-12-16): bytes the LZX decoder was asked for so far (the in-run A/B reads the loaders' time per decoded KB)
 extern uint64_t g_pgr4_lzx_bytes;
-// pgr4-nx (2026-12-09, the 20 ms goal; pgr4_draw_switch_table, A/B 544): the draw path's fixed switches (a key read once,
+extern int g_ab_off_plain;
+#endif
+// pgr4-nx (2026-12-09, the 20 ms goal; renut_draw_switch_table, A/B 544): the draw path's fixed switches (a key read once,
 // with the A/B half) as a byte each in one 128-byte table: 0 not asked yet in this half, 1 off, 2 on. Each kept its own
 // function-local static (its value and its guard), ~40 of them over ~11 MB of the data segment: a line apiece that a
 // draw read at every draw, gone from the cache again by the next (the line bench's profile, e74: 6.1 % of the render
@@ -256,16 +258,17 @@ enum DrawSwitchId : uint8_t {
   kDsSampleMask,
   kDsEdramCarry,
   kDsDepthRestore,
-  kDsSpecHeld,  // pgr4_spec_held (A/B 549): its own A/B, kept with the third batch
-  kDsStepMemo,  // pgr4_step_inputs_kept (A/B 551): the same
-  kDsMemoBindGen,  // pgr4_memo_bind_gen (A/B 552): the same
+  kDsSmallKeeps,  // port 647 (renut_draw_small_keeps)
+  kDsSpecHeld,  // renut_spec_held (A/B 549): its own A/B, kept with the third batch
+  kDsStepMemo,  // renut_step_inputs_kept (A/B 551): the same
+  kDsMemoBindGen,  // renut_memo_bind_gen (A/B 552): the same
   kDsFastForceAny,  // banjo_renut_diag_fast_force given (A/B 553)
-  kDsSpecTable,  // pgr4_spec_table (A/B 558)
-  kDsSpecStamp,  // pgr4_spec_stamps (A/B 559)
-  kDsKeySpecByKeep,  // pgr4_key_spec_by_keep (A/B 560)
+  kDsSpecTable,  // renut_spec_table (A/B 558)
+  kDsSpecStamp,  // renut_spec_stamps (A/B 559)
+  kDsKeySpecByKeep,  // renut_key_spec_by_keep (A/B 560)
   kDsHandOverCensus,  // A/B 564: DeviceForDraw's three census switches, one byte (1 | word << 1 | key << 2 | classes << 3)
-  kDsImmediateKeys,  // A/B 564: ImmediatePacketKeysOn (pgr4_immediate_packet_keys and the host packets)
-  kDsMemoMatchFirst,  // pgr4_memo_match_first (A/B 565)
+  kDsImmediateKeys,  // A/B 564: ImmediatePacketKeysOn (renut_immediate_packet_keys and the host packets)
+  kDsMemoMatchFirst,  // renut_memo_match_first (A/B 565)
   // The fourth batch (A/B 548): the latched structs' switches the draw path reads at every draw (Latch()'s, Ult()'s,
   // the GPU round's and the host batch's answers, the back end, queued.cpp's latched flags), each its own line and GOT
   // entry before.
@@ -289,7 +292,7 @@ enum DrawSwitchId : uint8_t {
   // repeat ring's answer, three A/B switches at the render thread's sites -- measured +0.31 % on the line: taken out.)
   // The sixth batch (A/B 555): the draw's last fixed reads: whether any per-draw diagnostic that FastDrawLocked's entry
   // test reads (the resolve trace, the S4 frame capture, the stream dump) is configured, the workload counters' switch
-  // (deadpool_switch_profiler_counters) and pgr4_rr_covered_skip (RrNoteDraw).
+  // (deadpool_switch_profiler_counters) and renut_rr_covered_skip (RrNoteDraw).
   kDsBatch6First,
   kDsFdlDiagAny = kDsBatch6First,
   kDsWorkload,
@@ -311,6 +314,7 @@ enum DrawSwitchId : uint8_t {
   kDsChunkFieldOne,  // pgr4-nx (A/B 573)
   kDsUserClipPlane,  // pgr4-nx (2026-12-09): rr6_user_clip_plane
   kDsClipPlaneSkip,  // pgr4-nx (2026-12-09): deadpool_clip_plane_skip
+  kDsRound3Keeps,  // port 659 (renut_draw_round3_keeps)
   kDsCullBoth,  // pgr4-nx (2026-12-09): the draw-state keys read, and sasrt_gpu_skip_cull_both's
   kDsInertDraws,  // pgr4-nx (2026-12-09): sasrt_gpu_skip_inert_draws' gpu_round answer
   kDsFastPrefetchesLate,  // pgr4-nx (A/B 574)
@@ -323,8 +327,11 @@ enum DrawSwitchId : uint8_t {
   kDsRecordOpsInline,  // pgr4-nx (A/B 588)
   kDsZeroStreamOnce,  // pgr4-nx (A/B 590)
   kDsGiveBatchBig,  // pgr4-nx (A/B 592)
+  kDsPgr3ViewportSkip,  // pgr3-nx (A/B 428)
+  kDsPgr3RingL2,        // pgr3-nx (A/B 430)
+  kDsPgr3DiagNofill,    // pgr3-nx (A/B 432)
   kDsCount,
-  // pgr4_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
+  // renut_draw_switch_table, set once as the render thread starts (LatchTuning); kept by the reset. pgr4-nx (A/B 551):
   // the table's last byte (192 bytes now: 127 entries filled its first two lines).
   kDsTableOn = 191
 };
@@ -362,24 +369,38 @@ template <typename F>
     return v == 2;
   return DrawSwitchFill(id, value());
 }
-// A local switch static of a hot function from the table (A/B 547): NAME = PGR4_DRAW_SWITCH_LOCAL(id, expression).
-#define PGR4_DRAW_SWITCH_LOCAL(id, expr)                                                 [] {                                                                                     if (const uint8_t pgr4_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])                  return pgr4_ds_ == 2;                                                                static const bool pgr4_ds_v_ = (expr);                                                 return ::banjo::renut_gpu::DrawSwitchFill(id, pgr4_ds_v_);                           }()
+// A local switch static of a hot function from the table (A/B 547): NAME = RENUT_DRAW_SWITCH_LOCAL(id, expression).
+#define RENUT_DRAW_SWITCH_LOCAL(id, expr)                                             \
+  [] {                                                                                \
+    if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])          \
+      return renut_ds_ == 2;                                                          \
+    static const bool renut_ds_v_ = (expr);                                           \
+    return ::banjo::renut_gpu::DrawSwitchFill(id, renut_ds_v_);                       \
+  }()
 // A switch function's first line: its answer from the table when this half has one.
-#define PGR4_DRAW_SWITCH_KNOWN(id)                                                     \
-  if (const uint8_t pgr4_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])            \
-  return pgr4_ds_ == 2
+#define RENUT_DRAW_SWITCH_KNOWN(id)                                                     \
+  if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])            \
+  return renut_ds_ == 2
 // pgr4-nx (2026-12-09, the inlining pass; the user: inlining on purpose is allowed): a switch function as two parts:
 // NAME, always inline, the table's answer (a byte load and a compare); NAME##_slow_, cold and out of line, the
 // function's old body (its static, its fill). Whole switch functions grew past GCC's inlining limits in draw.cpp (17
 // of its 96 were calls in e98 that e82 had inlined, EdramCarryOn and KeySpecKeptOn among them at every draw), and the
 // inlined ones carried their static's guard code into FastDrawLocked.
-#define PGR4_SWITCH_HOT(NAME, ID)                                                      \
+#define RENUT_SWITCH_HOT(NAME, ID)                                                      \
   [[gnu::cold, gnu::noinline]] bool NAME##_slow_();                                   \
   [[gnu::always_inline]] inline bool NAME() {                                         \
-    if (const uint8_t pgr4_ds_ = ::banjo::renut_gpu::g_draw_switches.v[ID])           \
-      return pgr4_ds_ == 2;                                                           \
+    if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[ID])           \
+      return renut_ds_ == 2;                                                           \
     return NAME##_slow_();                                                            \
   }
+// Port 659 (the base's hardening of pgr4-nx's third round): one key for its seven exact keeps that came with an in-run
+// A/B but no key: the aliased-colour call only with the depth restore (550), FastForceFields only with a window given
+// (553), the entry test's diagnostics flags only when one is configured (555), the ring run's later lines prefetched
+// (556), the fetch section's spec-line snapshot only when the section runs (561), the vertex shader's texture sampling
+// kept with the fast state (567), the give-back's sizes read before the draw (570). renut_draw_round3_keeps = false:
+// each as before (each still has its own A/B too). The switch table's batches, 564, 566 and 572 change only where an
+// answer is kept (the same answers), as the table of port 654 does: no key.
+RENUT_SWITCH_HOT(DrawRound3KeepsOn, kDsRound3Keeps)
 [[gnu::cold, gnu::noinline]] void LatchTuning();
 // banjo-nx (2026-10-19, render-thread proposal 11): always inline (it was emitted out of line and called 7 times a draw).
 // banjo-nx (2026-10-27, render thread night): a plain load of the flag, not a load-acquire: an LDAR at each of the
@@ -397,8 +418,11 @@ template <typename F>
 std::filesystem::path NextToExecutable(const std::string &path);
 
 // Starts 'fn' on a thread that is never joined: a std::thread elsewhere, a pthread with 'stack_bytes' of stack on the
-// Switch (std::thread::detach throws there, and std::thread cannot choose its stack).
-void StartLongLivedThread(void (*fn)(), size_t stack_bytes);
+// Switch (std::thread::detach throws there, and std::thread cannot choose its stack). Port 680 (prototype-nx,
+// renut_thread_start_fallback): false when no thread could be made on the Switch (logged, never a throw); a caller whose
+// thread is a helper (`optional`, which no caller passes yet) goes on without it; any other caller gets the old
+// std::thread fallback after the retries and the libnx attempt, so a missing essential thread never goes unnoticed.
+bool StartLongLivedThread(void (*fn)(), size_t stack_bytes, bool optional = false);
 
 // Port 431 (Theft4-NX; renut_name_host_threads): names the calling host thread for the CPU profiler and the named
 // thread tables (switch_thread_priorities, _cores), after its own priority and core; nothing off the Switch or with the
@@ -623,6 +647,7 @@ bool Deko3DGpuRegionOn();  // banjo-nx (2026-10-28, h10): banjo_deko3d_gpu_regio
 // banjo_deko3d_barrier_merge / _lean (2026-10-19, GPU): fewer pipeline drains and texture cache invalidations.
 bool Deko3DBarrierMergeOn();
 bool Deko3DBarrierLeanOn();
+bool DepthWriteAfterReadIdleOn();  // port 587 (ds2-nx 4a53af4): ds2_depth_write_after_read_idle
 bool Deko3DVtxDedupeOn();  // banjo-nx (2026-10-26)
 bool Deko3DTextureSkipOn();  // banjo-nx (2026-10-27)
 bool Deko3DProvisionalCountOn();  // banjo-nx (2026-10-28): banjo_deko3d_provisional_count
@@ -675,6 +700,12 @@ int32_t BenchFxaaCopy();
 int32_t BenchFsrMasked();
 // FSR 1's sharpening (banjo_renut_upscale_filter 2): renut_fsr_sharpness's stops as RCAS's linear factor.
 float FsrSharpnessLinear();
+// The user (2026-12-18): MAKO Scaler's sharpness (banjo_renut_upscale_filter 6), 0 to 1.
+float MakoSharpness();
+// The user (2026-12-18): MAKO's fast form (renut_mako_fast) and its flat threshold (renut_mako_flat; 0 none).
+bool MakoFastOn();
+bool MakoFp16On();  // renut_mako_fp16 (the deko3d back end's packed-half sum)
+float MakoFlat();
 // pgr4-nx (2026-12-11): renut_fsr_flat (EASU's and RCAS's flat test), renut_fxaa_threshold / _min (FXAA's edge test).
 float FsrFlat();
 // pgr4-nx (2026-12-11): renut_fsr_masked (or renut_diag_bench_cycle "fm:N"): FSR 1 in three passes, its mask.
@@ -692,6 +723,10 @@ bool ConsoleModeDocked();  // that latched mode (asked directly before the first
 int SmaaQuality();
 double SmaaThreshold();
 std::string SmaaAfterPsList();
+// The user (2026-12-18, Katamari): banjo_renut_composite_after_ps's pairs and banjo_renut_ui_follow_ps's list.
+std::string CompositeAfterPsList();
+std::string UiFollowPsList();
+int32_t CompositeMinWidth();  // port 821: banjo_renut_composite_min_width
 std::string SmaaAlsoAfterPsList();  // ssasr-nx (2026-12-01): banjo_renut_smaa_also_after_ps
 int32_t SmaaCompareSeconds();  // banjo_renut_diag_smaa_compare_s
 void CountSkinOnce(uint32_t kind);
@@ -735,6 +770,8 @@ void CountChainReuseN(const uint64_t counts[5][2]);
 // uam's banjo flags (banjo_deko3d_uam_prmt, banjo_deko3d_uam_gvn, banjo_deko3d_uam_uniform_branches,
 // banjo_deko3d_uam_wide_rows); 1471 by default.
 unsigned Deko3DUamFlags();
+// Port 794: uam's second word of switches (1: dFdy as Mesa had it, renut_deko3d_uam_dfdy_exact = false); 0 by default.
+unsigned Deko3DUamFlags2();
 // banjo_background_compile_core / banjo_deko3d_compile_priority (2026-10-18): the uam thread's core and priority.
 int Deko3DCompileCore();
 // sasrt-nx (2026-11-22, sasrt_compile_threads_core -1): what places the uam thread (every core of the process), or null

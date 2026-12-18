@@ -24,6 +24,8 @@ It contains code from these projects and libraries, under their own licenses (fu
   rr6-nx, sasrt-nx and culdcept-nx, by ChanseyIsTheBest (the LZ4 / ZXC
     game files, the Opus sounds, the H.265 movies, the DLC read in
     place; through the ultimate base) ................................... GPL-3.0
+  MAKO Scaler, by Eugenio Segala and contributors (the MAKO upscale
+    filter's shader) ................................................... GPL-3.0-or-later
   plume, by renderbag and contributors ................................. MIT
   deko3d, by fincs (devkitPro) ......................................... zlib License
   uam, by fincs, with SwitchWakerHD's patches .......................... zlib License, MPL-2.0 (the patches)
@@ -66,7 +68,7 @@ installer and by the console) are made from your own copy of the game. They are 
 must not be shared.
 
 ====================================================================================================================
-GNU General Public License, version 3 (pgr4-nx, katamari-nx, futari-nx, sa2-nx, masseffect-nx, nfsmw-nx, NFSMW Recompiled, banjo-nx)
+GNU General Public License, version 3 (pgr4-nx, katamari-nx, futari-nx, sa2-nx, masseffect-nx, nfsmw-nx, NFSMW Recompiled, banjo-nx, MAKO Scaler)
 ====================================================================================================================
 
                     GNU GENERAL PUBLIC LICENSE

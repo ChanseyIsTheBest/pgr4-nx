@@ -13,11 +13,13 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <cstdio>
+#include <functional>  // port 631
 #include <string>
+#include <utility>  // port 631: std::move
 #include <vector>
 
 #include <rex/dbg.h>
@@ -46,6 +48,16 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
 #endif
 
 REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
+// Port 552 (vivapinata-nx's 714c2232, 2026-12-04; the user there: "there's no multiplayer ... just make it so that all
+// control inputs activate the same profile"): every controller feeds guest user 0 (SharedAssignment,
+// rex/input/device_assignment.h MakeDeviceAssignment), so whichever one presses START is player 1 with the profile. By
+// the Switch's numbering the handheld and No1 both want player 1 and the handheld wins, so a Pro Controller (or a test
+// tool's virtual one) came out as player 2: "You do not have an active gamer profile". Off by default (a multiplayer
+// game would lose its players 2-4); a single-player port turns it on in its own toml. Read once, at start.
+REXCVAR_DEFINE_BOOL(input_single_player, false, "Input",
+                    "Every controller is player 1 (guest user 0, the profile): for single-player games. Their buttons "
+                    "and sticks are merged; users 1-3 report no controller. false: one player per controller, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(input_script, "", "Input",
                       "Test automation: button presses for user 0 as 'seconds:button,...' counted from the first input "
                       "poll (buttons A B X Y START BACK UP DOWN LEFT RIGHT LB RB), each held 0.2 s, or as long as "
@@ -61,8 +73,16 @@ REXCVAR_DEFINE_INT32(input_script_sticks, 0, "Input",
                      "input poll, both analog sticks of user 0 wander at random (a new direction every 1.5 s, eased "
                      "between them): the left stick moves the player, the right turns the camera. 0: off")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr3-nx (2026-12-03, the PGO training race: tools/make_pgo_train_toml.py): which axes wander and how far.
+REXCVAR_DEFINE_INT32(input_script_sticks_axes, 15, "Input",
+                     "input_script_sticks: the axes that wander, a bit each (1 left x, 2 left y, 4 right x, 8 right y); "
+                     "the others stay centred. 15: all four, as before (1: steering alone, for a race)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(input_script_sticks_amp, 28000, "Input",
+                     "input_script_sticks: the wander's largest deflection (of 32767). 28000 as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 #if !defined(__SWITCH__)
-// pgr4-nx (2026-12-13, the memory predictor's recordings): a pad driven while the game runs, by another program. The
+// pgr3-nx (2026-12-14, from pgr4-nx, 2026-12-13; the memory predictor's recordings): a pad driven while the game runs, by another program. The
 // recorder runs at a few frames a second, so no script of seconds reaches a place on the track.
 REXCVAR_DEFINE_STRING(input_live_file, "", "Input",
                       "Test automation with input_script (PC): a text file read every 20 ms, 'BUTTONS LX LY RX RY LT RT' "
@@ -555,16 +575,20 @@ void ScriptedSticks(X_INPUT_GAMEPAD& pad) {
   const uint64_t k = uint64_t(t / 1.5);
   const double f = t / 1.5 - double(k);
   const double ease = f * f * (3.0 - 2.0 * f);
+  // pgr3-nx (2026-12-03): input_script_sticks_axes / _amp (the defaults: all four axes, +-28000, as before).
+  static const uint32_t mask = uint32_t(REXCVAR_GET(input_script_sticks_axes)) & 15u;
+  static const int64_t amp = std::clamp<int64_t>(REXCVAR_GET(input_script_sticks_amp), 0, 32767);
   auto target = [](uint64_t segment, uint32_t axis) {
     uint64_t h = (segment * 4 + axis + 1) * 0x9E3779B97F4A7C15ull;
     h ^= h >> 31;
     h *= 0xBF58476D1CE4E5B9ull;
     h ^= h >> 27;
-    return double(int64_t(h % 56001) - 28000);
+    return double(int64_t(h % uint64_t(2 * amp + 1)) - amp);
   };
   int16_t axes[4];
   for (uint32_t axis = 0; axis < 4; ++axis)
-    axes[axis] = int16_t(target(k, axis) + (target(k + 1, axis) - target(k, axis)) * ease);
+    axes[axis] = ((mask >> axis) & 1u) ? int16_t(target(k, axis) + (target(k + 1, axis) - target(k, axis)) * ease)
+                                       : int16_t(0);
   pad.thumb_lx = axes[0];
   pad.thumb_ly = axes[1];
   pad.thumb_rx = axes[2];
@@ -709,7 +733,28 @@ bool InputSystem::IsUserConnected(uint32_t user_index) {
   return !ids.empty();
 }
 
+// Port 631 (nier-nx c9c10752, 2026-12-08; LoLrD/nier-nx): an app's filter of the controller state the game reads (nier-nx
+// moves its options into the game's own Options menu and takes the buttons there). Called after every successful
+// GetState with the user index and the state, which it may change. None set (the default): nothing, as before.
+namespace {
+std::function<void(uint32_t, X_INPUT_STATE*)>& StateFilter() {
+  static std::function<void(uint32_t, X_INPUT_STATE*)> filter;
+  return filter;
+}
+}  // namespace
+
+void SetStateFilter(std::function<void(uint32_t user_index, X_INPUT_STATE* state)> filter) {
+  StateFilter() = std::move(filter);
+}
+
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  const X_RESULT result = ReadState(user_index, out_state);
+  if (result == X_ERROR_SUCCESS && out_state && StateFilter())  // port 631
+    StateFilter()(user_index, out_state);
+  return result;
+}
+
+X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
   // banjo-nx (2026-10-19, input latency): the late input delay (first read after a Swap) and the latency probe.
   rex::latency::BeforeInputRead();
@@ -844,10 +889,15 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
 X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
   SCOPE_profile_cpu_f("hid");
-  if ((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) {
+  // kanelynch-nx (2026-12-06): input_script_p2 (_p3, _p4) give key events too, for their user (Kane & Lynch's co-op:
+  // "press START on a 2nd controller" reads key events from any controller).
+  const bool scripted_other = user_index >= 1 && user_index <= 3 && !InputScriptOther(user_index).empty();
+  if (((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) || scripted_other) {
     // input_script: menus read key events; one down / up event per change of the scripted buttons.
-    static uint16_t reported = 0;
-    const uint16_t buttons = ScriptedButtons();
+    static uint16_t reported_by_user[4] = {};
+    uint16_t& reported = reported_by_user[scripted_other ? user_index : 0];
+    if (scripted_other && !ScriptOtherConnected(user_index)) return X_ERROR_DEVICE_NOT_CONNECTED;
+    const uint16_t buttons = scripted_other ? ScriptedButtons(InputScriptOther(user_index)) : ScriptedButtons();
     const uint16_t changed = uint16_t(buttons ^ reported);
     if (!changed) return X_ERROR_EMPTY;
     static const std::pair<uint16_t, uint16_t> kKeys[] = {
@@ -861,7 +911,7 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
         std::memset(out_keystroke, 0, sizeof(*out_keystroke));
         out_keystroke->virtual_key = virtual_key;
         out_keystroke->flags = (buttons & bit) ? 0x0001 : 0x0002;  // XINPUT_KEYSTROKE_KEYDOWN / KEYUP
-        out_keystroke->user_index = 0;
+        out_keystroke->user_index = static_cast<uint8_t>(scripted_other ? user_index : 0);
       }
       return X_ERROR_SUCCESS;
     }
@@ -934,7 +984,12 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
   // NOP driver (primary in tool mode, fallback otherwise)
   uint8_t nop_index = tool_mode ? 0 : 1;
   input->AddDriver(std::make_unique<nop::NopInputDriver>(nullptr, nop_index));
-  input->SetDeviceAssignment(std::make_unique<SlotAssignment>());
+  // Port 552: input_single_player picks the policy (MakeDeviceAssignment, the one place).
+  const bool single_player = REXCVAR_GET(input_single_player);
+  if (single_player) {
+    REXLOG_INFO("[input] input_single_player: every controller is player 1 (guest user 0); users 1-3 report none");
+  }
+  input->SetDeviceAssignment(MakeDeviceAssignment(single_player));
   return input;
 }
 

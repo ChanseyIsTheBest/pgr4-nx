@@ -70,7 +70,7 @@ inline bool RefusedRecently(uint64_t refused_frame, uint64_t frame, uint64_t win
   return refused_frame != UINT64_MAX && frame >= refused_frame && frame - refused_frame < window;
 }
 
-// pgr4-nx (2026-12-07, pgr4_whole_written_backoff): the frames a whole stream found written at 'streak' checks in a row
+// pgr4-nx (2026-12-07, renut_whole_written_backoff): the frames a whole stream found written at 'streak' checks in a row
 // (on different frames) waits before its pages are read again: none below 'min_streak'; then 'first', doubling at each
 // further refusal, at most 'max'. 0: no wait (or 'first' or 'max' 0).
 inline uint64_t WrittenBackoffFrames(uint32_t streak, uint32_t min_streak, uint64_t first, uint64_t max) {

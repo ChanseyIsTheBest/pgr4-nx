@@ -256,3 +256,13 @@ renut_edram_stencil = false
 banjo_renut_deferred_chain = true
 # The player's toml counts no calls (it feeds only the 10 s report's libnx line).
 switch_perf_count_calls = false
+# pgr4-nx 1.0.1 (2026-12-18, the base at 5adb06d02: Renut's renderer and the SDK are the base's now): what PGR4 had where
+# the base's default differs. PGR4 writes device chunk +0x2F80 unmarked from its first frame (pgr4-nx's marks learning
+# pre-learnt it; the base names such chunks in ssasr_renut_host50_always_compare); the immediate packets' keys; the
+# triangles past a vertex buffer's end left out as the 360 does (off in the base since port 600, for its cost); the
+# prefetch rules' self-test off (Ryujinx ends the program at its bad read; 1.0.0 ran it only on request).
+renut_marks_learn = true
+ssasr_renut_host50_always_compare = "0x2F80"
+renut_immediate_packet_keys = true
+ssasr_oob_triangles = true
+renut_prefetch_selftest = false

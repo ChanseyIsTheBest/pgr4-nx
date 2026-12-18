@@ -30,8 +30,8 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NO_HALVES = True  # ssasr-nx (2026-11-30): --no-census-halves; port 461: the base's default (--census-halves adds them)
 BATCH_OFF = False  # ssasr-nx (2026-12-01): --census-batch-off
-UAM = os.path.join(ROOT, 'out', 'deko3d_tools', 'uam-build', 'uam.exe')
-TAG = b'uam110-sw8-bnx6\0'  # banjo_renut_deko3d.cpp kCacheTag (16 bytes with its terminator) (bnx5: port 521, uam patch 9; bnx6: port 535, uam patch 10)
+UAM = os.path.join(ROOT, 'out', 'deko3d_tools', 'uam-build', 'uam' + ('.exe' if os.name == 'nt' else ''))  # port 637
+TAG = b'uam110-sw8-bnx7\0'  # banjo_renut_deko3d.cpp kCacheTag (16 bytes with its terminator) (bnx5: port 521, uam patch 9; bnx6: port 535, uam patch 10; bnx7: port 612, uam patch 14)
 DEFINE_RE = re.compile(r'#define SPIRV_CROSS_CONSTANT_ID_(\d+) (\S+)')
 
 
@@ -416,6 +416,97 @@ def generic_of(tail, ps, reserved, no_clip, sw7, kept7=None):
     if no_clip:
         g[929] = 0
     return g
+
+
+# pgr3-nx (2026-12-15, pgr3_gpu_raw_vertex_inputs): the raw vertex inputs' constants (1430 + location, 1470 + n) come from the vertex layout,
+# not from the pipeline's key: render/pipeline.cpp AddRawVertexInputs, here from a list record's layout. A list recorded by a build from before
+# the packed vertex elements has other layouts, so only the lists named with --raw-inputs are asked, and what they say of a vertex shader goes to
+# every pipeline that has it (a shader is drawn with one or two layouts).
+RAW_FORMATS = {'R32_FLOAT': (1, 1), 'R32G32_FLOAT': (2, 2), 'R32G32B32_FLOAT': (3, 3), 'R32G32B32A32_FLOAT': (4, 4), 'R16G16_FLOAT': (5, 1),
+               'R16G16_UNORM': (6, 1), 'R16G16_SNORM': (7, 1), 'R16G16_SSCALED': (8, 1), 'R16G16_USCALED': (9, 1), 'R16G16B16A16_FLOAT': (10, 2),
+               'R16G16B16A16_UNORM': (11, 2), 'R16G16B16A16_SNORM': (12, 2), 'R16G16B16A16_SSCALED': (13, 2), 'R16G16B16A16_USCALED': (14, 2),
+               'R8G8B8A8_UNORM': (15, 1), 'R8G8B8A8_SNORM': (16, 1), 'R8G8B8A8_SSCALED': (17, 1), 'R8G8B8A8_USCALED': (18, 1), 'B8G8R8A8_UNORM': (19, 1),
+               'R10G10B10A2_UNORM_VERTEX': (20, 1), 'R10G10B10A2_SNORM_VERTEX': (21, 1)}
+RAW_STREAMS = 16
+
+
+def render_formats():
+    """plume's RenderFormat: number -> name"""
+    text = open(os.path.join(ROOT, 'app', 'thirdparty', 'plume', 'plume_render_interface_types.h'), encoding='utf-8').read()
+    body = re.search(r'enum class RenderFormat \{(.*?)\};', text, re.S).group(1)
+    body = re.sub(r'//[^\n]*', '', body)
+    return dict(enumerate(n.strip() for n in body.split(',') if n.strip()))
+
+
+def raw_constants(locations, strides, elements, names):
+    """AddRawVertexInputs: {constant: value}, empty where the elements stay as they are. elements: (location, format, slot, offset)"""
+    found, parts = [], [0] * RAW_STREAMS
+    for location, fmt, slot, offset in elements:
+        if slot >= RAW_STREAMS or location >= 32 or len(found) >= 32 or location not in locations:
+            continue
+        number, words = RAW_FORMATS.get(names.get(fmt), (0, 0))
+        word = offset // 4
+        if not number or offset & 3 or (word + words) * 4 > strides[slot] or word + words > 32:
+            return {}
+        for w in range(word, word + words):
+            parts[slot] |= 1 << (w // 4)
+        found.append((location, number, slot, word))
+    raw, first = 0, []
+    for p in parts:
+        first.append(raw)
+        raw += bin(p).count('1')
+    if raw >= len(found) or raw > 8 or len(locations) + raw > 32:
+        return {}
+    out = {}
+    for location, number, slot, word in found:
+        attribute = first[slot] + bin(parts[slot] & ((1 << (word // 4)) - 1)).count('1')
+        out[1430 + location] = 0x80000000 | number | (attribute * 4 + (word & 3)) << 8
+    n = 0
+    for slot, p in enumerate(parts):
+        for part in range(32):
+            if p >> part & 1:
+                out[1470 + n] = 0x80000000 | min(4, strides[slot] // 4 - part * 4) << 16 | slot << 8 | part
+                n += 1
+    return out
+
+
+def read_raw_inputs(path, glsl_dir):
+    """{vertex shader: [its raw constants, one dict a layout]} from a list's records"""
+    data = open(path, 'rb').read()
+    magic, _, key_size, _ = struct.unpack_from('<4sIII', data, 0)
+    if magic != b'RNPL':
+        sys.exit(f'deko3d_variant_cache: {path}: not a pipeline list')
+    names, out, locations, at = render_formats(), {}, {}, 16
+    while at + 4 <= len(data):
+        (size,) = struct.unpack_from('<I', data, at)
+        at += 4
+        end = at + size
+        if end > len(data) or size < key_size + RAW_STREAMS * 5 + 4:
+            break
+        vs = f"{struct.unpack_from('<Q', data, at)[0]:016X}"
+        p = at + key_size
+        strides = []
+        for _ in range(RAW_STREAMS):
+            strides.append(struct.unpack_from('<I', data, p + 1)[0] if data[p] else 0)
+            p += 5
+        (count,) = struct.unpack_from('<I', data, p)
+        p += 4
+        elements = []
+        for _ in range(count):
+            p += 1 + data[p] + 4  # (the name and its index)
+            location, fmt, slot, offset = struct.unpack_from('<4I', data, p)
+            p += 16
+            elements.append((location, fmt, slot, offset))
+        at = end
+        if vs not in locations:
+            f = os.path.join(glsl_dir, f'vs_{vs}.glsl')
+            text = open(f, encoding='utf-8').read() if os.path.exists(f) else ''
+            locations[vs] = {int(n) for n in re.findall(r'const uint g_rv(\d+) = ', text)}
+        if locations[vs]:
+            raw = raw_constants(locations[vs], strides, elements, names)
+            if raw not in out.setdefault(vs, []):
+                out[vs].append(raw)
+    return out
 
 
 def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS, primary_only=False):
@@ -820,6 +911,8 @@ def main():
     # "vs HASH ps HASH id=value ..." with read_list's ids (the flags -1 to -3 too), taken as read_list gives them.
     ap.add_argument('--predicted', action='append', default=[],
                     help='predicted pipelines (tools/deko3d_variant_predict.py), compiled like the lists\' own')
+    ap.add_argument('--raw-inputs', action='append', default=[],
+                    help='pgr3-nx: a pipeline list of a build with pgr3_gpu_raw_vertex_inputs: its layouts give the vertex shaders\' raw input constants')
     ap.add_argument('--predicted-min-score', type=float, default=0.0,
                     help='only the predicted pipelines scored at least this (the size against the coverage)')
     ap.add_argument('--glsl', default=os.path.join(ROOT, 'out', 'deko3d_shaders', 'glsl_opt'))
@@ -986,6 +1079,29 @@ def main():
                 if at + 1 < len(parts) and parts[at + 1].isdigit():
                     spec[FLAG_GS] = int(parts[at + 1])
             pipelines.append(((parts[1], parts[3]), spec))
+    if a.raw_inputs:  # pgr3-nx (2026-12-15): see read_raw_inputs
+        raw = {}
+        for path in a.raw_inputs:
+            for vs, sets in read_raw_inputs(path, a.glsl).items():
+                for s in sets:
+                    if s not in raw.setdefault(vs, []):
+                        raw[vs].append(s)
+        out, unknown = [], set()
+        predicted_old, predicted_at = predicted_at, set()
+        for i, (h, sp) in enumerate(pipelines):
+            if any(1430 <= k < 1480 for k in sp) or h[0] == '0' * 16:
+                sets = [{}]
+            elif h[0] in raw:
+                sets = raw[h[0]]
+            else:
+                sets = [{}]
+                unknown.add(h[0])
+            for s in sets:
+                if i in predicted_old:
+                    predicted_at.add(len(out))
+                out.append((h, {**sp, **s}))
+        print(f'deko3d_variant_cache: --raw-inputs: layouts of {len(raw)} vertex shaders; {len(unknown)} others in these pipelines have none known')
+        pipelines = out
     # pgr3-nx (2026-12-03): --drop, the constants of features the shipped settings now leave off taken out of every
     # pipeline (the lists were recorded with them on; the game asks for the variants without them).
     if a.drop:

@@ -11,6 +11,8 @@
  */
 #pragma once
 
+#include "renut_engine/gpu/render/texture_int_rule.h"  // port 569: TextureIntHost
+
 #include <cstdint>
 #include <memory>
 #include <string>  // blur-nx (2026-11-17): ResolveRemakeReport
@@ -88,6 +90,10 @@ struct HostTexture {
     uint32_t slot = UINT32_MAX;
   };
   std::vector<SwizzleView> swizzle_views;
+  // tekken6-nx (2026-11-25): this 2D texture on all six faces of a cube, for shaders that sample it as a cube
+  // (CubeTwinSlotLocked), and the content it was last copied for.
+  std::unique_ptr<HostTexture> cube_twin;
+  uint64_t cube_twin_content = UINT64_MAX;
 
   // pgr4-nx (2026-12-08, the 16.5 ms goal): what a tiled texture's content check reads and writes at the texture's
   // first use in a frame (RefreshBindingLocked, CheckedHash, ExtentClean, LockedSinceCheck: ~174k a 10 s in PGR4's
@@ -224,6 +230,9 @@ struct TextureBinding {
   // them; the sampler takes it (SamplerSlotLocked).
   RenderScale lod_scale;
   bool hw_srgb = false;  // asura-nx (asura_renut_hw_srgb): the slot is an sRGB view; never true with the key off
+  // Port 569: the bound view's own host format (an integer number format's range, render/texture_int_rule.h); UNKNOWN for
+  // a raw-words view, a depth hand-over and the null texture, which read no integer range.
+  plume::RenderFormat host_format = plume::RenderFormat::UNKNOWN;
 };
 
 // Flags on a stacked texture's 3D descriptor index (RENUT_STACKED_TEXTURE,
@@ -298,7 +307,7 @@ inline u32 TextureEpochBucket(u32 key) { return (key * 0x9E3779B1u) >> 20; }
 // banjo-nx (2026-10-27, Phase A: texture objects): raised with every bucket either count raises, so an answer whose
 // epoch was checked at this generation still holds without reading the buckets (render/draw.cpp TextureObject).
 extern uint64_t g_texture_bind_gen;
-// pgr4-nx (2026-12-08, pgr4_steady_census): how the last RefreshBindingLocked answered (render/draw.cpp's census):
+// pgr4-nx (2026-12-08, renut_steady_census): how the last RefreshBindingLocked answered (render/draw.cpp's census):
 // 0 at once (a resolve's alias, GPU-written, checked this frame) or not at all, 1 linear (RefreshLinearLocked),
 // 2 tiled with clean cards, 3 tiled hashed and the same, 4 tiled hashed and uploaded.
 extern u32 g_refresh_kind;
@@ -330,6 +339,12 @@ extern uint64_t g_layout_epoch;
 // texture uploads (content) or by resolves into the destination already there.
 extern uint64_t g_depth_epoch;
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx = nullptr);
+
+// Port 569 (render/texture_int_rule.h): a host format's number kind (UNORM / SNORM views of 8-, 16- and 4-bit components;
+// Other for the rest), and the stored components (bits 0-3) its view reads data in: all four for a one-component format
+// and, with renut_two_component_swizzle, a two-component one (SwizzleMapping repeats their last), else its own.
+TextureIntHost TextureIntHostOf(plume::RenderFormat format);
+uint32_t TextureDataSources(plume::RenderFormat format);
 
 // banjo-nx (2026-10-19, banjo_deko3d_depth_handover; render/draw.cpp): the slot a depth resolve destination is sampled
 // through while its content is a target's image ('mapping': the fetch swizzle as its own views take it), or UINT32_MAX
@@ -373,10 +388,21 @@ HostTexture *GetDepthSliceScratchLocked(const HostTexture &like);
 
 // Existing host texture for a guest texture VA, or nullptr.
 HostTexture *FindHostTextureLocked(u32 texture_va);
+// Port 618 (f3-nx, f3_resolve_lock_readback, off): the header addresses of textures a resolve has written, for the game
+// thread's lock check without the renderer's lock (d3d/hooks/resource.cpp: a lock of one reads its texels back first).
+// Lock-free; nothing is noted while the key is off.
+bool ResolveLockReadbackOn();
+void NoteResolvedTextureVa(u32 texture_va);
+bool MaybeResolvedTextureVa(u32 texture_va);
+void ForgetResolvedTextureVa(u32 texture_va);
 // vivapinata-nx (2026-11-11): 't''s texels as stored (no swizzle, no red-blue swap), or kInvalidDescriptor.
 uint32_t RawViewSlotLocked(HostTexture &t);
 
 void ReleaseHostTextureLocked(u32 texture_va);
+// tekken6-nx (2026-11-25, Azazel's crystal body): the bindless cube slot of the 2D texture a texture index word names (its
+// image copied to all six faces of a host cube, made at the first call and copied again when the 2D content changes),
+// for a fetch slot a shader samples as a cube (FillTextures). kNullTextureCubeSlot when the word names no 2D texture.
+uint32_t CubeTwinSlotLocked(uint32_t index_word, const TextureFetch &fetch);
 // Port 506 (dmc_upload_ring_reclaim): UploadRing::AddChunk's callback when a chunk could not be made (render/textures.cpp).
 void ReclaimUploadMemoryLocked();
 

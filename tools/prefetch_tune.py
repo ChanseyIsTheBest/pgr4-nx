@@ -13,7 +13,6 @@ Rules are tuned on the first traces and judged on the last one, which the search
       --raw RAW_GENERATED --replay miss_replay.exe --out app/src/cpu/hot/prefetch_ahead.txt [--top 60]
 """
 import argparse
-import glob
 import os
 import re
 import subprocess
@@ -41,7 +40,7 @@ class Replay:
             self.at[key] = subprocess.Popen([self.exe] + list(traces) + ['--serve'] + RELATIVE_FILE + self.model, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         p, out = self.at[key], []
         for k, rules in enumerate(sets):
-            p.stdin.write('set s%d\n' % k + ''.join('%d %s\n' % (r[0], r[1]) for r in rules))
+            p.stdin.write('set s%d\n' % k + ''.join('%d %s\n' % (r[0], r[1]) for r in rules + KEEP))
         p.stdin.write(order + '\n')
         p.stdin.flush()
         while True:
@@ -77,6 +76,7 @@ RELATIVE_FILE = []  # the same for the replay: its argument
 RELATIVE = set()   # the words that are added to a base (tools/prefetch_ahead.py, relative()), by (file, line)
 EARLIER = {}       # what told a waiting site's address beforehand (tools/miss_replay.cpp, "mine"): {site number: [(rule's site, text)]}
 SILENT = set()     # the stores that are loads now (tools/silent_stores.py), by (file, line)
+KEEP = []          # --keep: rules in every set, never searched or dropped (a game's trail loads, another thread's rules)
 
 
 def earlier(rp, rules, waits, path):
@@ -189,6 +189,8 @@ def main():
     ap.add_argument('--silent', default='', help="the game's silent_stores.txt: its stores are loads in the build the rules are for")
     ap.add_argument('--logs', action='store_true', help='try the learned rules (log, logat) too: no gain on the console in Beautiful Katamari, docs/memory-predictor.md')
     ap.add_argument('--start', default='', help='begin with these rules instead of none')
+    ap.add_argument('--keep', default='', help='rules in every set that the search neither changes nor drops (trail loads, '
+                    "another thread's rules); written at the end of --out as they were")
     ap.add_argument('--earlier', type=int, default=0, help='also ask what told the addresses of the N sites that wait the most, anywhere before them')
     ap.add_argument('--least', type=float, default=0.0003, help='the share of all cycles a rule has to save')
     a = ap.parse_args()
@@ -216,14 +218,9 @@ def main():
             if s['pc'] and '?' not in s['pc']:
                 at.setdefault(int(s['pc'], 16), (s['path'], s['line']))
         # pgr4-nx: the words a base is added to (an audio graph's offsets, a table's places), and where the sum is used first
-        words = {}
-        for f in glob.glob(os.path.join(a.raw, '*_recomp.*.cpp')):
-            words.update(prefetch_ahead.relative(open(f, encoding='utf-8').read().split('\n')))
-        words = {x: v for x, v in words.items() if x in at and v[0] in at}
-        RELATIVE.update(at[x] for x in words)
+        words = prefetch_ahead.relative_file(a.raw, {x: number[k] for x, k in at.items()}, os.path.join(tmp, 'rel.txt'))
         if words:
-            with open(os.path.join(tmp, 'rel.txt'), 'w') as f:
-                f.writelines('%d %d %d %d\n' % (number[at[x]], number[at[v[0]]], v[1], v[2]) for x, v in sorted(words.items()))
+            RELATIVE.update(at[x] for x in words)
             RELATIVE_FILE[:] = ['--rel', os.path.join(tmp, 'rel.txt')]
             print('%d words that a base is added to' % len(words))
         if a.silent:
@@ -234,6 +231,12 @@ def main():
             for x, l in prefetch_ahead.load_rules(a.start).items():
                 if x in at:
                     rules += [(number[at[x]], ' '.join([k] + [prefetch_ahead.plain(v) for v in num]), number[at[x]]) for k, num in l]
+        if a.keep:
+            kept = prefetch_ahead.load_rules(a.keep)
+            for x, l in kept.items():
+                if x in at:
+                    KEEP.extend((number[at[x]], ' '.join([k] + [prefetch_ahead.plain(v) for v in num]), None) for k, num in l)
+            print('%d rules kept as they are (--keep), %d of their places not in the trace' % (len(KEEP), sum(x not in at for x in kept)))
         # Threads that hardly wait for the memory (an audio mixer) are half of a trace and nothing to win: left out of the search.
         probe = Replay(a.replay, learn, model, tmp)
         idle = [t for t, v in probe.run([[]])[0][1].items() if v[1] < 0.08 * v[0]]
@@ -244,6 +247,9 @@ def main():
         start, best = (x[0] for x in rp.run([[], rules]))
         why, tried = {}, {}
         print('no rules: %.4g cycles' % start + ('; %d to begin with: %.2f %% of them gone' % (len(rules), 100 * (start - best) / start) if rules else ''))
+        if a.rounds <= 0:  # only judge the rules of --start on the last trace
+            rp.census(rules, a.sites, os.path.join(tmp, 'census.txt'))
+            S = mr.sites(os.path.join(tmp, 'census.txt'), a.gen, a.raw)
         for turn in range(a.rounds):
             path = os.path.join(tmp, 'census.txt')
             rp.census(rules, a.sites, path)
@@ -323,6 +329,9 @@ def main():
             for k in order:
                 x, t, _ = rules[k]
                 f.write('%s %s    # %s: without it %+.2f %% of the cycles\n' % (pc[x]['pc'], t, why.get(x, ''), 100 * (final[2 + k][0] - full[0]) / base[0]))
+            if a.keep:  # as they were given, their comments too
+                f.write('# Kept as given (--keep %s):\n' % os.path.basename(a.keep))
+                f.writelines(l for l in open(a.keep, encoding='utf-8') if re.match(r'[0-9A-Fa-f]{8}\s', l))
         print('%s: %d rules; on a trace the search did not see: %.2f %% of the cycles gone' % (a.out, len(rules), 100 * (base[0] - full[0]) / base[0]))
         print('  lines from the memory, which the other threads pay for: %+.0f %%' % (100 * (full[2] - base[2]) / max(1, base[2])))
         for th in sorted(base[1], key=lambda t: -base[1][t][0]):

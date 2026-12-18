@@ -42,6 +42,19 @@
  */
 REXCVAR_DEFINE_INT32(masseffect_io_window_kb, 256, "Filesystem",
                      "Read-ahead per file, in KB (0 = off). Read-only data only.");
+// Port 620 (FNV-NX's, by way of f3-nx v1.0.2, YottaImoto/F3NX 5c276b60, its host_path_file.cpp): a read-only Bink movie
+// (.bik) reads ahead at least 512 KB (a movie streams a few hundred KB a second in reads of a frame or so). With the
+// read-ahead off (masseffect_io_window_kb = 0) nothing changes. The same bytes; one window of 512 KB while a movie is open.
+REXCVAR_DEFINE_BOOL(fnv_io_bink_read_ahead, true, "Filesystem",
+                    "A read-only Bink movie (.bik) reads ahead at least 512 KB (masseffect_io_window_kb above 0; "
+                    "FNV-NX / f3-nx). false: the window every file has");
+
+// Port 894 (upstream rexglue-sdk 3dcc18b, via ncaa14-nx, 2026-12-07; NCAA's saves are read back by size): a write that
+// grows a file updates the entry's cached size at once (a directory listing and NtQueryInformationFile report it).
+REXCVAR_DEFINE_BOOL(host_file_size_update_on_write, true, "Filesystem",
+                    "A write that grows a host file updates its entry's cached size at once, so a directory "
+                    "enumeration or a size query sees the new size (a stat only when the write passes the cached "
+                    "end). false: the size stays as it was when the entry was made or last updated");
 
 // How many windows can exist at once. A hard cap so that opening many files does not eat the RAM.
 // 128 was an arbitrary number; in a whole measured session there were never more than 10 live windows.
@@ -657,10 +670,18 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
     : File(file_access, entry), file_handle_(std::move(file_handle)) {
   // The window is decided once, at open time. Conditions: there is a handle (it is not a directory),
   // the device is read-only, the file was not opened for writing and the cvar allows it.
-  const int32_t kb = REXCVAR_GET(masseffect_io_window_kb);
+  int32_t kb = REXCVAR_GET(masseffect_io_window_kb);
   const bool wants_write =
       (file_access & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
                       FileAccess::kFileAppendData | FileAccess::kGenericAll)) != 0;
+  // Port 620 (fnv_io_bink_read_ahead): a Bink movie's window at least 512 KB.
+  static const bool bink_read_ahead = REXCVAR_GET(fnv_io_bink_read_ahead);
+  if (bink_read_ahead && kb > 0 && kb < 512 && file_handle_ && entry && entry->is_read_only() && !wants_write) {
+    const auto& name = entry->name();
+    if (name.size() >= 4 && rex::string::compare_case(name.c_str() + name.size() - 4, ".bik") == 0) {
+      kb = 512;
+    }
+  }
   /*
    * The RAM cache, with the same conditions as the window except that it has its own cvar. The id
    * is requested once, at open time, so the path map is not touched on every read.
@@ -968,6 +989,12 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
   window_bytes_ = 0;
 
   if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
+    // Port 894: only a write that passes the cached end asks the disk (the entry's own stat; a rewrite in place costs
+    // nothing); no entry or no byte count, nothing.
+    if (entry_ && out_bytes_written && REXCVAR_GET(host_file_size_update_on_write) &&
+        uint64_t(byte_offset) + uint64_t(*out_bytes_written) > uint64_t(entry_->size())) {
+      entry_->update();
+    }
     return X_STATUS_SUCCESS;
   } else {
     return X_STATUS_END_OF_FILE;

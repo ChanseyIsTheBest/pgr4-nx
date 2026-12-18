@@ -5,6 +5,7 @@ earlier access in another function tells at a fixed distance (--earlier; tools/m
   python tools/tests/prefetch_rel_earlier_test.py      (devkitPro's clang++)"""
 import os
 import random
+import re
 import struct
 import subprocess
 import sys
@@ -77,7 +78,7 @@ def trace(path, seed):
 with tempfile.TemporaryDirectory() as d:
     env = dict(os.environ, PATH=os.path.dirname(CLANG) + ';' + os.environ['PATH'])
     exe = os.path.join(d, 'miss_replay.exe')
-    r = subprocess.run([CLANG, '-std=c++23', '-O2', '-static', '-I' + os.path.join(ROOT, 'app', 'src'), os.path.join(ROOT, 'tools', 'miss_replay.cpp'), '-o', exe],
+    r = subprocess.run([CLANG, '-std=c++23', '-O2', '-static', '-I' + os.path.join(ROOT, 'app', 'src'), '-I' + os.path.join(ROOT, 'sdk', 'include'), os.path.join(ROOT, 'tools', 'miss_replay.cpp'), '-o', exe],
                        capture_output=True, text=True, env=env)
     if r.returncode:
         print(r.stderr[:3000])
@@ -104,5 +105,20 @@ with tempfile.TemporaryDirectory() as d:
     check('without --earlier nothing at the object', 0x82002000 not in plain and 0x82003000 not in plain, plain)
     far = [n for k, n in more.get(0x82002000, []) if k == 'ahead']
     check('--earlier: asked for where the object is first looked at', len(far) == 1 and (far[0][0][0] if isinstance(far[0][0], tuple) else far[0][0]) == 5000, more)
+    # tools/miss_left.py knows the new kind: its rules count, and a word without one is named
+    def left(*more):
+        r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'miss_left.py'), a, '--sites', os.path.join(d, 'sites.txt'), '--gen', os.path.join(d, 'gen'),
+                            '--raw', os.path.join(d, 'raw'), '--replay', exe] + list(more), capture_output=True, text=True)
+        return r.stdout + r.stderr[-600:]
+    open(os.path.join(d, 'one.txt'), 'w').write('82001004 rel 64 0\n')
+    with_it = re.search(r'thread 1: .*with the rules \S+ \(-([\d.]+) %\)', left('--rules', os.path.join(d, 'one.txt')))
+    check('miss_left: a rel rule counts', with_it and float(with_it.group(1)) > 20, with_it and with_it.group(0))
+    check('miss_left: the word is named', '82001004 lwz r10,0(r28) base+word' in left(), left()[-900:])
+    # a file of words the replay cannot use is refused, not read past its tables
+    for wrong in ('0 3 4 0', '2 0 4 0', '2 3 4 32', '2 3 4 -1', '4000000000 3 4 0', '2 4000000000 4 0'):
+        open(os.path.join(d, 'wrong.txt'), 'w').write(wrong + '\n')
+        open(os.path.join(d, 'sets.txt'), 'w').write('set none\n')
+        r = subprocess.run([exe, a, '--sets', os.path.join(d, 'sets.txt'), '--rel', os.path.join(d, 'wrong.txt')], capture_output=True, text=True)
+        check('--rel refuses "%s"' % wrong, r.returncode == 1 and 'not a relative word' in r.stderr, (r.returncode, r.stderr[-200:]))
 print('FAIL: ' + ', '.join(bad) if bad else 'PASS')
 sys.exit(bool(bad))

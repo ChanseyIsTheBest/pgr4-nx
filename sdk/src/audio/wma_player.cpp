@@ -9,6 +9,7 @@
 #include <rex/audio/wma_player.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -204,6 +205,13 @@ inline float Cubic(float a, float b, float c, float d, float t) {
 
 }  // namespace
 
+// pgr3-nx (2026-12-15): the title's own music volume (WmaPlayer::SetTitleScale), every player's.
+static std::atomic<float> g_title_scale{1.0f};
+void WmaPlayer::SetTitleScale(float scale) {
+  if (scale >= 0.0f && scale <= 4.0f)  // (not a number: neither)
+    g_title_scale.store(scale, std::memory_order_relaxed);
+}
+
 WmaPlayer::WmaPlayer(AudioSystem* audio) : audio_(audio), ring_(size_t(kRingFrames) * 2) {}
 
 WmaPlayer::~WmaPlayer() { Shutdown(); }
@@ -311,10 +319,16 @@ void WmaPlayer::OnFrame() {
   for (uint32_t i = frames; i < kChannelSamples; ++i) {
     left[i] = right[i] = 0.0f;
   }
-  const float gain = volume_.load(std::memory_order_relaxed);
+  // pgr3-nx (2026-12-15): the title's scale with the player's volume, and a change of either spread over the frame (a
+  // step in the gain is a click). With no change every sample has the gain as before.
+  const float gain = volume_.load(std::memory_order_relaxed) * g_title_scale.load(std::memory_order_relaxed);
+  const float from = last_gain_ < 0.0f ? gain : last_gain_;
+  const float step = (gain - from) / float(kChannelSamples);
+  last_gain_ = gain;
   auto* out = audio_->memory()->TranslateVirtual<uint32_t*>(frame_va_);
   for (uint32_t i = 0; i < kChannelSamples; ++i) {
-    const float l = left[i] * gain, r = right[i] * gain;
+    const float g = step == 0.0f ? gain : from + step * float(i + 1);
+    const float l = left[i] * g, r = right[i] * g;
     uint32_t lw, rw;
     std::memcpy(&lw, &l, 4);
     std::memcpy(&rw, &r, 4);

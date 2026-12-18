@@ -40,6 +40,7 @@
 
 #if REX_PLATFORM_SWITCH
 #include <pthread.h>
+#include <switch.h>  // port 680 (prototype-nx): StartLongLivedThread's threadCreate fallback
 #include <rex/sys_counters.h>  // deadpool-nx (deadpool_switch_profiler_counters): RexSwitchPerfAdd
 #include "profiler/switch_cpu_profiler.h"  // banjo-nx (2026-10-28): the A/B halves' CPU a frame
 // Port 431 (Theft4-NX's U20): a thread's name (sdk/src/ui/switch_perf.cpp; libnx's handle of the calling thread).
@@ -428,6 +429,33 @@ REXCVAR_DEFINE_INT32(banjo_renut_smaa_quality, 1, "Banjo/Enhancements",
 REXCVAR_DEFINE_DOUBLE(banjo_renut_smaa_threshold, 0.1, "Banjo/Enhancements",
                       "banjo_renut_smaa's luma edge threshold (SMAA's presets: 0.15 low, 0.1 medium and high, 0.05 "
                       "ultra): lower finds more edges (and softens more texture detail)");
+// Port 821 (tekken6-nx, 2026-12-06): Tekken's copy shader also copies into 1024x576 targets earlier in some frames (dialog
+// screens); only a draw into a target at least this wide (guest pixels) is the final composite.
+REXCVAR_DEFINE_INT32(banjo_renut_composite_min_width, 0, "Banjo/Enhancements",
+                     "banjo_renut_smaa_after_ps: a composite draw counts only when its target is at least this many "
+                     "guest pixels wide (0 = any, the default). Tekken 6: 1280, the front target; its copy shader also "
+                     "writes 1024x576 targets in some frames")
+    .range(0, 8192);
+// The user (2026-12-18, "figure out how to hook SMAA, FXAA and upscaling for katamari"): Beautiful Katamari's frame (an emulator
+// draw log): the 3D scene into one target, two blur passes and the depth-of-field composite (464A90A8C7EB2388) into a second,
+// a copy of that (1A1FE07D0DD2A67A) back into the first, the HUD over it, and the same copy shader once more into the second
+// target, which goes to the front buffer. The copy shader is also the 2D menus' final copy: as the composite it counts only
+// after the depth-of-field composite (banjo_renut_composite_after_ps); and the final copy follows the redirect to the display's
+// resolution (banjo_renut_ui_follow_ps), or the frame went back to the internal resolution before the screen.
+REXCVAR_DEFINE_STRING(banjo_renut_composite_after_ps, "", "Banjo/Enhancements",
+                      "banjo_renut_smaa_after_ps: pairs COMPOSITE:EARLIER (16-digit hex pixel shader hashes, comma "
+                      "separated): the composite shader counts only in a frame where a draw by EARLIER came before it "
+                      "(a copy shader that other frames, 2D menus, also use). Empty (the default): every listed "
+                      "composite counts. Katamari: 1A1FE07D0DD2A67A:464A90A8C7EB2388")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(banjo_renut_ui_follow_ps, "", "Banjo/Enhancements",
+                      "Internal resolution: pixel shaders (hex hashes, comma separated) of a final copy. After the "
+                      "frame's composite has been scaled to the display's resolution, a draw by one of these into "
+                      "another target of the composite target's size and format (once a frame) gets a target at the "
+                      "display's resolution too, and the rest of the frame's lookups of that target answer it (the "
+                      "copy to the front buffer's target). The draw must write the whole target. Empty (the default): "
+                      "off. Katamari: 1A1FE07D0DD2A67A")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(banjo_renut_smaa_after_ps, "981A6A58F2ABFA42", "Banjo/Enhancements",
                       "banjo_renut_smaa: pixel shaders (16-digit hex hashes, comma separated) whose draw is the frame's "
                       "final composite; SMAA runs on its target right after it, once a frame. N&B: 981A6A58F2ABFA42, "
@@ -478,15 +506,39 @@ REXCVAR_DEFINE_INT32(banjo_renut_upscale_filter, 0, "Banjo/Enhancements",
                      "Resolution 1 (pgr4-nx 2026-12-11: EASU's edge-adaptive upscale, then RCAS's sharpening, "
                      "renut_fsr_sharpness; render/ui_scale.cpp), 3 = nearest (the nearest texel: the cheapest pass, "
                      "blocky), 4 = the Switch GPU's 2D engine scaling linearly (no shader), 5 = FSR 1 Lite (pgr4-nx "
-                     "2026-12-11: EASU alone, no RCAS: cheaper, a little softer). The game menu's Upscaling row: 3, 0, "
-                     "2 (FSR Full) or 5 (FSR Lite)")
-    .range(0, 5);
+                     "2026-12-11: EASU alone, no RCAS: cheaper, a little softer), 6 = MAKO Scaler (the user 2026-12-18: "
+                     "MAKO's one-pass sharpened cubic with anti-ringing and bounded sharpening, renut_mako_sharpness; "
+                     "shaders/host/ui_upscale_mako_ps.hlsl). The game menu's Upscaling row: 3, 0, 2 (FSR Full), 5 "
+                     "(FSR Lite) or 6 (MAKO)")
+    .range(0, 6);
 // pgr4-nx (2026-12-11, the user: "could we also add FSR1 as an upscaling option ... also optimise as much as possible"):
 // RCAS's sharpness in stops (AMD's scale: 0 the sharpest, each stop halves it), with banjo_renut_upscale_filter 2.
 // pgr4-nx (2026-12-11, the user: FXAA at 40-45 % of SMAA's cost, FSR 1 at 40-45 % of its first form's): the thresholds
 // that decide which pixels take the full filter. FSR: a pixel whose taps' green spans less than renut_fsr_flat takes
 // the bilinear sample (EASU) or stays as it is (RCAS). FXAA: an edge needs a contrast of renut_fxaa_threshold against
 // its brightest luma, and at least renut_fxaa_threshold_min.
+// The user (2026-12-18, "can we add mako spatial upscaling as an option to the base ... we don't need it's smaa"): MAKO Scaler's
+// sharpening (github.com/eugeniosegala/MAKO, GPL-3.0-or-later), with banjo_renut_upscale_filter 6.
+REXCVAR_DEFINE_DOUBLE(renut_mako_sharpness, 0.8, "Renut",
+                      "MAKO Scaler (banjo_renut_upscale_filter 6): its sharpening, 0 (none: the clamped cubic with "
+                      "anti-ringing alone) to 1; MAKO's own default 0.8")
+    .range(0.0, 1.0);
+// The user (2026-12-18, "I want it to be as cheap as FSR 1 full at minimum ... do all 4 on by default"): MAKO's fast form and
+// its flat test.
+REXCVAR_DEFINE_BOOL(renut_mako_fast, true, "Renut",
+                    "MAKO Scaler (banjo_renut_upscale_filter 6), its fast form: the middle of its nine taps from the four "
+                    "texels it loads anyway, and on the deko3d back end its source a bound texture (uam's short loads: "
+                    "304 instructions and 53 registers against 316 and 72); the same filter. false: the plain port "
+                    "(shaders/host/ui_upscale_mako_ps.hlsl)");
+REXCVAR_DEFINE_BOOL(renut_mako_fp16, true, "Renut",
+                    "MAKO Scaler's fast form on the deko3d back end: its eight samples summed in packed halves (TEXS.F16, uam "
+                    "patch 19): 292 instructions and 48 registers against 304 and 53; the sum to about 1/2048 of its size. "
+                    "false: the FP32 fast form. No effect on the PC back ends");
+REXCVAR_DEFINE_DOUBLE(renut_mako_flat, 1.0 / 32.0, "Renut",
+                      "MAKO Scaler's fast form: where the 2x2 texels around a pixel span less than this in R, G and B, "
+                      "their bilinear sample (as FSR 1's renut_fsr_flat; NOT exact: MAKO's result there differs from it by "
+                      "less than twice this); 0: every pixel filtered")
+    .range(0.0, 0.25);
 REXCVAR_DEFINE_DOUBLE(renut_fsr_flat, 1.0 / 32.0, "Renut",
                       "FSR 1 (banjo_renut_upscale_filter 2): a pixel whose neighbourhood's green spans less than this "
                       "takes the bilinear sample in EASU and no sharpening in RCAS (cheaper, the same picture where "
@@ -521,7 +573,8 @@ REXCVAR_DEFINE_BOOL(renut_fsr_masked, false, "Renut",
 // renut_diag_bench_cycle_reports GPU profile reports (renut_gpu_profile on), then the next, round. Each report's line
 // names its phase ("[cycle aa:smaa]"); the first of a phase mixes the two (frames in flight): the reader skips it.
 REXCVAR_DEFINE_STRING(renut_diag_bench_cycle, "", "Renut/Diagnostics",
-                      "Diagnostics: settings in turn at the GPU profile's reports (aa:off|smaa|fxaa, up:N, msaa:N, fu:N, su:N, fc:N, fm:N, "
+                      "Diagnostics: settings in turn at the GPU profile's reports (aa:off|smaa|fxaa, up:N, msaa:N, fu:N, su:N, fc:N, fm:N, mf:N "
+                      "(MAKO: 0 plain, 1 fast, 2 fast without the flat test, 3 FP16), "
                       "separated by commas); empty off")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(renut_diag_bench_cycle_reports, 4, "Renut/Diagnostics",
@@ -789,6 +842,13 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_vtx_dedupe, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-26, Unleashed-style step 2): a vertex buffer slot bound again with the "
                     "range it holds in the command list is not sent again (every draw bound each of its streams and the "
                     "zero stream). Same bindings. Read at start");
+// Port 587 (ds2-nx 4a53af4, its 2026-11-22 fix; exact: a missing wait): see TransitionSurfaceLocked (render/surfaces.cpp).
+REXCVAR_DEFINE_BOOL(ds2_depth_write_after_read_idle, true, "DS2/Renderer",
+                    "Port 587 (ds2-nx 4a53af4, exact): deko3d renderer: a depth target that is written (cleared, drawn) "
+                    "after a depth resolve or a draw read it from a read layout waits for the GPU's primitives first, "
+                    "not for the fragments only; without it the clear overtook the read and rows of a shadow atlas came "
+                    "out cleared (ds2-nx: a wall torch's light flickering). +0.07 ms GPU there. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_barrier_lean, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-19, GPU): a transition into a layout that is only written next keeps "
                     "the texture cache (only a read after a write needs it invalidated, and that read's transition "
@@ -1113,7 +1173,27 @@ REXCVAR_DEFINE_BOOL(banjo_renut_precise_barriers, true, "Banjo/Enhancements",
                     "declared accesses instead of MEMORY_READ | MEMORY_WRITE on both sides, which NVK turns into "
                     "cache flushes and invalidations at every barrier. Same ordering for every access that exists");
 
+// Port 659: see banjo_renut_tuning.h's DrawRound3KeepsOn.
+REXCVAR_DEFINE_BOOL(renut_draw_round3_keeps, true, "Renut",
+                    "Renut's renderer: seven small keeps of pgr4-nx's third render-thread round (the aliased-colour "
+                    "call only with the depth restore, the fast-force and diagnostics tests only when configured, the "
+                    "ring run's lines prefetched, the fetch section's spec lines only when it runs, the vertex shader's "
+                    "texture sampling kept, the give-back's sizes read early). Exact. false: each as before; in-run "
+                    "A/B 550, 553, 555, 556, 561, 567 and 570 each")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 798 (2026-12-15): the prefetch rule group the in-run A/B has off this half (targets 630 to 639: groups 1 to 10 of
+// app/src/cpu/hot/prefetch_ab.txt), read by the rules of a RENUT_PREFETCH_AB build (tools/prefetch_ahead.py). 0: none.
+extern "C" {
+int rex_pf_ab_off_ = 0;
+}
+
 namespace banjo::renut_gpu {
+
+bool DrawRound3KeepsOn_slow_() {  // port 659
+  static const bool on = REXCVAR_GET(renut_draw_round3_keeps);
+  return DrawSwitchFill(kDsRound3Keeps, on);
+}
 
 // banjo_renut_shared_dedupe's counts (render thread), read by the [renut] report (game thread).
 std::atomic<uint64_t> g_shared_reused{0}, g_shared_uploaded{0};
@@ -1187,8 +1267,8 @@ void NotePipelineBuilt() {
 std::atomic<int> g_ab_off{0};
 int g_ab_off_plain = 0;  // banjo-nx (2026-11-20, batch #3): see the header
 #endif
-// pgr4-nx (2026-12-09, pgr4_draw_switch_table, A/B 544): see the header.
-REXCVAR_DEFINE_BOOL(pgr4_draw_switch_table, true, "PGR4/Enhancements",
+// pgr4-nx (2026-12-09, renut_draw_switch_table, A/B 544): see the header.
+REXCVAR_DEFINE_BOOL(renut_draw_switch_table, true, "Renut",
                     "Renut's renderer: the draw path's fixed switches answered from one 128-byte table (a byte each, "
                     "filled at their first call in an A/B half), not each from a static of its own. The same answers. "
                     "In-run A/B 544")
@@ -1198,7 +1278,7 @@ void ResetDrawSwitches() {
   std::memset(g_draw_switches.v, 0, kDsCount);  // (kDsTableOn stays)
 }
 // pgr4-nx (2026-12-16, the user: "write natives for all the library sdk shared code"): the SDK library natives' group switch
-// (cpu/hot/sdk/pgr4_sdk_natives.h, banjo::hand::SdkOn): bit g set = group g off. In-run A/B 620-625 turn one group off in
+// (cpu/hot/sdk/pgr4_sdk_natives.h, banjo::hand::SdkOn): bit g set = group g off. In-run A/B 670-675 turn one group off in
 // their off half. pgr4_sdk_natives_off is the word a run starts with (63: all of them off).
 int g_pgr4_sdk_off = -1;  // -1: not read yet (Pgr4SdkInit at the first native's first call, or the first A/B half)
 int g_pgr4_sdk_off_base = -1;
@@ -1213,7 +1293,7 @@ int Pgr4SdkInit() {
 // cpu/hot/fast/ (banjo::hand::FastOn(bit), PGR4_FAST_ON): bit b set = native b off, and its older native (or, where there
 // was none, the generated code) runs. Bits: 0 XAudio's reverb, 1-7 its router and sources, 8-24 the C runtime, 25-31 the
 // maths functions, 32-55 the system layer (the LZX decompressor, block copies), 56-62 XAudio's glue. The five cvars are the
-// word a run starts with; in-run A/B 626-631 turn a group off in their off half. Bit 63 of the word: not read yet.
+// word a run starts with; in-run A/B 676-681 turn a group off in their off half. Bit 63 of the word: not read yet.
 uint64_t g_pgr4_fast_off = 1ull << 63;
 uint64_t g_pgr4_fast_off_base = 1ull << 63;
 REXCVAR_DEFINE_INT32(pgr4_fast_off_audio, 0, "Banjo/Enhancements",
@@ -1226,7 +1306,7 @@ REXCVAR_DEFINE_INT32(pgr4_fast_off_math, 0, "Banjo/Enhancements",
                      "PGR4: faster maths natives switched off, a bit each (1 fmod, 2 exp, 4 atan, 8 sin, 16 cos, 32 atan2, 64 log)");
 REXCVAR_DEFINE_INT32(pgr4_fast_off_glue, 0, "Banjo/Enhancements",
                      "PGR4: faster XAudio glue natives switched off, a bit each (7 bits)");
-// A/B 626 the reverb, 627 the router, the sources and the glue, 628 the C runtime, 629 the system layer, 630 all, 631 maths
+// A/B 676 the reverb, 677 the router, the sources and the glue, 678 the C runtime, 679 the system layer, 680 all, 681 maths
 static constexpr uint64_t kPgr4FastGroup[6] = {1ull, 0x7F000000000000FEull, 0x1FFFF00ull, 0xFFFFFF00000000ull,
                                                0x7FFFFFFFFFFFFFFFull, 0xFE000000ull};
 // The bytes the LZX decoder's symbol loops were asked for so far: their wrappers (cpu/hot/sdk/pgr4_sdk_natives.h) add r5 at
@@ -1307,7 +1387,7 @@ struct Stats {
   };
   Half total, halves[2];   // halves[1]: the part on, [0]: off
   int half = 1;            // the half now running (the render thread applies it)
-  bool flip = false;       // pgr4-nx (2026-12-09, pgr4_ab_balance): this pair runs its off half first
+  bool flip = false;       // pgr4-nx (2026-12-09, renut_ab_balance): this pair runs its off half first
   int applied = -1;        // the half the render thread applied last (2026-10-20: target * 2 + half)
   // banjo-nx (2026-10-20, banjo_renut_ab_targets): the list's halves by target, and the place in it.
   // banjo-nx (2026-10-27): 64 (targets 32-40 exist; AbTargets dropped them at 32). 2026-10-28: 128 (target 64, A/B of the
@@ -1395,6 +1475,31 @@ uint64_t StageThreadTicks() {
 const char *AbName(int target) {
   switch (target) {
   case 1: return "banjo_renut_precise_barriers";
+  // pgr3-nx (2026-12-14): its per-draw batch's items on this base.
+  case 413: return "pgr3_fills_off_thread";
+  case 421: return "pgr3_fetch_copies_off_thread";
+  case 428: return "pgr3_viewport_skip";
+  case 430: return "pgr3_ring_prefetch_l2";
+  case 432: return "pgr3_gpu_diag_nofill (off half: no pixels)";
+  case 433: return "pgr3_post_handover";
+  case 450: return "pgr3_gpu_raw_vertex_inputs";
+  case 451: return "pgr3_gpu_view_cull";
+  case 452: return "diagnostic: the scene's depth kept from the frame before (off half; parked only)";
+  case 442: return "diagnostic: vertices and indices from one small buffer (off half)";
+  case 443: return "diagnostic: indices from one small buffer (off half)";
+  case 444: return "diagnostic: vertices from one small buffer (off half)";
+  case 445: return "diagnostic: a trivial vertex shader (off half)";
+  case 446: return "diagnostic: nothing rasterized (off half)";
+  case 448: return "diagnostic: the vertex shader before kept (off half)";
+  case 449: return "diagnostic: every indexed draw twice (off half)";
+  case 447: return "diagnostic: two vertex inputs fetched, the others constants (off half)";
+  case 434: return "diagnostic: no pixel constant updates (off half)";
+  case 435: return "diagnostic: no texture handles (off half)";
+  case 436: return "diagnostic: no vertex / index buffer binds (off half)";
+  case 437: return "diagnostic: shader binds twice (off half)";
+  case 438: return "diagnostic: no indexed draws (off half)";
+  case 439: return "diagnostic: constant updates twice (off half)";
+  case 440: return "diagnostic: no pixel shader binds (off half)";
   case 2: return "render thread pin (banjo_ring_core)";
   case 3: return "banjo_renut_shared_dedupe";
   case 4: return "banjo_renut_push_point_only";
@@ -1538,163 +1643,175 @@ const char *AbName(int target) {
   case 238: return "runs and resolves wake the render thread as draws do (blur_renut_wake_batch_all, #28)";
   case 239: return "eight viewports kept, not one (blur_renut_viewport_memo, #32)";
   case 240: return "the mesh objects' generation raised only by a whole copy's drop (blur_renut_mesh_gen_whole_only, #36)";
-  // pgr4-nx (2026-12-05, the user's 24 h render-thread task): this port's own targets, 460 and up. (They were 300-308
-  // at first, which ssasr-nx's GPU items already use, 300-341: an off half switched those off too.)
-  case 460: return "constants pushed without the compare while it rarely pays (pgr4_push_constants_skip_compare)";
-  case 462: return "captures' pool bytes measured on the game thread, kept on the draw's line (pgr4-nx CapturePool::Measure)";
-  case 463: return "mesh reproofs' copies and cards prefetched (pgr4_mesh_reprove_prefetch)";
-  case 464: return "fetch copies read inside a copy queued this kick (pgr4_fetch_copy_contained)";
-  case 465: return "the index buffer header prefetched as the fast path starts (pgr4_ib_header_prefetch)";
-  case 466: return "the render ring: the next-item test for its prefetch read relaxed, the slot after it prefetched (pgr4-nx)";
-  case 468: return "(removed: the draw trace, measured +3.6 % a draw)";
-  case 469: return "State().mutex kept across published locked draws, 8 at most (pgr4_render_hold_state_lock)";
-  case 470: return "the mesh objects in sets of two entries (pgr4_mesh_objects_2way)";
-  case 471: return "the bound fetches' stream sources from their slot's last source (pgr4_stream_source_memo)";
-  case 472: return "an eager kick's list ended and submitted by the command stage, no drain (pgr4_stage_kick_submit)";
-  case 473: return "SMAA's blend-pass framebuffers kept for four target surfaces (pgr4_smaa_target_framebuffers)";
-  case 474: return "(removed: the texture headers' prefetch, neutral in the race)";
-  case 475: return "(removed: the render-state numbers' recent four, neutral in the race)";
-  case 476: return "(removed: the draw trace's notes and helper on the system core, +1.9 % a draw)";
-  case 477: return "(removed: the render-state words numbered on the game thread at capture, -0.1 %)";
-  case 478: return "host packets for the chain's immediate draws (pgr4_immediate_packet_keys; with banjo_renut_host_packets)";
-  case 479: return "a whole range found written in its interval not read again in it (pgr4_whole_recheck_once)";
-  case 480: return "a whole stream written at every look not read again for its wait (pgr4_whole_written_backoff)";
-  case 481: return "a range marked changing drawn without looking for its entry (pgr4_range_changing_first)";
-  case 482: return "draws of a buffer whose streams wait not tried whole (pgr4_whole_dynamic_buffers)";
-  case 483: return "textures filled again only for a change in a sampled slot's chunks (pgr4_texture_slot_chunks)";
-  case 484: return "the fast draw's targets taken again only when the target words changed (pgr4_fast_target_words)";
-  case 485: return "the chain's changed fields from the changed words, not chunks (pgr4_chain_word_fields)";
-  case 486: return "the pushed float constants modelled by groups, no compares (pgr4_constants_by_group)";
-  case 487: return "a stream whose elements all swap their halves converted in one pass (pgr4_vertex_halves_one_pass)";
-  case 488: return "the present's swap chain image taken on the CPU, the queue's wait at the stage's submit (pgr4_present_cpu_acquire)";
-  case 489: return "the kept key's spec compares only after the spec answers were made again (pgr4_key_spec_kept)";
-  case 491: return "the spec answers of the last 9 states, each in a keep of its own, taken again (pgr4_spec_keeps)";
-  case 492: return "a texture fill's slots with the last fill's inputs kept, the others filled (pgr4_texture_slots_kept)";
-  case 493: return "the page serials read by 16-page groups' newest where older than the proof (pgr4_page_serial_groups)";
-  case 494: return "the texture slot memo with 8,192 entries, 4,096 sets of two (pgr4_texture_memo_8k)";
-  case 495: return "only the fetch spec answers made again when only the bound fetch words moved (pgr4_spec_bound_only)";
-  case 496: return "the texture slot memo as 2,048 sets of four (pgr4_texture_memo_4way)";
-  case 497: return "(retired: pgr4_material_states, slower; docs/render-thread-emulation-plan.md)";
-  case 498: return "the spec answers compared only in the lines written, fetch offsets not counted (pgr4_spec_lines_narrow)";
-  case 499: return "a shader's literal groups made once with its runs (pgr4_literal_groups_kept)";
-  case 500: return "the fetch data section skipped when nothing is fetched by address (pgr4_fetch_none_kept)";
+  // Ports 570-574 (pgr4-nx, 2026-12-05, its render-thread round): 244-254 (pgr4-nx's own numbers 460-473).
+  case 244: return "constants pushed without the compare while it rarely pays (renut_push_constants_skip_compare)";
+  case 245: return "captures' pool bytes measured on the game thread, kept on the draw's line (pgr4-nx CapturePool::Measure)";
+  case 246: return "mesh reproofs' copies and cards prefetched (renut_mesh_reprove_prefetch)";
+  case 247: return "fetch copies read inside a copy queued this kick (renut_fetch_copy_contained)";
+  case 248: return "the index buffer header prefetched as the fast path starts (renut_ib_header_prefetch)";
+  case 249: return "the render ring: the next-item test for its prefetch read relaxed, the slot after it prefetched (pgr4-nx)";
+  case 250: return "State().mutex kept across published locked draws, 8 at most (renut_render_hold_state_lock)";
+  case 251: return "the mesh objects in sets of two entries (renut_mesh_objects_2way)";
+  case 252: return "the bound fetches' stream sources from their slot's last source (renut_stream_source_memo)";
+  case 253: return "an eager kick's list ended and submitted by the command stage, no drain (banjo_deko3d_stage_kick_submit)";
+  case 254: return "SMAA's blend-pass framebuffers kept for four target surfaces (renut_smaa_target_framebuffers)";
+  // Ports 639-656 (pgr4-nx's second render-thread round, 2026-12-09): its own numbers, 478-547, free in the base and
+  // kept (the keys renamed pgr4_* -> renut_*).
+  case 478: return "host packets for the chain's immediate draws (renut_immediate_packet_keys; with banjo_renut_host_packets)";
+  case 479: return "a whole range found written in its interval not read again in it (renut_whole_recheck_once)";
+  case 480: return "a whole stream written at every look not read again for its wait (renut_whole_written_backoff)";
+  case 481: return "a range marked changing drawn without looking for its entry (renut_range_changing_first)";
+  case 482: return "draws of a buffer whose streams wait not tried whole (renut_whole_dynamic_buffers)";
+  case 483: return "textures filled again only for a change in a sampled slot's chunks (renut_texture_slot_chunks)";
+  case 484: return "the fast draw's targets taken again only when the target words changed (renut_fast_target_words)";
+  case 485: return "the chain's changed fields from the changed words, not chunks (renut_chain_word_fields)";
+  case 486: return "the pushed float constants modelled by groups, no compares (renut_constants_by_group)";
+  case 487: return "a stream whose elements all swap their halves converted in one pass (renut_vertex_halves_one_pass)";
+  case 488: return "the present's swap chain image taken on the CPU, the queue's wait at the stage's submit (renut_present_cpu_acquire)";
+  case 489: return "the kept key's spec compares only after the spec answers were made again (renut_key_spec_kept)";
+  case 491: return "the spec answers of the last 9 states, each in a keep of its own, taken again (renut_spec_keeps)";
+  case 492: return "a texture fill's slots with the last fill's inputs kept, the others filled (renut_texture_slots_kept)";
+  case 493: return "the page serials read by 16-page groups' newest where older than the proof (renut_page_serial_groups)";
+  case 494: return "the texture slot memo with 8,192 entries, 4,096 sets of two (renut_texture_memo_8k)";
+  case 495: return "only the fetch spec answers made again when only the bound fetch words moved (renut_spec_bound_only)";
+  case 496: return "the texture slot memo as 2,048 sets of four (renut_texture_memo_4way)";
+  case 497: return "(retired: renut_material_states, slower; docs/render-thread-emulation-plan.md)";
+  case 498: return "the spec answers compared only in the lines written, fetch offsets not counted (renut_spec_lines_narrow)";
+  case 499: return "a shader's literal groups made once with its runs (renut_literal_groups_kept)";
+  case 500: return "the fetch data section skipped when nothing is fetched by address (renut_fetch_none_kept)";
   case 501: return "the texture memo sets prefetched only for slots their last answer does not hold";
   case 502: return "the sample mask recorded only when it changes on the list";
   case 503: return "the texel step words' size test at scale code 0 kept with the slots' sizes";
   case 504: return "the memexport buffer's binding recorded only when it changes on the list";
-  case 505: return "the fetch cache not tried for a range inside a copy queued this kick (pgr4_fetch_pool_skip_contained)";
+  case 505: return "the fetch cache not tried for a range inside a copy queued this kick (renut_fetch_pool_skip_contained)";
   case 506: return "FillTextures' first pass prefetches the memo sets instead of looking the entries up";
-  case 507: return "the mesh objects linked to the next two mesh draws' and fetched ahead (pgr4_mesh_next_prefetch)";
-  case 508: return "FillTextures' first pass prefetches the texture epoch buckets (pgr4_texture_epoch_prefetch)";
-  case 509: return "a draw's rect noted only into tracked resolves not yet whole (pgr4_rr_covered_skip)";
-  case 512: return "the lock ring scanned only for the locks since a texture's last check (pgr4_lock_scan_since)";
-  case 513: return "the texture content checks' order kept, the next one's lines prefetched (pgr4_texture_check_ahead)";
-  case 514: return "the user clip plane kept while its words are (pgr4_clip_plane_kept)";
-  case 515: return "a fetch copy inside a queued one read there before the copies' table (pgr4_fetch_contained_first)";
-  case 516: return "FillTextures' prefetch pass left out after the fast path's own (pgr4_fill_first_pass_skip)";
-  case 517: return "a changed chunk's 16 words compared in vectors (pgr4_chunk_words_neon)";
-  case 518: return "the game thread kept within 512 items of the render thread (pgr4_ring_backlog_cap)";
-  case 519: return "the next draw's whole capture delta prefetched (pgr4_ring_prefetch_whole_delta)";
-  case 520: return "the render thread's capture give-back writes nothing into it (pgr4_capture_give_readonly)";
-  case 521: return "the published upload lines dropped from the caches (pgr4_upload_clean_evict)";
-  case 522: return "fetch ranges over 512 KB not tried in the fetch cache (pgr4_fetch_cache_small_only)";
-  case 523: return "the fetch data section skipped when its inputs are the draw before's (pgr4_fetch_same_kept)";
-  case 524: return "a colour target's EDRAM stencil note by its kept map entry (pgr4_es_last_entry)";
-  case 525: return "a big fetch range read in its family's widest kept copy (pgr4_fetch_pool_family)";
-  case 526: return "a kick's fetch copies made by a helper on the stage's core (pgr4_kick_copies_off_thread)";
-  case 527: return "a base-vertex draw's whole copies bound at their chunk, their place in the base vertex (pgr4_chunk_vertex_streams)";
-  case 528: return "a range draw's stream sources from the slot's last source (pgr4_range_source_memo)";
-  case 529: return "the shaders' tfetch3D mask kept from the draw before (pgr4_fetch3d_mask_kept)";
-  case 530: return "the drawing thread's draws in runs of up to six a ring slot (pgr4_ring_draw_runs)";
-  case 531: return "the ring's draw runs up to twelve draws, not six (pgr4_ring_draw_runs_12)";
-  case 532: return "the store cards checked by their 64-card groups (pgr4_card_groups)";
-  case 533: return "the kept targets' hand-over tests skipped while none is handed (pgr4_kept_targets_unhanded)";
-  case 534: return "mesh objects proven again by their own interval (pgr4_mesh_reprove_by_object)";
-  case 535: return "a float constants push with nothing to push returns at once (pgr4_const_push_empty_exit)";
-  case 536: return "fetch data uploads reused from an earlier one of their interval (pgr4_fetch_upload_memo)";
-  case 537: return "mesh parts' ranges proven this interval not proven again (pgr4_range_proof_memo)";
-  case 538: return "mesh hits bound by their objects' kept spans (pgr4_mesh_bind_words)";
+  case 507: return "the mesh objects linked to the next two mesh draws' and fetched ahead (renut_mesh_next_prefetch)";
+  case 508: return "FillTextures' first pass prefetches the texture epoch buckets (renut_texture_epoch_prefetch)";
+  case 509: return "a draw's rect noted only into tracked resolves not yet whole (renut_rr_covered_skip)";
+  case 512: return "the lock ring scanned only for the locks since a texture's last check (renut_lock_scan_since)";
+  case 513: return "the texture content checks' order kept, the next one's lines prefetched (renut_texture_check_ahead)";
+  case 514: return "the user clip plane kept while its words are (renut_clip_plane_kept)";
+  case 515: return "a fetch copy inside a queued one read there before the copies' table (renut_fetch_contained_first)";
+  case 516: return "FillTextures' prefetch pass left out after the fast path's own (renut_fill_first_pass_skip)";
+  case 517: return "a changed chunk's 16 words compared in vectors (renut_chunk_words_neon)";
+  case 518: return "the game thread kept within 512 items of the render thread (renut_ring_backlog_cap)";
+  case 519: return "the next draw's whole capture delta prefetched (renut_ring_prefetch_whole_delta)";
+  case 520: return "the render thread's capture give-back writes nothing into it (renut_capture_give_readonly)";
+  case 521: return "the published upload lines dropped from the caches (renut_upload_clean_evict)";
+  case 522: return "fetch ranges over 512 KB not tried in the fetch cache (renut_fetch_cache_small_only)";
+  case 523: return "the fetch data section skipped when its inputs are the draw before's (renut_fetch_same_kept)";
+  case 524: return "a colour target's EDRAM stencil note by its kept map entry (renut_es_last_entry)";
+  case 525: return "a big fetch range read in its family's widest kept copy (renut_fetch_pool_family)";
+  case 526: return "a kick's fetch copies made by a helper on the stage's core (renut_kick_copies_off_thread)";
+  case 527: return "a base-vertex draw's whole copies bound at their chunk, their place in the base vertex (renut_chunk_vertex_streams)";
+  case 528: return "a range draw's stream sources from the slot's last source (renut_range_source_memo)";
+  case 529: return "the shaders' tfetch3D mask kept from the draw before (renut_fetch3d_mask_kept)";
+  case 530: return "the drawing thread's draws in runs of up to six a ring slot (renut_ring_draw_runs)";
+  case 531: return "the ring's draw runs up to twelve draws, not six (renut_ring_draw_runs_12)";
+  case 532: return "the store cards checked by their 64-card groups (renut_card_groups)";
+  case 533: return "the kept targets' hand-over tests skipped while none is handed (renut_kept_targets_unhanded)";
+  case 534: return "mesh objects proven again by their own interval (renut_mesh_reprove_by_object)";
+  case 535: return "a float constants push with nothing to push returns at once (renut_const_push_empty_exit)";
+  case 536: return "fetch data uploads reused from an earlier one of their interval (renut_fetch_upload_memo)";
+  case 537: return "mesh parts' ranges proven this interval not proven again (renut_range_proof_memo)";
+  case 538: return "mesh hits bound by their objects' kept spans (renut_mesh_bind_words)";
   case 540: return "the night's small exact skips together (533, 536, 537, 538)";
-  case 541: return "the delta chain resumed after whole copies (pgr4_chain_resume)";
+  case 541: return "the delta chain resumed after whole copies (renut_chain_resume)";
   case 543: return "Begin*Vertices draws as chain deltas (banjo_renut_deferred_chain)";
-  case 544: return "the draw path's switches from one table (pgr4_draw_switch_table)";
+  case 544: return "the draw path's switches from one table (renut_draw_switch_table)";
   case 546: return "the switch table's second batch (59 more switches)";
   case 547: return "the switch table's third batch (the hot functions' local switches)";
+  // Ports 658-662 (pgr4-nx's third render-thread round, 2026-12-09): its own numbers, 548-573, free in the base and
+  // kept (the keys renamed pgr4_* -> renut_*).
   case 548: return "the switch table's fourth batch (latched structs' switches at the hot sites)";
-  case 549: return "the spec keep held from the draw before (pgr4_spec_held)";
+  case 549: return "the spec keep held from the draw before (renut_spec_held)";
   case 550: return "the aliased-colour call only with the depth restore on";
-  case 551: return "the texel step words kept by their inputs (pgr4_step_inputs_kept)";
-  case 552: return "texture memo epochs by the binding generation (pgr4_memo_bind_gen)";
+  case 551: return "the texel step words kept by their inputs (renut_step_inputs_kept)";
+  case 552: return "texture memo epochs by the binding generation (renut_memo_bind_gen)";
   case 553: return "FastForceFields asked only with a window given";
   case 554: return "the switch table's fifth batch (counts, Timed, repeat ring, three A/B switches)";
   case 555: return "the draw's last fixed reads (diagnostics gate, workload, RrNoteDraw, depth-restore order)";
   case 556: return "the ring run's later lines prefetched at its start";
   case 557: return "the capture pool's render-thread switches, the cards census flag";
-  case 558: return "the spec answers kept per state in a table (pgr4_spec_table)";
-  case 559: return "fast pipeline entries' spec part by a stamp (pgr4_spec_stamps)";
-  case 560: return "the kept key's spec test by its keep (pgr4_key_spec_by_keep)";
+  case 558: return "the spec answers kept per state in a table (renut_spec_table)";
+  case 559: return "fast pipeline entries' spec part by a stamp (renut_spec_stamps)";
+  case 560: return "the kept key's spec test by its keep (renut_key_spec_by_keep)";
   case 561: return "the fetch section's spec-line snapshot only when it runs";
   case 562: return "the six epochs by one combined epoch (taken out: +0.42 %)";
   case 563: return "the slots' dims epoch by the combined epoch (taken out with 562)";
+  case 682: return "pgr4 motion blur: the menu's level (pgr4_motion_blur) against High in the off half";
   case 564: return "the hand-over's switches from the table (census struct, packet keys first)";
-  case 565: return "the texture memo's match before its victim (pgr4_memo_match_first)";
+  case 565: return "the texture memo's match before its victim (renut_memo_match_first)";
   case 566: return "FillTextures' slot-skip array by its address (no g_skip_fx)";
   case 567: return "the vertex shader's texture sampling kept with the state";
-  case 568: return "the page serials' 256-page newest read first (pgr4_page_serial_supers)";
-  case 569: return "the texture memo set's second lines prefetched too (pgr4_memo_set_second_lines)";
+  case 568: return "the page serials' 256-page newest read first (renut_page_serial_supers)";
+  case 569: return "the texture memo set's second lines prefetched too (renut_memo_set_second_lines)";
   case 570: return "the give-back's sizes read with the capture's flags before the draw";
-  case 571: return "the GPU profile's targets label marked without binding the targets again (pgr4_profile_mark_kept)";
+  case 571: return "the GPU profile's targets label marked without binding the targets again (renut_profile_mark_kept)";
   case 572: return "the render thread's given-back list on its own cache line";
-  case 573: return "a delta chunk's one field from a 512-byte table (pgr4_chunk_field_one)";
-  case 574: return "the fast path's early prefetches left to FillTextures (pgr4_fast_prefetches_late; 178's off half)";
-  case 575: return "the mesh object's prefetch: the four lines a hit reads (pgr4_mesh_prefetch_hit_lines)";
-  case 576: return "the targets' write counters not prefetched (pgr4_target_writes_prefetch_off)";
+  case 573: return "a delta chunk's one field from a 512-byte table (renut_chunk_field_one)";
+  case 574: return "the fast path's early prefetches left to FillTextures (renut_fast_prefetches_late; 178's off half)";
+  case 575: return "the mesh object's prefetch: the four lines a hit reads (renut_mesh_prefetch_hit_lines)";
+  case 576: return "the targets' write counters not prefetched (renut_target_writes_prefetch_off)";
   case 577: return "the ring run's next-draw prefetches (off half: none)";
   case 578: return "WholeGeometryTry's index buffer header prefetch (off half: none; 465's stays)";
   case 579: return "the literal runs' arrays not prefetched at a shader change";
-  case 580: return "the kept texture slots' headers prefetched at the fast path's start (pgr4_kept_headers_prefetch)";
-  case 581: return "the texture memo as 4,096 sets of four (pgr4_texture_memo_16k)";
-  case 582: return "the mesh objects as 8,192 sets of two (pgr4_mesh_objects_16k)";
-  case 583: return "no chunk fields beside the words' (pgr4_chain_fields_skip)";
-  case 584: return "a ring run's next delta prefetched whole (pgr4_ring_run_delta_lines)";
-  case 585: return "the bound state reset in place (pgr4_reset_bound_in_place)";
-  case 588: return "the draws' and binds' commands emitted inline (pgr4_record_ops_inline)";
+  case 580: return "the kept texture slots' headers prefetched at the fast path's start (renut_kept_headers_prefetch)";
+  case 581: return "the texture memo as 4,096 sets of four (renut_texture_memo_16k)";
+  case 582: return "the mesh objects as 8,192 sets of two (renut_mesh_objects_16k)";
+  case 583: return "no chunk fields beside the words' (renut_chain_fields_skip)";
+  case 584: return "a ring run's next delta prefetched whole (renut_ring_run_delta_lines)";
+  case 585: return "the bound state reset in place (renut_reset_bound_in_place)";
+  case 588: return "the draws' and binds' commands emitted inline (renut_record_ops_inline)";
+  case 670: return "pgr4 sdk natives: the C runtime (strings, ctype, float helpers)";
+  case 671: return "pgr4 sdk natives: maths and pow";
+  case 672: return "pgr4 sdk natives: printf and number parsing";
+  case 673: return "pgr4 sdk natives: XAudio's sample loops and converters";
+  case 674: return "pgr4 sdk natives: XAudio's glue and the C++ runtime beside it";
+  case 675: return "pgr4 sdk natives: the Direct3D-side maths and copies";
+  case 676: return "pgr4 faster natives: XAudio's reverb";
+  case 677: return "pgr4 faster natives: XAudio's router, sources and glue";
+  case 678: return "pgr4 faster natives: the C runtime";
+  case 679: return "pgr4 faster natives: the system layer (LZX decompressor, block copy)";
+  case 680: return "pgr4 faster natives: all of them";
+  case 681: return "pgr4 faster natives: maths (fmod, exp, atan, sin, cos)";
   case 589: return "the upload model's replay fields cleared only after it ran (Bound::upload_replay_set)";
-  case 590: return "the zero stream bound once a command list (pgr4_zero_stream_once)";
-  case 592: return "the render thread's captures given back to the pool 128 at a time (pgr4_capture_give_batch_128)";
-  case 593: return "the deltas from the setters' marks, PGR4's startup chunk compared (pgr4_marks_learn)";
-  case 594: return "a marked delta's buffer not prefetched for writing (pgr4_delta_out_prefetch_off)";
-  case 595: return "SetStreamSource asks for the previous buffer's header first (pgr4_stream_prev_prefetch)";
-  case 596: return "the setters' marked chunks taken without a compare (pgr4_marks_blind_take, #45)";
-  case 597: return "the dirty constant groups copied without a compare (pgr4_groups_uncompared, #5 off)";
-  case 598: return "the next setter's guest header asked for from the last frame's sequence (pgr4_header_prefetch_ahead)";
-  case 599: return "the deko3d stage's stream line ahead of the peek cursor asked for (pgr4_stage_peek_lead)";
-  case 600: return "the next setter's previous resource's header asked for too (pgr4_header_prefetch_old)";
-  case 601: return "the next draw's delta buffer asked for for writing at a draw's end (pgr4_next_delta_prefetch)";
-  case 602: return "the stage's bindTextures asks for the newly bound textures' objects early (pgr4_stage_mark_prefetch)";
-  case 603: return "the stage's peek cursor's second, further line asked for (pgr4_stage_peek_lead_far)";
-  case 604: return "the game thread's captures taken 512 before the free list's end, not from it (pgr4_capture_reuse_older)";
-  case 605: return "the game thread's captures taken 512 before the free list's end, not 128 (pgr4_capture_reuse_older)";
-  case 606: return "the draw's switches from one cache line, set once a frame (pgr4_draw_hot_line)";
-  case 607: return "SetTexture's six fetch words worked out first and written as a group (pgr4_set_texture_batch)";
-  case 608: return "no chain shadow line asked for at each setter write (pgr4_setter_shadow_prefetch_off)";
-  case 609: return "the stack header test with its switches from the draw's line (pgr4_stack_headers_fast)";
-  case 610: return "the setters' switches and globals from one cache line (pgr4_setter_hot_line)";
-  case 611: return "the draw push's switches from one line, the tile twin hook only when armed (pgr4_push_hot_line)";
-  case 612: return "the drawing device's slot and bytes from the setter line in DeviceAt (pgr4_setter_device_cached)";
-  case 620: return "pgr4 sdk natives: the C runtime (strings, ctype, float helpers)";
-  case 621: return "pgr4 sdk natives: maths and pow";
-  case 622: return "pgr4 sdk natives: printf and number parsing";
-  case 623: return "pgr4 sdk natives: XAudio's sample loops and converters";
-  case 624: return "pgr4 sdk natives: XAudio's glue and the C++ runtime beside it";
-  case 625: return "pgr4 sdk natives: the Direct3D-side maths and copies";
-  case 626: return "pgr4 faster natives: XAudio's reverb";
-  case 627: return "pgr4 faster natives: XAudio's router, sources and glue";
-  case 628: return "pgr4 faster natives: the C runtime";
-  case 629: return "pgr4 faster natives: the system layer (LZX decompressor, block copy)";
-  case 630: return "pgr4 faster natives: all of them";
-  case 631: return "pgr4 faster natives: maths (fmod, exp, atan, sin, cos)";
-  case 632: return "pgr4 motion blur: the menu's level (pgr4_motion_blur) against High in the off half";
+  case 590: return "the zero stream bound once a command list (renut_zero_stream_once)";
+  case 592: return "the render thread's captures given back to the pool 128 at a time (renut_capture_give_batch_128)";
+  case 593: return "the deltas from the setters' marks, PGR4's startup chunk compared (renut_marks_learn)";
+  case 594: return "a marked delta's buffer not prefetched for writing (renut_delta_out_prefetch_off)";
+  case 595: return "SetStreamSource asks for the previous buffer's header first (renut_stream_prev_prefetch)";
+  case 596: return "the setters' marked chunks taken without a compare (renut_marks_blind_take, #45)";
+  case 597: return "the dirty constant groups copied without a compare (renut_groups_uncompared, #5 off)";
+  case 598: return "the next setter's guest header asked for from the last frame's sequence (renut_header_prefetch_ahead)";
+  case 599: return "the deko3d stage's stream line ahead of the peek cursor asked for (renut_stage_peek_lead)";
+  case 600: return "the next setter's previous resource's header asked for too (renut_header_prefetch_old)";
+  case 601: return "the next draw's delta buffer asked for for writing at a draw's end (renut_next_delta_prefetch)";
+  case 602: return "the stage's bindTextures asks for the newly bound textures' objects early (renut_stage_mark_prefetch)";
+  case 603: return "the stage's peek cursor's second, further line asked for (renut_stage_peek_lead_far)";
+  case 604: return "the game thread's captures taken 512 before the free list's end, not from it (renut_capture_reuse_older)";
+  case 605: return "the game thread's captures taken 512 before the free list's end, not 128 (renut_capture_reuse_older)";
+  case 606: return "the draw's switches from one cache line, set once a frame (renut_draw_hot_line)";
+  case 607: return "SetTexture's six fetch words worked out first and written as a group (renut_set_texture_batch)";
+  case 608: return "no chain shadow line asked for at each setter write (renut_setter_shadow_prefetch_off)";
+  case 609: return "the stack header test with its switches from the draw's line (renut_stack_headers_fast)";
+  case 610: return "the setters' switches and globals from one cache line (renut_setter_hot_line)";
+  case 611: return "the draw push's switches from one line, the tile twin hook only when armed (renut_push_hot_line)";
+  case 612: return "the drawing device's slot and bytes from the setter line in DeviceAt (renut_setter_device_cached)";
+  case 613: return "the multisampled colour resolves drawn, not the 2D engine's (renut_ms_resolve_draw, port 752)";
+  case 620: return "a resolve's clear held while the next resolves read other strips (renut_resolve_clears_held, port 796)";
+  case 621: return "the held strips joined into one resolve (renut_resolve_joins, port 796)";
+  case 622: return "the held strip clears joined into one clear (renut_resolve_clear_joins, port 797)";
+  // LSFG GPU round (2026-12-17; backend/lsfg_present.cpp, whose "[lsfg A/B]" lines carry LSFG's own GPU time).
+  case 640: return "LSFG's dispatches in waves (renut_lsfg_waves)";
+  case 641: return "LSFG's last pass straight into the display image (renut_lsfg_direct_out)";
+  case 642: return "LSFG's real frame shown from the history image (renut_lsfg_real_from_history)";
+  case 649: return "LSFG's generated frame scaled by the present thread's blit (renut_lsfg_scale_at_present)";
+  case 650: return "LSFG's picture drawn straight into the history image (renut_lsfg_draw_into_history)";
+  case 652: return "LSFG's picture drawn into a kept target the real frame is shown from (renut_lsfg_draw_into_slot)";
+  case 653: return "LSFG's same-format copies through the 2D engine's blit (renut_lsfg_blit_copies)";
+  case 630: case 631: case 632: case 633: case 634: case 635: case 636: case 637: case 638: case 639:
+    return "a group of the prefetch rules (app/src/cpu/hot/prefetch_ab.txt, a RENUT_PREFETCH_AB build; port 798)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1741,13 +1858,13 @@ const std::vector<int> &AbTargets() {
   return list;
 }
 // The target the A/B switches now (requires g_stats.mutex).
-REXCVAR_DEFINE_BOOL(pgr4_ab_balance, true, "PGR4/Diagnostics",
+REXCVAR_DEFINE_BOOL(renut_ab_balance, true, "Renut/Diagnostics",
                     "The in-run A/B: every other pair runs its off half first, and the targets' order turns by one "
                     "each round, so no place in the cycle favours a target or a half. false: on then off, the same "
                     "order every round, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool AbBalanceOn() {
-  static const bool on = REXCVAR_GET(pgr4_ab_balance);
+  static const bool on = REXCVAR_GET(renut_ab_balance);
   return on;
 }
 int AbTargetLocked() {
@@ -1757,7 +1874,7 @@ int AbTargetLocked() {
   const size_t n = list.size();
   return list[(g_stats.cycle + (AbBalanceOn() ? g_stats.cycle / n : 0u)) % n];  // pgr4-nx: turned each round
 }
-// pgr4-nx (2026-12-09, pgr4_ab_balance): 1 while the part is on (the half running, and the pair's order).
+// pgr4-nx (2026-12-09, renut_ab_balance): 1 while the part is on (the half running, and the pair's order).
 inline int OnHalfLocked() { return (g_stats.half == 1) != g_stats.flip ? 1 : 0; }
 
 // Render thread: the part as the half says.
@@ -1765,17 +1882,18 @@ void AbApply(int target, bool on) {
 #if !defined(SSASR_NO_AB)
   g_ab_off.store(on ? 0 : target, std::memory_order_relaxed);
   g_ab_off_plain = on ? 0 : target;  // banjo-nx (2026-11-20, batch #3)
+  rex_pf_ab_off_ = !on && target >= 630 && target <= 639 ? target - 629 : 0;  // port 798: a prefetch rule group
 #else
   (void)target;
   (void)on;
 #endif
 #if !defined(SSASR_NO_AB)
-  // pgr4-nx (2026-12-16): A/B 620-625, one group of the SDK library natives off in the off half
+  // pgr4-nx (2026-12-16; 620-625 until the base took those numbers): A/B 670-675, one group of the SDK library natives off in the off half
   if (g_pgr4_sdk_off_base < 0) Pgr4SdkInit();
-  g_pgr4_sdk_off = on || target < 620 || target > 625 ? g_pgr4_sdk_off_base : g_pgr4_sdk_off_base | 1 << (target - 620);
-  // pgr4-nx (2026-12-16): A/B 626-631, a group of the faster library natives off in the off half
+  g_pgr4_sdk_off = on || target < 670 || target > 675 ? g_pgr4_sdk_off_base : g_pgr4_sdk_off_base | 1 << (target - 670);
+  // pgr4-nx (2026-12-16; 626-631 before): A/B 676-681, a group of the faster library natives off in the off half
   if (g_pgr4_fast_off_base >> 63) Pgr4FastInit();
-  g_pgr4_fast_off = on || target < 626 || target > 631 ? g_pgr4_fast_off_base : g_pgr4_fast_off_base | kPgr4FastGroup[target - 626];
+  g_pgr4_fast_off = on || target < 676 || target > 681 ? g_pgr4_fast_off_base : g_pgr4_fast_off_base | kPgr4FastGroup[target - 676];
 #endif
   // banjo-nx (2026-11-20): the GPU round's On() answers follow the half (before ApplyPlume, which asks them)
   if (sasrt::gpu_round::g_latched_ready.load(std::memory_order_acquire))
@@ -2169,6 +2287,9 @@ void StatsGameFrame() {
   REXLOG_INFO("{}", sasrt::gpu_round::Report());  // sasrt-nx (2026-11-08): the GPU round's counts
   // sasrt-nx (2026-11-11, port 82; its GPU list's rows 1, 2 and 4; UNTESTED): whether this game hits them at all.
   REXLOG_INFO("{}", sasrt::gpu_round::UntestedReport());
+  // Port 611 (pgr4-nx, 2026-12-08): the features that cost every draw, their totals (tools/acted_census.py).
+  if (const std::string ac = ::renut::gpu::ActedCensusReport(); !ac.empty())
+    REXLOG_INFO("{}", ac);
   REXLOG_INFO("[renut] depth resolve words: {} binds through the resolve's own texture (banjo_gpu_depth_words_view), "
               "{} with the copy (made only when resolved since); {} binds of a depth resolve's float target; {} colour "
               "resolves drawn (banjo_deko3d_draw_resolves); resolves of an unchanged source not done again "
@@ -2226,7 +2347,18 @@ void StatsGameFrame() {
                   "{} upscale, not exact): {} composites scaled up for the HUD, {} drawn at the display's resolution, "
                   "{} depth targets scaled up for 3D drawn after the composite, {} draws testing a smaller depth "
                   "target", heights, DisplayHeightDocked(),
-                  UpscaleFilter() ? "bicubic" : "bilinear", scaled, full, depth, kept);
+                  // the base (hand-off 6): every filter by name (2 and 5 were reported as "bicubic")
+                  [] {
+                    switch (UpscaleFilter()) {
+                      case 1: return "bicubic";
+                      case 2: return "FSR 1 Full";
+                      case 3: return "nearest";
+                      case 4: return "2D engine";
+                      case 5: return "FSR 1 Lite";
+                      case 6: return "MAKO";
+                      default: return "bilinear";
+                    }
+                  }(), scaled, full, depth, kept);
   }
   if (PushConstantsOn()) {
     REXLOG_INFO("[renut] pushed constants (banjo_deko3d_push_constants): {} draws, {:.1f} KB of float constants and "
@@ -2246,10 +2378,12 @@ void StatsGameFrame() {
     if (const std::string trim = ::renut::gpu::Video::LatencyTrimReport(); !trim.empty())
       REXLOG_INFO("[latency] {}", trim);  // banjo-nx (2026-10-20, banjo_deko3d_latency_trim)
     if (const std::string waits = ::renut::gpu::Video::PresentWaitReport(); !waits.empty())
-      REXLOG_INFO("[latency] {}", waits);  // pgr4-nx (2026-12-07, pgr4_present_cpu_acquire)
+      REXLOG_INFO("[latency] {}", waits);  // pgr4-nx (2026-12-07, renut_present_cpu_acquire)
     // banjo-nx (2026-10-19, latency batch 3): the display's refresh, the phase and input -> display.
     if (const std::string display = banjo::display_sync::Report(); !display.empty())
       REXLOG_INFO("[display] {}", display);
+    if (const std::string cadence = banjo::display_sync::CadenceReport(); !cadence.empty())  // port 697
+      REXLOG_INFO("[display] {}", cadence);
   }
   REXLOG_INFO("[renut] upload ring: {:.1f} MB cleaned (render-thread proposal 23); ranges cleaned by the cleaner "
               "thread {}, by the render thread {}; command lists submitted at a kick {} (banjo_deko3d_kick_submit)",
@@ -2397,7 +2531,7 @@ void StatsRenderThreadFrame(double busy_ms) {
       last_draws = g_ab_draws;
     }
     target = AbTargetLocked();
-    half = OnHalfLocked();  // pgr4-nx (pgr4_ab_balance): 1 on, 0 off
+    half = OnHalfLocked();  // pgr4-nx (renut_ab_balance): 1 on, 0 off
     // banjo-nx (2026-10-20, banjo_renut_ab_targets): a new target applies too (its half may be the last one's).
     apply = target && g_stats.applied != target * 2 + half;
     g_stats.applied = target * 2 + half;
@@ -2444,6 +2578,7 @@ bool Deko3DStripRestartOn() { return REXCVAR_GET(banjo_deko3d_strip_restart); }
 bool Deko3DGpuRegionOn() { return REXCVAR_GET(banjo_deko3d_gpu_region); }
 bool Deko3DBarrierMergeOn() { return REXCVAR_GET(banjo_deko3d_barrier_merge); }
 bool Deko3DBarrierLeanOn() { return REXCVAR_GET(banjo_deko3d_barrier_lean); }
+bool DepthWriteAfterReadIdleOn() { return REXCVAR_GET(ds2_depth_write_after_read_idle); }  // port 587
 bool Deko3DVtxDedupeOn() { return REXCVAR_GET(banjo_deko3d_vtx_dedupe); }
 bool Deko3DTextureSkipOn() { return REXCVAR_GET(banjo_deko3d_texture_skip); }  // banjo-nx (2026-10-27)
 bool Deko3DProvisionalCountOn() { return REXCVAR_GET(banjo_deko3d_provisional_count); }  // banjo-nx (2026-10-28)
@@ -2536,12 +2671,15 @@ std::vector<BenchPhase> &BenchPhases() {
       else if (key == "up" || key == "msaa" || key == "fu" || key == "su" || key == "fc" || key == "fm")
         out.push_back({key == "up" ? 1 : key == "msaa" ? 2 : key == "fu" ? 3 : key == "su" ? 4 : key == "fc" ? 5 : 6,
                        std::atoi(val.c_str()), item});
+      else if (key == "mf")  // the user (2026-12-18): MAKO's form (MakoFastOn, MakoFlat)
+        out.push_back({7, std::atoi(val.c_str()), item});
     }
     return out;
   }();
   return phases;
 }
-std::atomic<int32_t> g_bench_aa{-1}, g_bench_up{-1}, g_bench_msaa{-1}, g_bench_fused{-1};  // (kind 3 "fu")
+std::atomic<int32_t> g_bench_aa{-1}, g_bench_up{-1}, g_bench_msaa{-1}, g_bench_fused{-1};
+std::atomic<int32_t> g_bench_mako{-1};  // the user (2026-12-18): "mf:N" (MakoFastOn, MakoFlat)  // (kind 3 "fu")
 std::atomic<int32_t> g_bench_smaa_fused{-1};  // (kind 4 "su")
 std::atomic<int32_t> g_bench_fxaa_copy{-1}, g_bench_fsr_masked{-1};  // (kind 5 "fc", 6 "fm")
 std::atomic<int32_t> g_bench_phase{-1};
@@ -2557,6 +2695,7 @@ void ApplyBenchPhase(int32_t index) {
   g_bench_smaa_fused.store(p.kind == 4 ? p.value : -1, std::memory_order_relaxed);
   g_bench_fxaa_copy.store(p.kind == 5 ? p.value : -1, std::memory_order_relaxed);
   g_bench_fsr_masked.store(p.kind == 6 ? p.value : -1, std::memory_order_relaxed);
+  g_bench_mako.store(p.kind == 7 ? p.value : -1, std::memory_order_relaxed);  // the user (2026-12-18)
   g_bench_phase.store(int32_t(size_t(index) % phases.size()), std::memory_order_relaxed);
 }
 }  // namespace
@@ -2603,6 +2742,27 @@ bool SmaaFusedOn() {
 }
 float FsrSharpnessLinear() { return float(std::exp2(-REXCVAR_GET(renut_fsr_sharpness))); }
 float FsrFlat() { return float(REXCVAR_GET(renut_fsr_flat)); }
+// The user (2026-12-18): MAKO Scaler's sharpness (renut_mako_sharpness), 0 to 1, as its shader takes it (param0).
+// The user (2026-12-18): MAKO's fast form, its FP16 sum and its flat threshold (renut_diag_bench_cycle "mf:N": 0 the plain port,
+// 1 the FP32 fast form, 2 the FP32 fast form with no flat test, 3 the FP16 fast form; g_bench_mako).
+bool MakoFastOn() {
+  const int32_t b = g_bench_mako.load(std::memory_order_relaxed);
+  return b >= 0 ? b != 0 : REXCVAR_GET(renut_mako_fast);
+}
+bool MakoFp16On() {
+  const int32_t b = g_bench_mako.load(std::memory_order_relaxed);
+  return b >= 0 ? b == 3 : REXCVAR_GET(renut_mako_fp16);
+}
+float MakoFlat() {
+  if (g_bench_mako.load(std::memory_order_relaxed) == 2)
+    return 0.0f;
+  const double v = REXCVAR_GET(renut_mako_flat);
+  return v >= 0.0 && v <= 0.25 ? float(v) : 0.0f;  // (a NaN or a value the range did not hold: every pixel filtered)
+}
+float MakoSharpness() {
+  const double v = REXCVAR_GET(renut_mako_sharpness);
+  return v >= 0.0 && v <= 1.0 ? float(v) : 0.8f;  // (a NaN or a value the range did not hold: MAKO's default)
+}
 float FxaaThreshold() { return float(REXCVAR_GET(renut_fxaa_threshold)); }
 float FxaaThresholdMin() { return float(REXCVAR_GET(renut_fxaa_threshold_min)); }
 // Unset renut_aa_* keys take SMAA's answer for their mode, so the game menu's rows show the mode in use.
@@ -2624,6 +2784,9 @@ bool SmaaOn() {
 int SmaaQuality() { return REXCVAR_GET(banjo_renut_smaa_quality); }
 double SmaaThreshold() { return REXCVAR_GET(banjo_renut_smaa_threshold); }
 std::string SmaaAfterPsList() { return REXCVAR_GET(banjo_renut_smaa_after_ps); }
+std::string CompositeAfterPsList() { return REXCVAR_GET(banjo_renut_composite_after_ps); }  // the user (2026-12-18)
+std::string UiFollowPsList() { return REXCVAR_GET(banjo_renut_ui_follow_ps); }              // the user (2026-12-18)
+int32_t CompositeMinWidth() { return REXCVAR_GET(banjo_renut_composite_min_width); }  // port 821
 std::string SmaaAlsoAfterPsList() { return REXCVAR_GET(banjo_renut_smaa_also_after_ps); }  // ssasr-nx (2026-12-01)
 int32_t SmaaCompareSeconds() { return REXCVAR_GET(banjo_renut_diag_smaa_compare_s); }
 void CountExpAdjust(int adjust) {
@@ -2685,6 +2848,38 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_uam_early_discards, true, "Banjo/Enhancements",
                     "From pgr3-nx (uam; off: flag 134217728): the alpha test's discard moved up to just after its "
                     "predicate is known. The same pixels. false: as before (another DKSH cache)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_deko3d_uam_dual_issue_pass, true, "Banjo/Enhancements",
+                    "Port 567 (fnv-nx; uam, false: flag 268435456): uam's dual-issue pairing pass runs on Maxwell. Its "
+                    "pairs are never dual-issued here (only reordered); false skips it, which cuts very large shaders' "
+                    "compile time and changes their instruction order (another DKSH cache). true: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 612 (f3-nx's shader multiply, uam patch 14): uam compiles every float multiply in the Xenos' rule (0 times
+// anything is 0, infinity and NaN too) with Maxwell's FMZ mode, at no cost, and XenosRecomp writes plain products for
+// deko3d (RENUT_RECOMP_XENOS_MUL). false (flag 536870912): IEEE products, its own DKSH cache file; a package made with
+// RENUT_RECOMP_XENOS_MUL=select keeps the rule in its text either way.
+REXCVAR_DEFINE_BOOL(renut_deko3d_uam_mul_zero_wins, true, "Renut",
+                    "Port 612 (uam patch 14; false: flag 536870912): the GPU's multiplies follow the Xenos' rule, 0 "
+                    "times anything is 0 (FMUL.FMZ / FFMA.FMZ, no cost). false: IEEE products (another DKSH cache)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr3-nx (2026-12-15, uam patch 16): the same bits with fewer instructions, in the vertex shaders that fetch their elements
+// from memory (PGR3's crowd: 305 to 234 instructions).
+REXCVAR_DEFINE_BOOL(pgr3_deko3d_uam_fetch_folds, true, "PGR3/GPU",
+                    "The words of one vertex element share their address (GlobalOffsetFold through the fetch's sums and mask), and the "
+                    "conversions choose their half and sign themselves (ConversionFold). Same bits. Off: a DKSH cache of its own")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr3_deko3d_uam_schedule, true, "PGR3/GPU",
+                    "uam puts each shader's instructions in an order that keeps the GPU's units fed (PostRASchedule; the "
+                    "latencies measured on the Switch). The same instructions and results. Off: a DKSH cache of its own")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 794 (uam patch 17, pgr3-nx's): dFdy as the GPU takes it. Mesa multiplied the operand by a state uam never backs (word 0 of
+// constant buffer 0, deko3d's gl_BaseVertex, 0), so every vertical derivative was 0 (base port 519's warning). Closer to the 360's:
+// on. false (uam's second word, bit 1): as before, with a DKSH cache of its own (deko3d_shaders_f<flags>_x1.bin); SMAA's three-sample
+// edges (pgr3_gpu_smaa_quad_rows) need it on.
+REXCVAR_DEFINE_BOOL(renut_deko3d_uam_dfdy_exact, true, "Renut",
+                    "Port 794 (uam patch 17): dFdy / HLSL's ddy as the GPU takes it, the row below minus the row above. false: "
+                    "Mesa's form, always 0 on deko3d (another DKSH cache; SMAA's three-sample edges off)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+unsigned Deko3DUamFlags2() { return REXCVAR_GET(renut_deko3d_uam_dfdy_exact) ? 0u : 1u; }
 unsigned Deko3DUamFlags() {
   // PRMT (1), offsets in the load (2), the shift distribution (4), the input interpolation cache (8), the choice
   // per pixel shader (16), value numbering (32) keeping the interpolations (128), no reconvergence around uniform
@@ -2718,6 +2913,18 @@ unsigned Deko3DUamFlags() {
     flags |= 67108864u;
   if (!REXCVAR_GET(banjo_deko3d_uam_early_discards))
     flags |= 134217728u;
+  // Port 567 (fnv-nx): the dual-issue pairing pass skipped (off unless the key is false).
+  if (!REXCVAR_GET(banjo_deko3d_uam_dual_issue_pass))
+    flags |= 268435456u;
+  // Port 612 (uam patch 14): IEEE products only when the key is false.
+  if (!REXCVAR_GET(renut_deko3d_uam_mul_zero_wins))
+    flags |= 536870912u;
+  // pgr3-nx (2026-12-15, uam patch 16): the vertex fetch's two passes, on unless the key is false.
+  if (!REXCVAR_GET(pgr3_deko3d_uam_fetch_folds))
+    flags |= 1073741824u | 2147483648u;
+  // pgr3-nx (2026-12-15, uam patch 18): the instruction scheduler, on unless the key is false.
+  if (!REXCVAR_GET(pgr3_deko3d_uam_schedule))
+    flags |= 16777216u;
   return flags;
 }
 // banjo-nx (2026-10-27): the background threads' core: the system core when the process has it
@@ -3401,27 +3608,76 @@ uint32_t PrebuildWorkers(uint32_t renut_count) {
 #endif
 }
 
-void StartLongLivedThread(void (*fn)(), size_t stack_bytes) {
+// Port 680 (prototype-nx, 2026-12-07; the Switch): the fallback was a std::thread, whose creation fails the same way on
+// the Switch and throws std::system_error, which nothing catches: the process ended (pthread_create's ENOMEM for 64 KB
+// stacks). With the key: pthread_create tried again a few times (a failure seen once, transient), then libnx's
+// threadCreate at the caller's priority, then (audit) the old std::thread for an essential thread, nothing for one the
+// caller calls optional. false: pthread_create once, then a std::thread, as before.
+REXCVAR_DEFINE_BOOL(renut_thread_start_fallback, true, "Renut",
+                    "Port 680 (prototype-nx; Switch): a helper thread that pthread_create cannot make is retried "
+                    "(5 times, 20 ms apart), then made with libnx's threadCreate, then a std::thread as before (an optional "
+                    "thread: given up and logged). false: a std::thread after one failure, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+bool StartLongLivedThread(void (*fn)(), size_t stack_bytes, bool optional) {
 #if REX_PLATFORM_SWITCH
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, stack_bytes);
-  pthread_t thread;
-  const int error = pthread_create(
-      &thread, &attr, [](void *arg) -> void * {
-        reinterpret_cast<void (*)()>(arg)();
-        return nullptr;
-      },
-      reinterpret_cast<void *>(fn));
-  pthread_attr_destroy(&attr);
-  if (error) {
+  const bool retry = REXCVAR_GET(renut_thread_start_fallback);
+  int error = 0;
+  for (int attempt = 0; attempt < (retry ? 5 : 1); ++attempt) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, stack_bytes);
+    pthread_t thread;
+    error = pthread_create(
+        &thread, &attr, [](void *arg) -> void * {
+          reinterpret_cast<void (*)()>(arg)();
+          return nullptr;
+        },
+        reinterpret_cast<void *>(fn));
+    pthread_attr_destroy(&attr);
+    if (!error) {
+      if (attempt)
+        REXLOG_WARN("[renut] thread creation took {} attempts ({} KB stack)", attempt + 1, stack_bytes >> 10);
+      return true;
+    }
+    if (!retry)
+      break;
+    svcSleepThread(20'000'000ull);
+  }
+  if (!retry) {
     REXLOG_ERROR("[renut] thread creation failed ({}), {} KB stack: running it as a std::thread", error,
                  stack_bytes >> 10);
     new std::thread(fn);
+    return true;
   }
+  s32 priority = 0x2C;
+  svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+  auto *thread = new ::Thread{};
+  const size_t stack = (std::max<size_t>(stack_bytes, 64u << 10) + 0xFFF) & ~size_t(0xFFF);
+  Result rc = threadCreate(thread, [](void *arg) { reinterpret_cast<void (*)()>(arg)(); },
+                           reinterpret_cast<void *>(fn), nullptr, stack, priority, -2);
+  if (R_SUCCEEDED(rc))
+    rc = threadStart(thread);
+  if (R_SUCCEEDED(rc)) {
+    REXLOG_WARN("[renut] thread creation: pthread_create failed ({}) 5 times, started through threadCreate", error);
+    return true;
+  }
+  delete thread;
+  // Independent audit: an essential thread (the render thread, the submit worker: every caller today, none passes
+  // `optional`) that is simply missing leaves the game hanging with nothing in the log but this line, where the old
+  // path ended the process at the throw. Only a caller that says its thread is optional goes on without it.
+  REXLOG_ERROR("[renut] thread creation failed (pthread {}, threadCreate 0x{:X}), {} KB stack: {}", error, u32(rc),
+               stack_bytes >> 10, optional ? "going on without it" : "running it as a std::thread, as before");
+  if (!optional) {
+    new std::thread(fn);
+    return true;
+  }
+  return false;
 #else
   (void)stack_bytes;
+  (void)optional;
   new std::thread(fn);  // never joined or destroyed (a joinable std::thread destroyed at exit would terminate)
+  return true;
 #endif
 }
 
@@ -3681,7 +3937,7 @@ void LatchTuning() {
     }
     g_latched.counts = logged && REXCVAR_GET(banjo_renut_draw_counts);
   }
-  g_draw_switches.v[kDsTableOn] = REXCVAR_GET(pgr4_draw_switch_table) ? 1 : 0;  // pgr4-nx (A/B 544)
+  g_draw_switches.v[kDsTableOn] = REXCVAR_GET(renut_draw_switch_table) ? 1 : 0;  // pgr4-nx (A/B 544)
   g_latched.ready = true;  // banjo-nx (2026-11-20, batch #3): Latch() reads this one
   g_latched_ready.store(true, std::memory_order_release);
   });
@@ -3690,6 +3946,11 @@ void LatchTuning() {
 }  // namespace banjo::renut_gpu
 
 // kameo-nx (2026-11-05): at the end of the file, so that the other functions keep their PGO profile.
+// renut-ultimate (2026-12-14): Ryujinx ends the program at that read (it gives the guest no exception), so an emulator run of a
+// build with prefetch rules needs this false, and a build with -DRENUT_PREFETCH_AHEAD=OFF is the surer way there.
+REXCVAR_DEFINE_BOOL(renut_prefetch_selftest, true, "Banjo/Enhancements",
+                    "Switch: one look-ahead's read where nothing is, on purpose, at the first frame (the log says whether the "
+                    "exception handler took it). false: not tried; for Ryujinx, which ends the program there");
 REXCVAR_DEFINE_INT32(banjo_tlb_test_s, 0, "Banjo/Diagnostics",
                      "Once, this many seconds after the first report: the TLB's cost in game memory and the NRO's code, "
                      "in the log (a few hundred ms on the render thread). Only the console's numbers mean anything. 0: never");
@@ -3702,9 +3963,9 @@ extern "C" uint32_t RexSpecLoadSelfTest(void);  // sdk/src/core/exception_handle
 void BanjoTlbTestTick() {
 #if REX_PLATFORM_SWITCH
   // Game-code ideas 174 to 177: the look-aheads of the prefetch rules read through guesses; one that cannot be read has to
-  // give 0 and nothing else. Tried once, on purpose, with banjo_tlb_test_s set (-1: only this; an emulator dies of it).
+  // give 0 and nothing else. Tried once, on purpose, at the first frame.
   static bool guessed = false;
-  if (!guessed && REXCVAR_GET(banjo_tlb_test_s) != 0) {
+  if (!guessed && REXCVAR_GET(renut_prefetch_selftest)) {
     guessed = true;
     const uint32_t v = RexSpecLoadSelfTest();
     if (v == 0) REXLOG_INFO("[prefetch] a look-ahead's read where nothing is: 0, and the program goes on (as it should)");

@@ -137,6 +137,75 @@ uint32_t g_rex_exc_neon_fix = 1;
  */
 bool (*g_rex_hot_read_hook)(uint64_t host_address) = nullptr;
 uint64_t g_rex_hot_read_unwatches = 0;
+
+/*
+ * kanelynch-nx (2026-12-05): the emulated-read census (the title's cvar switch_read_fault_census, read by name in
+ * switch_perf.cpp). Kane & Lynch's first console profile had ~95,000 emulated reads a second with the hot-read
+ * unwatch in place: pages watched again as fast as they are read. Per 10 s the profile names the guest pages read
+ * through the shadow most often and the host code that read them, and how often the unwatch hook removed a watch.
+ * Only one thread of the process is inside a user exception at a time (above), so the tables need no atomics.
+ */
+uint32_t g_rex_read_census = 0;
+struct RexReadCensusSlot {
+  uint64_t key;
+  uint32_t count;
+};
+RexReadCensusSlot g_rex_read_pages[2048];
+RexReadCensusSlot g_rex_read_pcs[2048];
+uint64_t g_rex_read_census_total = 0, g_rex_read_census_unwatched = 0, g_rex_read_census_dropped = 0;
+}
+
+namespace {
+void ReadCensusAdd(RexReadCensusSlot* table, uint64_t key) {
+  const uint64_t h = (key * 0x9E3779B97F4A7C15ull) >> 53;  // 11 bits
+  for (uint32_t probe = 0; probe < 16; ++probe) {
+    RexReadCensusSlot& s = table[(h + probe) & 2047];
+    if (s.count == 0) {
+      s.key = key;
+      s.count = 1;
+      return;
+    }
+    if (s.key == key) {
+      ++s.count;
+      return;
+    }
+  }
+  ++g_rex_read_census_dropped;
+}
+}  // namespace
+
+extern "C" void RexReadCensusDump(FILE* f) {
+  if (!g_rex_read_census || !f) return;
+  const auto top = [&](RexReadCensusSlot* table, const char* what, bool pc) {
+    RexReadCensusSlot best[16] = {};
+    for (uint32_t i = 0; i < 2048; ++i) {
+      const RexReadCensusSlot s = table[i];
+      if (!s.count) continue;
+      for (int k = 0; k < 16; ++k) {
+        if (s.count > best[k].count) {
+          for (int m = 15; m > k; --m) best[m] = best[m - 1];
+          best[k] = s;
+          break;
+        }
+      }
+      table[i] = {};
+    }
+    std::fprintf(f, "     read census, %s:", what);
+    for (const auto& b : best) {
+      if (!b.count) break;
+      if (pc)
+        std::fprintf(f, " image+0x%" PRIx64 " x%u;", b.key, b.count);
+      else
+        std::fprintf(f, " %08" PRIx64 " x%u;", b.key << 12, b.count);
+    }
+    std::fprintf(f, "\n");
+  };
+  std::fprintf(f, "     read census (switch_read_fault_census): %" PRIu64 " emulated reads, %" PRIu64
+               " of them unwatched their page, %" PRIu64 " not tallied (tables full)\n",
+               g_rex_read_census_total, g_rex_read_census_unwatched, g_rex_read_census_dropped);
+  top(g_rex_read_pages, "guest pages", false);
+  top(g_rex_read_pcs, "the reading code", true);
+  g_rex_read_census_total = g_rex_read_census_unwatched = g_rex_read_census_dropped = 0;
 }
 
 static_assert(sizeof(ThreadExceptionDump) <= REX_EXC_DUMP,
@@ -157,15 +226,16 @@ static_assert(REX_EXC_SLOTS == 8, "the assembly compares against 8 by hand");
  * the frame and the live registers to __nx_exceptiondump, and return from the kernel to
  * RexExceptionReturnEntry on the exception stack with x0 pointing to the dump.
  *
- * pgr4-nx (2026-12-12): in a .text.unlikely section, the group libnx's switch.ld (and tools/switch/pgr4_switch.ld) put
- * right after crt0 (main, in .text.startup behind it, sits at 10-33 MB in pgr4-nx's builds). Not .crt0 itself: crt0
+ * renut-ultimate port 738 (pgr4-nx, 2026-12-12): in a .text.unlikely section, the group libnx's switch.ld (and the
+ * RENUT_SWITCH_BOLT layout's switch-bolt.ld, which keeps libnx's .text) puts right after crt0. Not .crt0 itself: crt0
  * comes from libnx.a, after the game's objects, so a .crt0 of ours went in front of it and _start was no longer at
  * offset 0. crt0 reaches this entry with a plain `b`, whose range is 128 MB: in a bigger binary (pgr4-nx's
  * instrumented PGO build, 221 MB, the entry at 163 MB) the linker put a veneer in between (adrp x16 / add x16 / br x16),
  * so every exception reached here with x16 already overwritten by the entry's address, the dump kept that value and
  * the resume gave it back: a handled fault (a dcbz128 on a watched page, in sub_826A4F50's copy loop) left the game's
  * code with x16 wrong, and its next load read a host address as a guest one. For the same reason the way out is the
- * svc itself (svcReturnFromException is `svc 0x28`), not a `bl` that can need a veneer of its own.
+ * svc itself (svcReturnFromException is `svc 0x28`), not a `bl` that can need a veneer of its own. Check a build with
+ * tools/tests/exception_entry_reach_test.py.
  */
 __asm__(".pushsection .text.unlikely.rex_exception_entry, \"ax\", %progbits\n"
         ".balign 4\n"
@@ -877,7 +947,16 @@ bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
      */
     if (!is_write && has_permission && access == REX_GM_READ && EmulateViaShadow(ctx)) {
       RexSwitchPerfCount(1);
-      NoteWatchedRead(far);
+      if (g_rex_read_census) {  // kanelynch-nx (2026-12-05): switch_read_fault_census
+        const uint64_t before = g_rex_hot_read_unwatches;
+        ++g_rex_read_census_total;
+        ReadCensusAdd(g_rex_read_pages, (far - reinterpret_cast<uint64_t>(RexGmBase())) >> 12);
+        ReadCensusAdd(g_rex_read_pcs, (ctx->pc.x - 4) - reinterpret_cast<uint64_t>(&_start));
+        NoteWatchedRead(far);
+        g_rex_read_census_unwatched += g_rex_hot_read_unwatches - before;
+      } else {
+        NoteWatchedRead(far);
+      }
       RexResumeFromException(ctx);
     }
 

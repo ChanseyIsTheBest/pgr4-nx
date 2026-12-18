@@ -24,12 +24,22 @@
 #include <rex/filesystem/device.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/host_path_file.h>
+#include <rex/filesystem/guest_path_rules.h>  // port 566
+#include <rex/filesystem/repeat_log.h>  // port 804
+#include <rex/filesystem/utility_device_rules.h>  // port 897
+#include <rex/runtime.h>  // port 897: StfsCreateDevice (user_data_root)
+#include <filesystem>  // port 897
+#include <system_error>  // port 897
 #include <rex/kernel/xboxkrnl/io_hooks.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/hook.h>
 #include <rex/types.h>
+
+#if REX_PLATFORM_SWITCH
+extern "C" void RexBootMark(const char* stage);  // prototype-nx: ui/windowed_app_main_switch.cpp (boot.txt)
+#endif
 #include <rex/system/info/file.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/thread_state.h>  // pgr3-nx (2026-12-02): pgr3_io_async_trace's guest stack
@@ -65,8 +75,30 @@ REXCVAR_DEFINE_INT32(masseffect_io_warning_ms, 8, "Filesystem",
 REXCVAR_DEFINE_INT32(masseffect_io_us_per_kb, 0, "Filesystem",
                      "Diagnostic (Mac): every NtReadFile sleeps this many microseconds per KiB read after the read, to "
                      "emulate the Switch SD card (~100 = 13 ms per 128 KiB); 0 = off.");
+// Port 897 (upstream rexglue-sdk 3dcc18b, NCAAFootball14Recomp, via ncaa14-nx, 2026-12-07).
+REXCVAR_DEFINE_BOOL(stfs_create_device_utility, true, "Kernel",
+                    "StfsCreateDevice mounts the console's utility (cache) partition as \\Device\\cache<N>, a folder "
+                    "cache/cache<N> in the user data root (scratch space, not a content package), so a title that "
+                    "creates it and links cache: to it finds a device. false: the call only reports success, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 898 (ncaa14-nx, 2026-12-09, the white helmet shells): XFile::Read told the file's completion ports and signalled
+// the file before NtReadFile wrote the I/O status block (and set the event), so a waiter could wake to the status block
+// as the game left it (STATUS_PENDING written before an overlapped read). NT writes the status block first.
+REXCVAR_DEFINE_BOOL(ncaa14_io_complete_after_iosb, true, "Kernel",
+                    "NtReadFile tells the file's completion ports and signals the file after it has written the I/O "
+                    "status block and set the event, as NT does. false: inside the read, before the status block, as "
+                    "before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(masseffect_io_summary_s, 15, "Filesystem",
                      "How many seconds between [io] summaries (0 = never).");
+// Port 566 (fnv-nx, CypherNoodle/FNV-NX at e9e53ce): see NtCreateFile_entry and rex/filesystem/guest_path_rules.h.
+REXCVAR_DEFINE_BOOL(kernel_io_completion_timeout_64, true, "Kernel",
+                    "Port 579 (upstream ReXGlue v0.13.0): NtRemoveIoCompletion keeps all 64 bits of its timeout (a "
+                    "relative timeout is negative). false: the low 32 bits, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(io_disc_root_open_as_volume, true, "Kernel",
+                    "Port 566 (fnv-nx): \"d:\\\" opened with FILE_NON_DIRECTORY_FILE opens the disc's volume, as on "
+                    "the console (Fallout: New Vegas's disc check). false: refused as a directory (as before)");
 // deadpool-nx (v1.0.1, 25a2e309): NtOpenFile is (handle, access, attributes, io status, ShareAccess, OpenOptions).
 REXCVAR_DEFINE_BOOL(deadpool_ntopenfile_share_access, true, "Kernel",
                     "deadpool-nx: NtOpenFile reads its six arguments: the fifth is the share access, the sixth the open "
@@ -429,7 +461,71 @@ inline void NoteRead(uint64_t us, uint32_t bytes, const std::string_view path,
  * issued (NT's rule: a waiter must not see an earlier completion's signal). The bytes are the file's own: what changes
  * is when the game sees them, as on the console.
  */
+/*
+ * pgr3-nx (2026-12-03, the user's race restarts in London: Admiralty Arch pink and purple for a frame or two at the
+ * countdown). The physical ranges the overlapped reads in flight write, so the renderer can wait for one before it
+ * reads a texture there (WaitAsyncReadsOver, io_hooks.h). The game draws a building whose texture its stream is still
+ * reading: on the Xbox 360 the GPU reaches the draw a frame later, the read long done; Renut's render thread reads the
+ * texture as soon as it takes the draw, and took zeros (the log at the pink frame: "textures with an all-zero level:
+ * 53 marked", 14 more than at the race's start; zero chroma is magenta through PGR3's colour encoding) until the read
+ * marked the pages and the next check uploaded it again. Written only from the queueing thread and AsyncReadMain
+ * (under g_pending_mutex), read without the lock by the renderer's check (a slot's id last).
+ */
+struct PendingRange {
+  std::atomic<uint64_t> id{0};               // 0: free
+  std::atomic<uint32_t> first{0}, end{0};    // physical bytes [first, end)
+};
+constexpr int kPendingRanges = 64;
+PendingRange g_pending[kPendingRanges];
+std::atomic<uint32_t> g_pending_count{0};
+std::mutex g_pending_mutex;
+std::condition_variable g_pending_cv;
+uint64_t g_pending_next = 1;  // under g_pending_mutex
+std::atomic<uint64_t> g_pending_waits{0}, g_pending_wait_us{0}, g_pending_wait_worst{0}, g_pending_untracked{0},
+    g_pending_timeouts{0};
+
+// A read's physical range taken into the table: its slot, or -1 (not physical memory, or no free slot: counted).
+int RegisterPendingRange(rex::memory::Memory* memory, uint32_t buffer, uint32_t length) {
+  rex::memory::BaseHeap* heap = memory ? memory->LookupHeap(buffer) : nullptr;
+  if (!heap || !length || heap->heap_type() != rex::memory::HeapType::kGuestPhysical) return -1;
+  const uint32_t first = static_cast<rex::memory::PhysicalHeap*>(heap)->GetPhysicalAddress(buffer);
+  std::lock_guard lock(g_pending_mutex);
+  for (int i = 0; i < kPendingRanges; ++i) {
+    PendingRange& p = g_pending[i];
+    if (p.id.load(std::memory_order_relaxed) == 0) {
+      p.first.store(first, std::memory_order_relaxed);
+      p.end.store(first + length, std::memory_order_relaxed);
+      p.id.store(g_pending_next++, std::memory_order_release);
+      g_pending_count.fetch_add(1, std::memory_order_release);
+      return i;
+    }
+  }
+  g_pending_untracked.fetch_add(1, std::memory_order_relaxed);
+  return -1;
+}
+
+// After the read wrote its bytes and marked their pages (XFile::Read).
+void ReleasePendingRange(int slot) {
+  if (slot < 0) return;
+  {
+    std::lock_guard lock(g_pending_mutex);
+    g_pending[slot].id.store(0, std::memory_order_release);
+    g_pending_count.fetch_sub(1, std::memory_order_release);
+  }
+  g_pending_cv.notify_all();
+}
+
+bool PendingOver(uint32_t first, uint32_t end) {
+  for (const PendingRange& p : g_pending) {
+    if (p.id.load(std::memory_order_acquire) && p.first.load(std::memory_order_relaxed) < end &&
+        first < p.end.load(std::memory_order_relaxed))
+      return true;
+  }
+  return false;
+}
+
 struct AsyncRead {
+  int pending_slot = -1;  // pgr3-nx (2026-12-03): its range in g_pending (RegisterPendingRange)
   object_ref<XFile> file;
   object_ref<XEvent> event;
   object_ref<XThread> thread;  // the issuing thread (its APC)
@@ -471,6 +567,7 @@ void AsyncReadMain() {
     uint32_t bytes_read = 0;
     const uint64_t t0 = NowUs();
     const X_STATUS result = r.file->Read(r.buffer, r.length, r.offset, &bytes_read, r.apc_context);
+    ReleasePendingRange(r.pending_slot);  // pgr3-nx (2026-12-03): its bytes written, their pages marked
     const uint64_t t1 = NowUs();
     NoteRead(t1 - t0, bytes_read, r.file->path(), r.offset);
     MaybeSummaryIo(t1);
@@ -555,11 +652,18 @@ std::string AsyncReadsSummary() {
   if (!issued) return {};
   const uint64_t done = a.completed.load(std::memory_order_relaxed);
   return fmt::format("async reads (pgr3_io_async_min_kb): {} issued, {} completed ({} APCs queued), {:.1f} MB; issue "
-                     "to completion {:.1f} ms on average, worst {:.1f} ms",
+                     "to completion {:.1f} ms on average, worst {:.1f} ms; renderer reads that waited for one in "
+                     "flight over their memory {} ({:.1f} ms in all, worst {:.1f} ms, {} gave up at the cap), reads not "
+                     "tracked {}",
                      issued, done, a.apcs.load(std::memory_order_relaxed),
                      a.bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0),
                      done ? a.us_waiting.load(std::memory_order_relaxed) / 1000.0 / double(done) : 0.0,
-                     a.us_waiting_worst.load(std::memory_order_relaxed) / 1000.0);
+                     a.us_waiting_worst.load(std::memory_order_relaxed) / 1000.0,
+                     g_pending_waits.load(std::memory_order_relaxed),
+                     g_pending_wait_us.load(std::memory_order_relaxed) / 1000.0,
+                     g_pending_wait_worst.load(std::memory_order_relaxed) / 1000.0,
+                     g_pending_timeouts.load(std::memory_order_relaxed),
+                     g_pending_untracked.load(std::memory_order_relaxed));
 }
 
 }  // namespace
@@ -637,6 +741,27 @@ std::atomic<BeforeOpenHook> g_before_open{nullptr};
 void SetBeforeOpenHook(BeforeOpenHook hook) { g_before_open.store(hook); }
 void SetBeforeReadHook(BeforeReadHook hook) { g_read_pre_observer.store(hook, std::memory_order_release); }  // port 549
 
+// pgr3-nx (2026-12-03): rex/kernel/xboxkrnl/io_hooks.h (the table above, g_pending).
+uint64_t WaitAsyncReadsOver(uint32_t physical_first, uint32_t length, uint32_t max_ms) {
+  if (g_pending_count.load(std::memory_order_acquire) == 0 || !length) return 0;
+  const uint32_t end = physical_first + length;
+  if (!PendingOver(physical_first, end)) return 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  bool done;
+  {
+    std::unique_lock lock(g_pending_mutex);
+    done = g_pending_cv.wait_for(lock, std::chrono::milliseconds(max_ms),
+                                 [&] { return !PendingOver(physical_first, end); });
+  }
+  const uint64_t us = uint64_t(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+  g_pending_waits.fetch_add(1, std::memory_order_relaxed);
+  g_pending_wait_us.fetch_add(us, std::memory_order_relaxed);
+  MaxAtomic(g_pending_wait_worst, us);
+  if (!done) g_pending_timeouts.fetch_add(1, std::memory_order_relaxed);
+  return us;
+}
+
 u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
                        ppc_ptr_t<X_OBJECT_ATTRIBUTES> object_attrs,
                        ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block, mapped_u64 allocation_size_ptr,
@@ -670,6 +795,21 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
     return X_STATUS_OBJECT_NAME_INVALID;
   }
   if (const BeforeOpenHook hook = g_before_open.load(std::memory_order_relaxed)) hook(target_path);
+
+  // Port 566 (fnv-nx; rex/filesystem/guest_path_rules.h): "d:\" opened as a file is the disc's volume, which the
+  // console opens (Fallout: New Vegas checks its disc so, and showed its dirty-disc error when the root directory
+  // refused FILE_NON_DIRECTORY_FILE). Only the disc's root, and only a path of its own (no root directory handle).
+  if ((create_options & CreateOptions::FILE_NON_DIRECTORY_FILE) &&
+      (object_attrs->root_directory == 0 || object_attrs->root_directory == 0xFFFFFFFD) &&
+      rex::filesystem::IsDiscVolumeRoot(target_path)) {
+    static const bool volume_on = REXCVAR_GET(io_disc_root_open_as_volume);
+    if (volume_on) {
+      static std::atomic<uint32_t> told{0};
+      if (told.fetch_add(1, std::memory_order_relaxed) < 4)
+        REXKRNL_INFO("NtCreateFile: '{}' opened as the disc's volume (io_disc_root_open_as_volume)", target_path);
+      create_options = uint32_t(create_options) & ~CreateOptions::FILE_NON_DIRECTORY_FILE;
+    }
+  }
 
   if (object_attrs->root_directory != 0xFFFFFFFD &&  // ObDosDevices
       object_attrs->root_directory != 0) {
@@ -714,14 +854,27 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   }
 
   *handle_out = handle;
+#if REX_PLATFORM_SWITCH
+  // prototype-nx (2026-11-28, the console's black screen): the first 40 opens and their status in boot.txt
+  // (ui/windowed_app_main_switch.cpp RexBootMark), readable when the log is not.
+  {
+    static std::atomic<int> marked{0};
+    if (marked.fetch_add(1, std::memory_order_relaxed) < 40) {
+      const std::string line = fmt::format("open '{}' -> {:#x}", target_path, uint32_t(result));
+      RexBootMark(line.c_str());
+    }
+  }
+#endif
   if (XFAILED(result)) {
     // Port 396 (Fable 2 NX, 2026-11-24): what was asked, and whether the folder resolved (action 3: not there).
     // Port 748 (Project G.E.C.K.): and the folder handle the path is relative to, if any.
-    REXKRNL_IMPORT_FAIL("NtCreateFile",
-                        "path='{}' -> {:#x} (access {:#x}, disposition {}, options {:#x}, action {}, relative to {})",
-                        target_path, result, (uint32_t)desired_access, (uint32_t)creation_disposition,
-                        (uint32_t)create_options, (uint32_t)file_action,
-                        root_entry ? root_entry->path() : std::string("no folder"));
+    // Port 804 (tekken6-nx): a path failing again and again at its 1st, 2nd, 4th... failure only (vfs_log_throttle).
+    if (rex::filesystem::RepeatedFailureLogged(target_path))
+      REXKRNL_IMPORT_FAIL("NtCreateFile",
+                          "path='{}' -> {:#x} (access {:#x}, disposition {}, options {:#x}, action {}, relative to {})",
+                          target_path, result, (uint32_t)desired_access, (uint32_t)creation_disposition,
+                          (uint32_t)create_options, (uint32_t)file_action,
+                          root_entry ? root_entry->path() : std::string("no folder"));
   } else {
     REXKRNL_IMPORT_RESULT("NtCreateFile", "{:#x} handle={:#x}", result, handle);
   }
@@ -762,6 +915,9 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
   bool apc_queued = false;
 
   bool signal_event = false;
+  static const bool complete_after_iosb = REXCVAR_GET(ncaa14_io_complete_after_iosb);  // port 898
+  X_STATUS read_status = X_STATUS_SUCCESS;
+  uint32_t read_bytes = 0;
   auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
   if (event_handle && !ev) {
     result = X_STATUS_INVALID_HANDLE;
@@ -801,6 +957,7 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       r.offset = byte_offset;
       r.apc_context = apc_context.guest_address();
       r.issued_us = NowUs();
+      r.pending_slot = RegisterPendingRange(r.memory, r.buffer, r.length);  // pgr3-nx (2026-12-03)
       QueueAsyncRead(std::move(r));
       REXKRNL_IMPORT_RESULT("NtReadFile", "{:#x} (queued for the async reader)", X_STATUS_PENDING);
       return X_STATUS_PENDING;
@@ -844,7 +1001,10 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       const uint64_t io_us_start = NowUs();
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
-                          &bytes_read, apc_context.guest_address());
+                          &bytes_read, apc_context.guest_address(),
+                          /*notify_completion=*/!complete_after_iosb);  // port 898: told below, after the status block
+      read_status = result;
+      read_bytes = bytes_read;
       if (const int32_t us_kb = REXCVAR_GET(masseffect_io_us_per_kb); us_kb > 0 && bytes_read) {
         std::this_thread::sleep_for(std::chrono::microseconds(uint64_t(us_kb) * bytes_read / 1024));
       }
@@ -912,6 +1072,11 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
 
   if (ev && signal_event) {
     ev->Set(0, false);
+  }
+  // Port 898: the completion ports told and the file signalled last, after the status block and the event, as NT's I/O
+  // manager completes a request (signal_event is set only by the synchronous branch that called Read above).
+  if (complete_after_iosb && signal_event && file) {
+    file->CompleteIo(apc_context.guest_address(), read_bytes, read_status);
   }
 
   // Log detailed completion info for debugging async IO issues
@@ -1127,7 +1292,10 @@ u32 NtRemoveIoCompletion_entry(u32 handle, mapped_u32 key_context, mapped_u32 ap
     return X_STATUS_INVALID_HANDLE;  // port 396 (Fable 2 NX): it went on to wait on the null port
   }
 
-  uint64_t timeout_ticks = timeout ? static_cast<uint32_t>(*timeout)
+  // Port 579 (kernel_io_completion_timeout_64, upstream v0.13.0 1266bae): a relative timeout is negative, so it needs
+  // all 64 bits; the base kept the low 32 (a relative wait read as an absolute time).
+  static const bool timeout_64 = REXCVAR_GET(kernel_io_completion_timeout_64);
+  uint64_t timeout_ticks = timeout ? (timeout_64 ? static_cast<uint64_t>(*timeout) : static_cast<uint32_t>(*timeout))
                                    : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
   XIOCompletion::IONotification notification;
   if (port->WaitForNotification(timeout_ticks, &notification)) {
@@ -1417,8 +1585,40 @@ u32 IoSynchronousDeviceIoControlRequest_entry(u32 ioctl, mapped_void device_obje
 }
 
 u32 StfsCreateDevice_entry(mapped_void device_object, u32 flags, mapped_u32 out_device) {
-  REXKRNL_WARN("StfsCreateDevice - stub");
-  // if (out_device) *out_device = 0;
+  // Port 897: mounts the utility partition on a host folder. Every failure (no kernel state, no user data root, a
+  // folder that cannot be made, a mount that is refused, more than kMaxUtilityDevices calls) is logged and answered
+  // with success, as the stub did: the title is never made to fail by a partition it can do without.
+  static const bool mount_on = REXCVAR_GET(stfs_create_device_utility);
+  static std::atomic<int> utility_device_index{0};
+  if (!mount_on) {
+    REXKRNL_WARN("StfsCreateDevice - stub");
+    return X_STATUS_SUCCESS;
+  }
+  auto* kernel_state = REX_KERNEL_STATE();
+  if (!kernel_state || !kernel_state->emulator() || !kernel_state->file_system()) {
+    REXKRNL_WARN("StfsCreateDevice: no kernel state, nothing mounted");
+    return X_STATUS_SUCCESS;
+  }
+  const int index = utility_device_index.fetch_add(1);
+  const std::string mount_path = rex::filesystem::UtilityDeviceMountPath(index);
+  const auto host_path = rex::filesystem::UtilityDeviceHostFolder(kernel_state->emulator()->user_data_root(), index);
+  if (mount_path.empty() || host_path.empty()) {
+    REXKRNL_WARN("StfsCreateDevice: no user data root or too many calls (#{}), nothing mounted", index);
+    return X_STATUS_SUCCESS;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(host_path, ec);
+  if (ec) {
+    REXKRNL_ERROR("StfsCreateDevice: cannot create {}: {}", host_path.string(), ec.message());
+    return X_STATUS_SUCCESS;
+  }
+  auto device = std::make_unique<rex::filesystem::HostPathDevice>(mount_path, host_path, /*read_only=*/false,
+                                                                  /*allow_share_delete=*/true);
+  if (!device->Initialize() || !kernel_state->file_system()->RegisterDevice(std::move(device))) {
+    REXKRNL_ERROR("StfsCreateDevice: failed to register {}", mount_path);
+    return X_STATUS_SUCCESS;
+  }
+  REXKRNL_INFO("StfsCreateDevice: mounted {} -> {} (flags={:08X})", mount_path, host_path.string(), uint32_t(flags));
   return X_STATUS_SUCCESS;
 }
 

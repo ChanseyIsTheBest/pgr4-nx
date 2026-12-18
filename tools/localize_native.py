@@ -62,6 +62,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import reg_liveness as reg_liveness_mod  # noqa: E402  (sasrt-nx 2026-11-12, stage 1; port 121: tools/reg_liveness.py)
+# Port 833 (pes13-nx, 2026-12-12, GPL-3.0): the final tree's store-card runs (tools/gen_card_runs.py, game-code idea 16),
+# taken back when the index reads it (tools/switch_hot_bulk.py reads the final tree; post_codegen.py runs this tool on the
+# restored one). RENUT_LOCALIZE_CARD_RUNS=0: the lines as they are (the wraps then keep a function out of the copies'
+# closure forms, as before the port).
+import gen_card_runs as card_runs_mod  # noqa: E402
+CARD_RUNS_RESTORE = os.environ.get('RENUT_LOCALIZE_CARD_RUNS', '1') != '0'
 
 
 def gen_file(gen, suffix):
@@ -130,6 +136,22 @@ CALL_SKIPPED = [0, 0, 0, 0, 0, 0]  # (call sites with a store left out, stores l
 CLOSED_CALL_LIVENESS = os.environ.get('RENUT_LOCALIZE_CLOSED_CALL_LIVENESS', '1') != '0'
 
 
+# renut-ultimate (2026-12-14, game-code idea 252; docs/game-code-ideas.md): the calls of a promoted site's second and third targets
+# by their own masks (tools/reg_liveness.py's `extra`). RENUT_LOCALIZE_EXTRA_TARGETS=0: everything handed over there, as before.
+EXTRA_TARGETS = os.environ.get('RENUT_LOCALIZE_EXTRA_TARGETS', '1') != '0'
+EXTRA_TARGETS_STATS = [0]
+
+
+def site_row(function, callee, site):
+    """(callee, skip mask, after mask) of the call of `callee` at instruction `site` of `function` (addresses), or None."""
+    row = reg_liveness()['sites'].get(function, {}).get(site)
+    if row and row[0] == callee:
+        return row
+    row = reg_liveness().get('extra', {}).get((function, site, callee))
+    EXTRA_TARGETS_STATS[0] += row is not None
+    return row
+
+
 def reg_liveness():
     """{'live_out': {address: mask}, 'sites': {address: {instruction index: (callee address, mask)}}} of this tree."""
     global _reg_liveness
@@ -147,6 +169,8 @@ def reg_liveness():
                     'sites': {int(k, 16): {row[0]: (int(row[1], 16), int(row[2], 16),
                                                     int(row[3], 16) if len(row) > 3 else None) for row in rows}
                               for k, rows in data['sites'].items()},
+                    'extra': {(int(k, 16), row[0], int(row[1], 16)): (int(row[1], 16), int(row[2], 16), int(row[3], 16))
+                              for k, rows in data.get('extra', {}).items() for row in rows} if EXTRA_TARGETS else {},
                     'indirect': {int(k, 16): {row[0]: int(row[1], 16) for row in rows}
                                  for k, rows in data.get('indirect', {}).items()},
                     'exit_abi': {int(k, 16) for k in data.get('exit_abi', ())},  # game-code idea 68
@@ -242,7 +266,7 @@ def live_out_keep(name):
 BULK_SLOT = 9999  # past PPCContext::host_counters: the guard's countdown is the hook's own (banjo_hot_guest.h)
 HAND = os.path.join(APP, 'src', 'cpu', 'hot', 'hand.txt')
 IMAGE_BASE = 0x82000000
-INDEX_FORMAT = 14  # raise when summarise() changes: the cached index is rebuilt (14: callees only promoted, game-code idea 101; 13: time-base reads admitted, game-code idea 82; 5: carded vector stores; 6, 7: inline leaves; 8: r1 mirror, 2026-10-23; 9: atomics, sasrt-nx 2026-11-10; 10: promoted fallbacks counted, blur-nx 2026-11-13; 12: rex::ppc::exact:: helpers and rex_spin_hint known, port 144)
+INDEX_FORMAT = 15  # raise when summarise() changes: the cached index is rebuilt (15: gen_card_runs wraps taken back, port 833; 14: callees only promoted, game-code idea 101; 13: time-base reads admitted, game-code idea 82; 5: carded vector stores; 6, 7: inline leaves; 8: r1 mirror, 2026-10-23; 9: atomics, sasrt-nx 2026-11-10; 10: promoted fallbacks counted, blur-nx 2026-11-13; 12: rex::ppc::exact:: helpers and rex_spin_hint known, port 144)
 # blur-nx (2026-11-13, M-25 of docs/cpu-moonshots-50-1113.md and its audit): a promoted indirect call (tools/
 # indirect_calls.py: `if (REX_PROMOTED_IS(ctr, T)) { sub_T(ctx, base); } else { REX_CALL_INDIRECT_FUNC_AT(..); }`) no
 # longer keeps a function out of a closure: its fallback is an open call like any other (the copy's running form
@@ -527,6 +551,8 @@ def member_temp(reg, type_name, changed, skip_mask, after_mask=None):
 CLOSURE_WHY = {}  # (2026-12-09) why each direct callee of a root stays a real call, counted per root
 CLOSURE_LEFT = []  # (2026-12-10) every (root, callee, why) of those, written to out/closure_left.json
 GUARD_SKIP_ALL_DEAD = os.environ.get('RENUT_GUARD_SKIP_ALL_DEAD', '1') != '0'  # (2026-12-10, b3poison's fix)
+# renut-ultimate (2026-12-17): the Calls_ structs of a copy header declared before any of them (see the hook's writer).
+CALLS_FORWARD = os.environ.get('RENUT_CALLS_FORWARD', '1') != '0'
 GUARD_REGS = (['r%d' % k for k in range(32)] + ['f%d' % k for k in range(32)] + ['v%d' % k for k in range(128)] +
               ['cr%d' % k for k in range(8)] + ['ctr', 'xer'])  # (xer: game-code idea 124)
 # renut-ultimate (2026-12-10, game-code idea 113; blur-nx's #240, docs/game-code-ideas.md): a register that only guest
@@ -590,10 +616,8 @@ MEMBER_SITE_STATS = [0, 0]  # (members narrowed, write-back registers left out b
 def site_after_union(index, members, member_set):
     """Game-code idea 119: {member: union of what is live after each of its call sites in this closure, or None}."""
     out = {}
-    sites = reg_liveness()['sites']
     for f in members:
         fm = re.match(r'^sub_([0-9A-F]{8})$', f)
-        rows = sites.get(int(fm.group(1), 16), {}) if fm else {}
         info = index.funcs[f]
         raw = index.files.get(info['file']) or []
         a0 = info['at'][0]
@@ -601,12 +625,17 @@ def site_after_union(index, members, member_set):
         for number, l in index.body(f):
             for cm in CALL.finditer(l):
                 b_ = base_name(cm.group(1)) if cm.group(1) else None
-                if b_ not in member_set or b_ == f or out.get(b_, 0) is None:
+                # Port 813 (mua-nx, 2026-12-13): a member's calls of itself count too. Skipping them (`b_ == f`) left a recursive
+                # member with only its outside callers' masks: sub_8245BAF8's outside caller sub_8217BD78 ignores its r3,
+                # its two recursive calls read it (mr r25,r3), so every return lost its r3 write-back and the recursion
+                # read a stale r3 (MUA Gold's startup crash: a handle from the object's vtable word, slot A29D5538).
+                if b_ not in member_set or (b_ == f and not MUA_FIXES) or out.get(b_, 0) is None:
                     continue
                 site = node_at[number - 1 - a0] if 0 <= number - 1 - a0 < len(node_at) else None
-                row = rows.get(site) if site is not None else None
                 bm_ = re.match(r'^sub_([0-9A-F]{8})$', b_)  # (a save helper member, __savevmx_N: no row, unknown)
-                if row is None or row[2] is None or not bm_ or row[0] != int(bm_.group(1), 16):
+                # (game-code idea 252: a promoted site's second and third targets have rows too)
+                row = site_row(int(fm.group(1), 16), int(bm_.group(1), 16), site) if site is not None and fm and bm_ else None
+                if row is None or row[2] is None:
                     out[b_] = None
                 else:
                     out[b_] = out.get(b_, 0) | row[2]
@@ -633,7 +662,10 @@ HOT_INLINE_STATS = [0, 0]  # (members, their call sites)
 # lines: while one is over, the forced member with the most duplicated lines in it (its copies beyond the first times
 # its own inlined size) is kept out of line instead (called in the context form, compiled once). A member inlined once
 # is never taken out. Only an inlining decision (the statements are the same). RENUT_LOCALIZE_INLINED_CAP=0: no cap.
-INLINED_CAP = int(os.environ.get('RENUT_LOCALIZE_INLINED_CAP', '24000'))
+# Game-code idea 263 (2026-12-14): 11,000, was 24,000. The seven copies over 25,000 instructions (about 11,500 lines) spent 34 %
+# of their time at their own stack frame, where the others spend 5 to 10 % (console samples): the compiler runs out of
+# registers and even the memory's base is loaded again at each access. The copies below the cap do not change.
+INLINED_CAP = int(os.environ.get('RENUT_LOCALIZE_INLINED_CAP', '11000'))
 INLINED_CAP_STATS = [0, 0, 0, 0]  # (headers capped, members kept out of line, inlined lines before, after)
 _hot_entries = None
 
@@ -765,7 +797,24 @@ def plain_r1(line):
     return R1_MIRROR.sub('ctx.r1', R1_SYNC.sub('', line))
 
 
+def card_run_line(line):
+    """Port 833: a line the final tree's store-card runs changed (idea 16): the wrap `{ REX_CARD_FLUSH_G(); <statement> }`
+    is the statement again; a line that only carries the run's mark is None (it is no code of the function)."""
+    if not CARD_RUNS_RESTORE:
+        return line
+    if line.endswith(card_runs_mod.MARK):
+        return None
+    if card_runs_mod.WRAP_OPEN in line:
+        try:
+            return card_runs_mod.restore([line])[0]
+        except AssertionError:  # a wrap this tool cannot read: left as it is, the function is not made a copy of wrongly
+            return line
+    return line
+
+
 def plain_calls(line):
+    if CARD_RUNS_RESTORE and card_runs_mod.WRAP_OPEN in line:
+        line = card_run_line(line) or line
     line = plain_r1(line)
     if 'REX_MEM' in line:
         line = MEMCALL_WRAP.sub(r'\1;', line)
@@ -794,6 +843,11 @@ def unleaf_numbered(pairs):
         if re.match(r'\tREX_LEAF_LOCAL\(', l) or re.match(r'\t(?:REX_LEAF_(?:STORE|DEAD_R|DEAD_F)\(l_\w+, \w+\);\s?)+$', l):
             continue
         l = re.sub(r'\{ (?:REX_LEAF_(?:STORE|DEAD_R|DEAD_F)\(l_\w+, \w+\); )+return; \}', 'return;', l)
+        # Port 813 (mua-nx, 2026-12-13): port 709's inline card mark makes an exit "{ stores; { REX_CARD_FLUSH_G(); return; } }":
+        # the stores go as above and the flush and return stay.
+        if MUA_FIXES:
+            l = re.sub(r'\{ (?:REX_LEAF_(?:STORE|DEAD_R|DEAD_F)\(l_\w+, \w+\); )+(\{ REX_CARD_FLUSH_G\(\); return; \}) \}',
+                       r'\1', l)
         out.append((n, names.sub(lambda m: 'ctx.' + m.group(1), l)))
     if 'REX_LEAF_' in '\n'.join(l for _, l in out):
         sys.exit('localize_native: a leaf-local form this tool does not know (tools/leaf_locals.py changed?)')
@@ -907,7 +961,8 @@ class Index:
                 j = i + 1
                 while j < len(lines) and lines[j] != '}':
                     j += 1
-                code = unleaf([plain_calls(l) for l in lines[i + 1:j] if not l.lstrip().startswith('//')])
+                code = unleaf([plain_calls(l) for l in lines[i + 1:j]
+                               if not l.lstrip().startswith('//') and card_run_line(l) is not None])
                 s = summarise(m.group(1), code)
                 s['file'] = os.path.basename(p)
                 s['at'] = [i + 1, j]
@@ -926,7 +981,7 @@ class Index:
         lines = self.files[f['file']]
         # (1-based line number in the generated file, text), comments left out.
         return unleaf_numbered([(k + 1, plain_calls(lines[k])) for k in range(a, b)
-                                if not lines[k].lstrip().startswith('//')])
+                                if not lines[k].lstrip().startswith('//') and card_run_line(lines[k]) is not None])
 
 
 def strip_comments(text, toml=False):
@@ -1472,6 +1527,9 @@ class Reach:
         return self.memo[root]
 
 
+# Port 813 (mua-nx 53c8f885): its four write-back fixes (a member's calls of itself count, the card flush in an exit, a label right
+# above a shared label). LOCALIZE_MUA_FIXES=0 puts the earlier rules back (for a comparison of two generated trees).
+MUA_FIXES = os.environ.get('LOCALIZE_MUA_FIXES', '1') != '0'
 ONLY_GOTO = re.compile(r'^\tgoto (loc_[0-9A-F]{8});$')
 ANY_GOTO = re.compile(r'\bgoto (loc_[0-9A-F]{8});')
 ONLY_RETURN = re.compile(r'^\t+(?:return;|\{ return; \})$')
@@ -1634,6 +1692,12 @@ def shared_returns(lines, dirty, writes, outs):
         if edges is None:
             continue
         prev = j - 1
+        # Port 813 (mua-nx, 2026-12-14): a label right above this one falls in too, carrying every path that reaches it. Left out
+        # (the test below skipped a label line), its registers were in no edge's set: sub_823BEE18's loop leaves by an
+        # empty exit label straight into the shared return, and f1 (changed by its member sub_823BECF8, stored only on
+        # the other edge) was never written back on that path. Such a label: no moved write-backs here.
+        if MUA_FIXES and prev >= 0 and outs[prev] is not None and LABEL.match(lines[prev]):
+            continue
         if prev >= 0 and outs[prev] is not None and not ONLY_GOTO.match(lines[prev]) and \
                 not ONLY_RETURN.match(lines[prev]) and not LABEL.match(lines[prev]) and lines[prev] != '\t}':
             edges.append(((prev, None), outs[prev]))
@@ -1688,6 +1752,10 @@ def call_joins(lines, dirty, writes, outs):
         if edges is None:
             continue
         prev = j - 1
+        # Port 813 (mua-nx, 2026-12-14): the same gap as shared_returns' (a label right above falls in with its own paths' dirty
+        # registers, which no edge's set held): no moved hand-overs at such a label.
+        if MUA_FIXES and prev >= 0 and outs[prev] is not None and LABEL.match(lines[prev]):
+            continue
         if prev >= 0 and outs[prev] is not None and not ONLY_GOTO.match(lines[prev]) and \
                 not ONLY_RETURN.match(lines[prev]) and not LABEL.match(lines[prev]) and lines[prev] != '\t}':
             edges.append(((prev, None), outs[prev]))
@@ -2474,8 +2542,8 @@ def localize(index, hooks, reach, root, what, opts, out_dir, quiet=False, hand=N
             if site is not None:
                 fm = re.match(r'^(?:__imp__)?sub_([0-9A-F]{8})$', me)
                 bm = re.match(r'^sub_([0-9A-F]{8})$', b)
-                row = reg_liveness()['sites'].get(int(fm.group(1), 16), {}).get(site) if (fm and bm) else None
-                if row and row[0] == int(bm.group(1), 16):
+                row = site_row(int(fm.group(1), 16), int(bm.group(1), 16), site) if (fm and bm) else None
+                if row:
                     skip_mask = row[1]
                     after_mask = row[2]  # (game-code idea 138; None from an older file)
             unloaded = MEMBER_TEMPS_STATS[1]
@@ -2525,8 +2593,8 @@ def localize(index, hooks, reach, root, what, opts, out_dir, quiet=False, hand=N
         if (not closed or CLOSED_CALL_LIVENESS) and site is not None and written_name:
             mm = re.match(r'^(?:__imp__)?sub_([0-9A-F]{8})$', written_name)
             fm = re.match(r'^(?:__imp__)?sub_([0-9A-F]{8})$', me)
-            row = reg_liveness()['sites'].get(int(fm.group(1), 16), {}).get(site) if (mm and fm) else None
-            if row and row[0] == int(mm.group(1), 16):
+            row = site_row(int(fm.group(1), 16), int(mm.group(1), 16), site) if (mm and fm) else None
+            if row:
                 kept = [r for r in out_regs if reg_bit(r) is None or not (row[1] >> reg_bit(r) & 1)]
                 if len(kept) < len(out_regs):
                     k = 4 if closed else 0
@@ -3206,9 +3274,16 @@ def localize(index, hooks, reach, root, what, opts, out_dir, quiet=False, hand=N
                        f'  ::{root}(ctx, base);\n#else\n{native_body}\n#endif')
         ROOT_IN_SYMBOL[0] += 1
     # blur-nx (2026-11-16): the guest calls of the natives that make any (hand.txt calls=), after the declarations.
-    for m in hand_members:
-        if hand[m].get('calls'):
-            declarations.extend([''] + calls_struct(hand[m], member_set, externs, hand, member_refs))
+    # renut-ultimate (2026-12-17, PGR4's SDK natives ported to Katamari): every struct declared first. A struct names the
+    # struct of a member with a native that makes calls of its own (calls_struct: Native<Calls_X>), and the structs come in
+    # the members' order: Katamari's sub_82533278 (its struct first) calls sub_82534508 and sub_82532EC0 (theirs after it),
+    # 'undeclared identifier'. The names inside are in member templates (instantiated at the end of the unit), so an
+    # incomplete struct is enough there, whatever the order, cycles included. RENUT_CALLS_FORWARD=0: as before.
+    with_calls = [m for m in hand_members if hand[m].get('calls')]
+    if CALLS_FORWARD and len(with_calls) > 1:
+        declarations.extend([''] + ['struct Calls_%s;' % hand[m]['id'] for m in with_calls])
+    for m in with_calls:
+        declarations.extend([''] + calls_struct(hand[m], member_set, externs, hand, member_refs))
     hand_note = ('' if not hand_members else
                  '\n// Hand-written natives in front of their copies (app/src/cpu/hot/banjo_hand_natives.h): '
                  + ', '.join(hand_members) + '.\n// Registers the guard does not compare for this hook (they leave '
@@ -3491,6 +3566,8 @@ def main():
               f'{CALL_SKIPPED[3]} scratch vector stores left out of {CALL_SKIPPED[2]} indirect calls (stage 1d); '
               f'{CALL_SKIPPED[5]} left out of {CALL_SKIPPED[4]} member / native calls (game-code idea 106'
               f'{"" if CLOSED_CALL_LIVENESS else ": OFF"})')
+        print(f'localize_native: {EXTRA_TARGETS_STATS[0]} calls of second and third promoted targets by their own masks (game-code idea '
+              f'252{"" if EXTRA_TARGETS else ": OFF"})')
         print(f'localize_native: {LOOP_STATS[0]} pointer-chase prefetches (idea 52), {LOOP_STATS[1]} counted loops\' '
               f'barriers left out (idea 60), {LOOP_STATS[2]} hand-named prefetches (M-19, prefetch_rules.txt)')
         print(f'localize_native: {CONST_ARG_FORCED[0]} members with a constant argument forced inline (idea 34)')

@@ -184,6 +184,11 @@ struct RecompilerConfig {
   // select for the signed overflow case, without a branch. Same results on every platform. A divisor the compiler
   // knows keeps the C expression (it turns that into a multiplication).
   bool divInline = false;
+  // tekken6-nx: jump_table_reject_earlier_target. A detected table whose entries, after a run of targets inside the
+  // function, reach an address before the function's start is rejected as a whole (the bctr dispatches through CTR).
+  // Off (the base's rule): the run before that entry is kept as the table, and the later selectors fall into the
+  // default trap. Tekken 6's tables that end in an earlier function need it on.
+  bool jumpTableRejectEarlierTarget = false;
   // futari-nx (2026-10-26; port 55, from feedingfrenzy2-nx's SDK): VMX float results as the Xbox 360 gives them,
   // where the code generator wrote x86's (simde emulates x86 on AArch64 too, so the PC and the Switch builds agreed
   // with each other and not with the 360). Each its own key, so one can be put back. The helpers are in
@@ -223,8 +228,9 @@ struct RecompilerConfig {
   // guest's low doubleword, the 3.0 / 1.0 biases), the other types as they are (their default forms and
   // tools/vupkd3d_neon.py's NEON form). Project Gotham Racing 3's animation keys (sub_8225F8A8) are NORMPACKED64: with
   // the default form every animated translation decoded as garbage (a zero field as -768), the drivers' skeletons
-  // blew apart and the cockpit camera, at the driver's head, went under the road. Off by default.
-  bool vupkd3dPacked64Exact = false;
+  // blew apart and the cockpit camera, at the driver's head, went under the road. Off by default in pgr3-nx; on in the base
+  // since port 794 (the exact form; a game without type 6, as Beautiful Katamari, gets the same code).
+  bool vupkd3dPacked64Exact = true;
   bool fpscrMovesExact = false;
   bool extraInstructions = false;
   // renut-ultimate (2026-11-16, port 144; tw2de_nx's, ON by default at the user's word: "port the speed ups as on by

@@ -28,6 +28,7 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "renut_engine/gpu/ultimate.h"  // port 571: LatchUltimateSwitches
 #include "renut_engine/display_sync.h"  // sa2-nx (2026-10-28): LateInputGuardUs
 
 #include <rex/cvar.h>
@@ -66,8 +67,8 @@ REXCVAR_DEFINE_BOOL(blur_renut_done_lockfree, true, "Banjo/Renut",
                     "the done waiters as atomics, taking g_mutex only to wake one (with banjo_renut_done_notify_waiters). "
                     "false: g_mutex at every batch end, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// pgr4-nx (2026-12-05, the user's 24 h render-thread task; A/B 469): see RunRing.
-REXCVAR_DEFINE_BOOL(pgr4_render_hold_state_lock, true, "PGR4/Enhancements",
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task; A/B 250): see RunRing.
+REXCVAR_DEFINE_BOOL(renut_render_hold_state_lock, true, "Renut",
                     "Renut's render thread keeps State().mutex from one queued draw to the next when the next is "
                     "already published and takes it too (at most 8 in a row), instead of letting it go and taking it "
                     "again between them. Never while it waits for an item. false: each item takes it alone, as before")
@@ -80,6 +81,13 @@ REXCVAR_DEFINE_BOOL(banjo_renut_prefetch_next, true, "Banjo/Enhancements",
 REXCVAR_DEFINE_INT32(banjo_renut_ring_spin_us, 0, "Banjo/Renut",
                      "Experiment: microseconds Renut's render thread looks for new work before it sleeps on an empty "
                      "ring (0: sleeps at once)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(prototype_submit_spin_us, 0, "Banjo/Renut",
+                     "Port 675 (prototype-nx, 2026-12-06; off: a console A/B decides): the submit worker looks at its "
+                     "empty ring this many microseconds before it sleeps, so the drawing thread's next push finds it "
+                     "awake (no wake-up kernel call on the thread that limits the frame). The same items in the same "
+                     "order. 0: sleeps at once, as before")
+    .range(0, 2000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_renut_wake_batch, 16, "Banjo/Enhancements",
                      "Renut's render thread, when it has caught up and sleeps, is woken by the game's draws only once "
@@ -175,29 +183,56 @@ struct Item {
 
 // pgr4-nx (2026-12-08): see PrefetchItem.
 // Off by default: console e46 +0.2 % a draw (74 cycles), no gain (deltas average ~295 bytes: the six lines covered most).
-REXCVAR_DEFINE_BOOL(pgr4_ring_prefetch_whole_delta, false, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_ring_prefetch_whole_delta, false, "Renut",
                     "Renut's renderer: the render thread prefetches the next draw's whole capture delta (its length "
                     "given with the item, 24 lines at most), not its first six lines. Prefetches only. In-run A/B 519 "
                     "(off by default: no gain on the console)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 [[gnu::always_inline]] inline bool WholeDeltaPrefetchOn() {
-  static const bool on = REXCVAR_GET(pgr4_ring_prefetch_whole_delta);
+  static const bool on = REXCVAR_GET(renut_ring_prefetch_whole_delta);
   return on && banjo::renut_gpu::g_ab_off_plain != 519;
 }
-// pgr4-nx (2026-12-09, pgr4_ring_run_delta_lines, A/B 584): see RunRingDraws. Off by default (2026-12-10): no gain in
+// pgr4-nx (2026-12-09, renut_ring_run_delta_lines, A/B 584): see RunRingDraws. Off by default (2026-12-10): no gain in
 // two balanced A/Bs (e124 -0.10 %, se 0.09 %; e132 +0.01 %, se 0.08 %).
-REXCVAR_DEFINE_BOOL(pgr4_ring_run_delta_lines, false, "PGR4/Enhancements",
-                    "Renut's renderer, with pgr4_ring_draw_runs: a run keeps each draw's delta length, and the next "
+REXCVAR_DEFINE_BOOL(renut_ring_run_delta_lines, false, "Renut",
+                    "Renut's renderer, with renut_ring_draw_runs: a run keeps each draw's delta length, and the next "
                     "draw's whole delta (24 lines at most) is prefetched a draw ahead, not its first four lines; a "
                     "run's first draw and single items get their lines past six too (519's loop). Prefetches only. "
                     "In-run A/B 584")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 [[gnu::always_inline]] inline bool RunDeltaLinesOn() {
-  static const bool on = REXCVAR_GET(pgr4_ring_run_delta_lines);
+  static const bool on = REXCVAR_GET(renut_ring_run_delta_lines);
   return on && banjo::renut_gpu::g_ab_off_plain != 584;
+}
+// pgr3-nx (2026-12-02, the per-draw batch's #144; on this base 2026-12-14): the next draw's capture and delta lines asked for
+// into the L2 cache, not the L1: ten lines at once fill the A57's six L1 fill buffers, so the draw at hand waits behind them,
+// and the L1 has turned over by the time they are read. PGR3's console: -1.5 % render thread (11 of 11 windows).
+REXCVAR_DEFINE_BOOL(pgr3_ring_prefetch_l2, true, "PGR3/Renderer",
+                    "Renut's render thread asks for the next queued draw's lines into the L2 cache, not the L1. Prefetches only. "
+                    "In-run A/B 430")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool RingPrefetchL2On() {  // (the render thread's alone)
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsPgr3RingL2, [] {
+    static const bool on = REXCVAR_GET(pgr3_ring_prefetch_l2);
+    return on && banjo::renut_gpu::g_ab_off_plain != 430;
+  });
+}
+inline void PrefetchNextL2(const void *capture, const void *delta, uint32_t delta_lines) {
+  if (const auto *a = static_cast<const char *>(capture)) {
+    __builtin_prefetch(a, 0, 2);
+    __builtin_prefetch(a + 64, 0, 2);
+    __builtin_prefetch(a + 128, 0, 2);
+  }
+  if (const auto *b = static_cast<const char *>(delta))
+    for (uint32_t line = 0; line < delta_lines; ++line)
+      __builtin_prefetch(b + 64 * line, 0, 2);
 }
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_prefetch_next): the next item's data into the cache (its first lines).
 inline void PrefetchItem(const Item &item) {
+  if (RingPrefetchL2On()) {  // pgr3-nx (A/B 430)
+    PrefetchNextL2(item.prefetch[0], item.prefetch[1], 6);
+    return;
+  }
   if (const auto *a = static_cast<const char *>(item.prefetch[0])) {
     __builtin_prefetch(a);
     __builtin_prefetch(a + 64);
@@ -218,7 +253,7 @@ inline void PrefetchItem(const Item &item) {
       __builtin_prefetch(b + 256);
       __builtin_prefetch(b + 320);
     }
-    // pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_ring_prefetch_whole_delta, A/B 519): the rest of a delta the pusher
+    // pgr4-nx (2026-12-08, the 16.5 ms goal; renut_ring_prefetch_whole_delta, A/B 519): the rest of a delta the pusher
     // gave the length of (24 lines at most). A/B 518 found the captures' reads cold: with the game thread ~0.6 frame
     // ahead a capture is out of the L2 when read, and capping its lead (-3.2 % a draw) cost the game thread its waits;
     // the first six lines were asked for, a delta's chunks and constant groups run past them.
@@ -354,13 +389,13 @@ std::atomic<bool> g_accepting{false};            // started and not stopping: pu
 inline bool RingReady(uint64_t pos) {
   return g_ring[pos & (kRingSlots - 1)].seq.load(std::memory_order_acquire) == pos + 1;
 }
-// pgr4-nx (2026-12-05, the user's 24 h render-thread task; A/B 466): the next slot's readiness for PrefetchItem only,
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task; A/B 249): the next slot's readiness for PrefetchItem only,
 // read relaxed. The acquire (an LDAR on the A57) held every later load until that slot's line came over from the game
 // thread's core, which had just written it: the current item's draw waited on the next one's slot, 1.3 % of the render
 // thread's console samples (batch 5) on that one load. A stale answer only prefetches the wrong lines (nothing reads
 // them); the test before an item runs (RingReady) stays an acquire, and finds the line here by then.
 inline bool RingReadyHint(uint64_t pos) {
-  if (banjo::renut_gpu::g_ab_off_plain == 466) [[unlikely]]  // A/B 466: the acquire, as before
+  if (banjo::renut_gpu::g_ab_off_plain == 249) [[unlikely]]  // A/B 249: the acquire, as before
     return RingReady(pos);
   return g_ring[pos & (kRingSlots - 1)].seq.load(std::memory_order_relaxed) == pos + 1;
 }
@@ -371,7 +406,7 @@ inline bool RingReadySc(uint64_t pos) {
 }
 
 // ---------------------------------------------------------------------------
-// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_ring_draw_runs, A/B 530): the drawing thread's plain draws in runs of up to
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_ring_draw_runs, A/B 530): the drawing thread's plain draws in runs of up to
 // kRingRunDraws in one render ring slot, the render thread running them as one item. Each item cost the render thread
 // its slot's line from the game thread's core, its readiness tests, the next slot's prefetch and its sequence's store
 // (RunRing ~3.5 % of the render thread in run e54, its hottest lines on those), and the game thread a claim and a publish
@@ -382,14 +417,14 @@ inline bool RingReadySc(uint64_t pos) {
 // the run); the render thread as soon as it has caught up with it (it never waits on an open run). A draw whose count
 // lost to a close goes into a new run. The same items in the same order.
 // ---------------------------------------------------------------------------
-REXCVAR_DEFINE_BOOL(pgr4_ring_draw_runs, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_ring_draw_runs, true, "Renut",
                     "Renut's renderer: the drawing thread's draws go to the render ring in runs of up to six a slot, "
                     "run as one item by the render thread (claimed at the run's first draw: the same order). In-run "
                     "A/B 530")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// pgr4-nx (2026-12-08, pgr4_ring_draw_runs_12, A/B 531): up to 12 a run (four lines), 6 in A/B 531's off half.
-REXCVAR_DEFINE_BOOL(pgr4_ring_draw_runs_12, true, "PGR4/Enhancements",
-                    "Renut's renderer, with pgr4_ring_draw_runs: runs of up to twelve draws, not six. In-run A/B 531")
+// pgr4-nx (2026-12-08, renut_ring_draw_runs_12, A/B 531): up to 12 a run (four lines), 6 in A/B 531's off half.
+REXCVAR_DEFINE_BOOL(renut_ring_draw_runs_12, true, "Renut",
+                    "Renut's renderer, with renut_ring_draw_runs: runs of up to twelve draws, not six. In-run A/B 531")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 constexpr uint32_t kRingRunDraws = 12;
 // pgr4-nx (2026-12-10, the game thread's host code): the key read once into a plain flag (-1: not read yet), not a
@@ -398,7 +433,7 @@ inline int8_t g_ring_runs_12 = -1;
 inline uint32_t RingRunLimit() {
   int8_t twelve = g_ring_runs_12;
   if (twelve < 0) [[unlikely]]
-    twelve = g_ring_runs_12 = REXCVAR_GET(pgr4_ring_draw_runs_12) ? 1 : 0;
+    twelve = g_ring_runs_12 = REXCVAR_GET(renut_ring_draw_runs_12) ? 1 : 0;
   return twelve && banjo::renut_gpu::g_ab_off_plain != 531 ? 12u : 6u;
 }
 constexpr uint64_t kRunClosed = 1u << 7, kRunCount = 0x7Fu;
@@ -414,10 +449,35 @@ struct alignas(64) RingDrawRun {
 static_assert(sizeof(RingDrawRun) == 256, "a ring draw run is four lines");
 RingDrawRun *g_ring_runs = nullptr;          // one a ring slot (made by Start with the ring), or null: off
 std::atomic<uint64_t> g_open_run{0};         // the drawing thread's open run's position + 1, 0: none
-std::atomic<uintptr_t> g_ring_run_owner{0};  // the drawing thread (the first to push a plain draw)
-thread_local bool t_ring_run_owner = false;  // (off the Switch)
-uint64_t g_run_open_pos = UINT64_MAX;        // the drawing thread's own: its open run's position, UINT64_MAX: none
-uint32_t g_run_open_count = 0;
+// pgr3-nx (2026-12-14): the drawing thread, the first to push a plain draw, until another has pushed renut_ring_run_owner_turns draws with none
+// of its own among them: then that one is. It was the first for good: PGR3's first 22 seconds are drawn by a thread that ends
+// (one draw a frame), so its race's 3,400 draws a frame never went into a run (the 10 s line: "0 runs of 0 draws"). Its key
+// (ThreadKey: 64 bytes aligned at least) with the number of its state below in the low bits: each owner its own state, so one that
+// comes back as it is replaced shares no plain word with the next.
+std::atomic<uintptr_t> g_ring_run_owner{0};
+struct alignas(64) RingRunState {
+  uint64_t pos = UINT64_MAX;  // its open run's position, UINT64_MAX: none
+  uint32_t count = 0;
+  uint32_t limit = UINT32_MAX;  // the draws it may take, where fewer than every run's (RegisterOpenRun)
+};
+constexpr uintptr_t kRunStates = 64;  // (8 in pgr3-nx: a thread stopped in RingRunAppend for eight changes shared its state with a new owner)
+RingRunState g_ring_run_states[kRunStates];
+// renut-ultimate (audit, 2026-12-15): a key, so that a game this fails can have the first thread for good again (0).
+REXCVAR_DEFINE_INT32(renut_ring_run_owner_turns, 2048, "Renut",
+                     "Renut's renderer, with renut_ring_draw_runs: after how many draws pushed by other threads, none of the "
+                     "drawing thread's among them, the next thread to draw becomes the drawing thread (0: never, the first one "
+                     "for good). The same draws in the same order")
+    .range(0, 1 << 20)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline uint32_t RunOwnerTurns() {
+  static const uint32_t v = [] {
+    const int32_t turns = REXCVAR_GET(renut_ring_run_owner_turns);
+    return turns > 0 ? uint32_t(turns) : UINT32_MAX;
+  }();
+  return v;
+}
+std::atomic<uint32_t> g_ring_run_others{0};  // the draws other threads pushed since the owner's last new run
+std::atomic<uint64_t> g_ring_run_turns{0};   // the owner changes so far (the 10 s line's)
 // The 10 s line's: runs published, their draws, and who closed them (full, the drawing thread before another push of
 // its own, another thread before its push, the render thread having caught up).
 std::atomic<uint64_t> g_ring_runs_done{0}, g_ring_run_draws{0}, g_ring_run_closes[4];
@@ -426,7 +486,7 @@ inline int8_t g_ring_draw_runs_on = -1;
 inline bool RingDrawRunsOn() {
   int8_t on = g_ring_draw_runs_on;
   if (on < 0) [[unlikely]]
-    on = g_ring_draw_runs_on = REXCVAR_GET(pgr4_ring_draw_runs) ? 1 : 0;
+    on = g_ring_draw_runs_on = REXCVAR_GET(renut_ring_draw_runs) ? 1 : 0;
   return on && banjo::renut_gpu::g_ab_off_plain != 530;
 }
 bool CloseRingRun(uint64_t pos, int who, bool wake);  // below
@@ -442,7 +502,9 @@ uint64_t g_items_queued = 0;
 std::atomic<uint64_t> g_items_done{0};  // blur-nx (2026-11-17, audit #12): see g_done_waiters
 uint64_t g_frames_queued = 0;
 uint64_t g_frames_done = 0;
-uint64_t g_fences_done = 0;  // fence completions written, plus callbacks reached
+// Fence completions written, plus callbacks reached. Written under g_mutex; port 563 (fnv-nx): atomic, so FenceProgress
+// reads it without the lock.
+std::atomic<uint64_t> g_fences_done{0};
 uint64_t g_callbacks_reached = 0;
 uint64_t g_callbacks_run = 0;
 // Fence completions waiting for their callbacks, in order.
@@ -450,14 +512,40 @@ struct PendingFence {
   u32 completion_va;
   u32 fence;
   uint64_t after_callback;
+  uint64_t after_reads = 0;  // pgr3-nx (2026-12-02, #119): the deferred reads it waits for (NoteDeferredReads)
 };
 std::vector<PendingFence> g_pending_fences;
+// pgr3-nx (2026-12-02, #119): the deferred reads handed over and done (under g_mutex).
+uint64_t g_reads_wanted = 0, g_reads_done = 0;
+// pgr3-nx (2026-12-14): frames done and callback markers reached that the game hears of once the reads before them are done, in
+// order (under g_mutex). The render thread waited for those reads at each frame's end first, and the frame's last kick hands some
+// over right before it: 29.5 fps against 29.9 on a grid at 30.
+struct PendingMark {
+  uint64_t after_reads;
+  uint64_t callback;  // the marker's number, or 0: a frame
+};
+std::deque<PendingMark> g_pending_marks;
+void TellMarkLocked(const PendingMark &m) {
+  if (m.callback) {
+    g_callbacks_reached = std::max(g_callbacks_reached, m.callback);
+    g_fences_done.fetch_add(1, std::memory_order_release);  // wakes WaitForFenceProgress: a callback to run
+  } else {
+    ++g_frames_done;
+  }
+}
+// Now, or after the reads handed over so far; requires g_mutex.
+void MarkLocked(uint64_t callback) {
+  if (g_pending_marks.empty() && g_reads_done >= g_reads_wanted)
+    TellMarkLocked({0, callback});
+  else
+    g_pending_marks.push_back({g_reads_wanted, callback});
+}
 
 // Requires g_mutex.
 void WriteFence(u32 completion_va, u32 fence) {
   if (auto *word = GuestPtr<be_u32>(completion_va))
     *word = fence;
-  ++g_fences_done;
+  g_fences_done.fetch_add(1, std::memory_order_release);
 }
 
 // Render thread only: time spent running work since the last frame ended, and
@@ -586,7 +674,7 @@ void RunRing() {
     }
     size_t n = 0;
     Clock::time_point item_start = start;
-    // pgr4-nx (2026-12-05, the user's 24 h render-thread task; pgr4_render_hold_state_lock, A/B 469): State().mutex
+    // pgr4-nx (2026-12-05, the user's 24 h render-thread task; renut_render_hold_state_lock, A/B 250): State().mutex
     // kept from one locked plain item (a queued draw, clear or resolve) to the next when the next is already published
     // and is one too, at most kHoldItems in a row: each item took and let go of it (mutexLock / mutexUnlock, their
     // barriers between two draws' loads: ~1.5 % of the render thread in the batch 5 console profile). banjo-nx's try of
@@ -594,7 +682,7 @@ void RunRing() {
     // for the next item, which a game thread's hook, waiting on the lock, was to queue. This one lets go before any
     // wait (the next item is published, or the lock goes), and before any other item (an unlocked item takes the lock
     // itself); a thread that wants the lock waits at most kHoldItems items.
-    static const bool hold_on = REXCVAR_GET(pgr4_render_hold_state_lock);
+    static const bool hold_on = REXCVAR_GET(renut_render_hold_state_lock);
     constexpr uint32_t kHoldItems = 8;
     std::unique_lock<std::mutex> held;
     uint32_t held_items = 0;
@@ -602,13 +690,13 @@ void RunRing() {
       RingSlot &slot = g_ring[pos & (kRingSlots - 1)];
       if (prefetch && RingReadyHint(pos + 1))
         PrefetchItem(g_ring[(pos + 1) & (kRingSlots - 1)].item);
-      // pgr4-nx (2026-12-05, A/B 466): the slot after the next asked for now, so that the next item's test finds it
+      // pgr4-nx (2026-12-05, A/B 249): the slot after the next asked for now, so that the next item's test finds it
       // here (the item's draw is microseconds; the game thread has long published it while the render thread is behind).
-      if (prefetch && banjo::renut_gpu::g_ab_off_plain != 466)
+      if (prefetch && banjo::renut_gpu::g_ab_off_plain != 249)
         __builtin_prefetch(&g_ring[(pos + 2) & (kRingSlots - 1)]);
       if (!batch_clock)
         g_item_start = item_start;
-      if (held.owns_lock()) {  // A/B 469: the lock kept from the item before (this one is a locked plain item)
+      if (held.owns_lock()) {  // A/B 250: the lock kept from the item before (this one is a locked plain item)
         ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kRunItem);
         slot.item.plain(slot.item.arg);
         ++held_items;
@@ -629,9 +717,9 @@ void RunRing() {
         g_busy += end - item_start;
         item_start = end;
       }
-      // A/B 469: keep the lock (or take it now, before the next item, which then runs under it) only for a published
+      // A/B 250: keep the lock (or take it now, before the next item, which then runs under it) only for a published
       // locked plain item next, within the run and the hold's limit; else let it go.
-      if (hold_on && banjo::renut_gpu::g_ab_off_plain != 469 && n < kRingRun && held_items < kHoldItems &&
+      if (hold_on && banjo::renut_gpu::g_ab_off_plain != 250 && n < kRingRun && held_items < kHoldItems &&
           RingReady(pos)) {
         const Item &next = g_ring[pos & (kRingSlots - 1)].item;
         if (next.plain && next.locked) {
@@ -761,6 +849,9 @@ void StartSubmitWorker();  // ssasr-nx (2026-11-27, the thread batch T1): below
 
 void Start() {
   std::call_once(g_start_once, [] {
+    // Port 571 (pgr4-nx's latched switches, ultimate.h Ult()): latched here, before the render thread is made, so it and
+    // every thread queuing to it read finished values (Ult()'s first read latches them too, as a fallback).
+    banjo::renut_gpu::LatchUltimateSwitches();
     InstallLateInput();  // banjo-nx (2026-10-19, banjo_late_input): the delay function (it reads the key per frame)
     std::lock_guard lock(g_mutex);
     g_running = true;
@@ -773,7 +864,7 @@ void Start() {
       g_ring = new RingSlot[kRingSlots];
       for (uint64_t i = 0; i < kRingSlots; ++i)
         g_ring[i].seq.store(i, std::memory_order_relaxed);
-      if (REXCVAR_GET(pgr4_ring_draw_runs))
+      if (REXCVAR_GET(renut_ring_draw_runs))
         g_ring_runs = new RingDrawRun[kRingSlots];  // pgr4-nx (A/B 530)
       StartSubmitWorker();  // ssasr-nx (2026-11-27, the thread batch T1): before anything is accepted
       g_accepting.store(true, std::memory_order_release);
@@ -815,24 +906,28 @@ void WakeForWaitLocked() {
 std::atomic<void (*)()> g_before_push{nullptr};
 // banjo-nx (2026-11-23, banjo_renut_tile_twin_merge): a second one (queued.cpp's held tile twin), called first.
 std::atomic<void (*)()> g_before_push2{nullptr};
+// Port 796 (queued.cpp's held resolve clears): a third, called before the other two, armed only while a clear is held.
+std::atomic<void (*)()> g_before_push3{nullptr};
+const std::atomic<bool> *g_before_push3_armed = nullptr;
 
-// pgr4-nx (2026-12-11, the main game thread's host code; pgr4_push_hot_line, A/B 611): every plain push read
+// pgr4-nx (2026-12-11, the main game thread's host code; renut_push_hot_line, A/B 611): every plain push read
 // ssasr_host50's #1 and its latch, LockfreeOn's config, RingDrawRunsOn's and RingRunLimit's flags and the A/B word
 // (530, 531), and the two hooks' pointers; with the tile twin merge's hook set (PGR4), t_render_thread too (a call,
 // __aarch64_read_tp) and the hook itself (FlushHeldTwin: 0.15 % of e153's main thread), which returns at once unless a
 // draw is held. Now the switches from one line (RefreshPushHot, once a frame, once the ring has started) with the
 // hooks' presence (set where they are) and hook 2's armed flag (g_twin_holding): unarmed, the hook is not called (it
 // would have returned at its first test). Off: as before.
-REXCVAR_DEFINE_BOOL(pgr4_push_hot_line, true, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_push_hot_line, true, "Renut",
                     "Renut's renderer: the draw push's switches read from one cache line, and the tile twin hook "
                     "called only when a draw is held. Off: as before. In-run A/B 611")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 struct alignas(64) PushHot {
-  bool on = false;          // pgr4_push_hot_line, the ring started, not A/B 611's off half (RefreshPushHot)
+  bool on = false;          // renut_push_hot_line, the ring started, not A/B 611's off half (RefreshPushHot)
   bool plain = false;       // ssasr_host50 #1 and LockfreeOn()
   bool runs = false;        // RingDrawRunsOn() (A/B 530's half in it)
   bool hook1 = false;       // g_before_push set (SetBeforePushHook)
   bool hook2 = false;       // g_before_push2 set (SetBeforePushHook2)
+  bool hook3 = false;       // port 796: g_before_push3 set (SetBeforePushHook3)
   uint32_t run_limit = 12;  // RingRunLimit() (A/B 531's half in it)
   const std::atomic<bool> *hook2_armed = nullptr;  // SetBeforePushHook2's 'armed'
 };
@@ -841,6 +936,9 @@ PushHot g_push_hot;
 // call at every push on the Switch, __aarch64_read_tp, for two hooks that are null in a race). The same calls.
 [[gnu::always_inline]] inline void BeforePush() {
   const PushHot &ph = g_push_hot;
+  // Port 796: the held resolve clears first (their hook returns at once unless armed; set only with the key on).
+  if (ph.hook3 && g_before_push3_armed->load(std::memory_order_relaxed) && !t_render_thread) [[unlikely]]
+    g_before_push3.load(std::memory_order_relaxed)();
   if (ph.on) {
     // (A/B 611) hook 2 unarmed would return at once: as if no hook were set
     if (!ph.hook1 && !(ph.hook2 && (!ph.hook2_armed || ph.hook2_armed->load(std::memory_order_relaxed)))) [[likely]]
@@ -964,7 +1062,14 @@ void SubmitPublish(SubSlot *slot, uint64_t pos);
 // after it. One claim, one line and one publish for up to six draws instead of one each (the push's cost was its
 // line traffic: the load after its stlr, 30 % of its samples, and its slot's sequence, 10 %). The worker hands each
 // draw on as its own item, as the draw pushes did: the same items in the same order.
-constexpr u32 kRunDraws = 6;
+// Port 745 (blacklight_reswitch, 2026-12-04): its game gained 0.4-0.9 frames a second with runs of 14 draws (fewer claims
+// and publishes on the drawing thread); 30 lost 1.8 (the render thread fed later). RENUT_SUBMIT_RUN_DRAWS (CMake), 6 here
+// as before: a port measures its own (14 makes a run four lines, the pool 1 MB instead of 512 KB).
+#ifndef RENUT_SUBMIT_RUN_DRAWS
+#define RENUT_SUBMIT_RUN_DRAWS 6
+#endif
+constexpr u32 kRunDraws = RENUT_SUBMIT_RUN_DRAWS;
+static_assert(kRunDraws == 6 || kRunDraws == 14, "RENUT_SUBMIT_RUN_DRAWS: 6 (two lines a run) or 14 (four)");
 struct alignas(64) DrawRun {
   void (*fn)(void *) = nullptr;
   void (*pre)(void *) = nullptr;
@@ -975,7 +1080,7 @@ struct alignas(64) DrawRun {
     const void *prefetch1;
   } draw[kRunDraws] = {};
 };
-static_assert(sizeof(DrawRun) == 128, "a draw run is two lines");
+static_assert(sizeof(DrawRun) == (kRunDraws == 6 ? 128 : 256), "a draw run is two lines, or four");
 constexpr uint64_t kRuns = kSubSlots;  // (as many as the slots: a run's buffer is free again before its slot is)
 DrawRun *g_runs = nullptr;
 std::atomic<uintptr_t> g_run_owner{0};  // the one thread that makes runs (the first to push a staged draw)
@@ -1078,7 +1183,9 @@ template <typename Fill>
     const uint64_t seq = slot->seq.load(std::memory_order_acquire);
     const int64_t diff = int64_t(seq - pos);
     if (diff == 0) {
-      if (g_enqueue.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed))
+      // renut-ultimate (audit, 2026-12-15): sequentially consistent, against RegisterOpenRun's store and this load's fellow
+      // (CloseEarlierRun): of a claim and a run being opened at least one sees the other.
+      if (g_enqueue.compare_exchange_weak(pos, pos + 1, std::memory_order_seq_cst, std::memory_order_relaxed))
         break;
     } else if (diff < 0) {
       // Full: the render thread is kRingSlots items behind.
@@ -1191,13 +1298,17 @@ template <typename Fill>
   }
 }
 
-// pgr4-nx (2026-12-08, A/B 530): see pgr4_ring_draw_runs.
-inline bool RingRunOwnerIsMe() {
+// pgr4-nx (2026-12-08, A/B 530): see renut_ring_draw_runs.
+inline uintptr_t ThreadKey() {  // pgr3-nx: this thread's, at least 64 bytes aligned
 #if defined(__SWITCH__) && defined(__aarch64__)
-  return g_ring_run_owner.load(std::memory_order_relaxed) == ThreadRegion();
+  return ThreadRegion();
 #else
-  return t_ring_run_owner;
+  alignas(64) static thread_local char key;
+  return reinterpret_cast<uintptr_t>(&key);
 #endif
+}
+inline bool RingRunOwnerIsMe() {
+  return (g_ring_run_owner.load(std::memory_order_relaxed) & ~(kRunStates - 1)) == ThreadKey();
 }
 // A run's draws, run as one item (the first one's lines were asked for by PrefetchItem; each next one's here).
 void RunRingDraws(void *arg) {
@@ -1206,7 +1317,7 @@ void RunRingDraws(void *arg) {
   // pgr4-nx (2026-12-09, A/B 556): the run's later lines (draws 3-6, 7-10, 11: the drawing thread wrote them, so
   // each was a cross-core miss when the loop below first read an entry there, ~0.4 % of the line bench's render thread
   // in e86) asked for at once. The run is closed: its first n entries are final.
-  if (banjo::renut_gpu::g_ab_off_plain != 556) {
+  if (banjo::renut_gpu::g_ab_off_plain != 556 && ::banjo::renut_gpu::DrawRound3KeepsOn()) {  // (port 659)
     const char *const lines = reinterpret_cast<const char *>(&run);
     if (n > 3)
       __builtin_prefetch(lines + 64);
@@ -1223,7 +1334,9 @@ void RunRingDraws(void *arg) {
   // constant groups' copies in DeviceForDraw waited on lines 4 and 5 (~14 % of its samples in e121).
   const bool delta_lines = RunDeltaLinesOn();
   for (uint32_t i = 0; i < n; ++i) {
-    if (next_prefetch && i + 1 < n) {
+    if (next_prefetch && i + 1 < n && RingPrefetchL2On()) {  // pgr3-nx (A/B 430)
+      PrefetchNextL2(run.draw[i + 1].arg, run.draw[i + 1].prefetch1, 6);
+    } else if (next_prefetch && i + 1 < n) {
       if (const auto *a = static_cast<const char *>(run.draw[i + 1].arg)) {
         __builtin_prefetch(a);
         __builtin_prefetch(a + 64);
@@ -1280,30 +1393,59 @@ bool CloseRingRun(uint64_t pos, int who, bool wake) {
   PublishRingRun(pos, uint32_t(s & kRunCount), wake);
   return true;
 }
-// Before any push to the render ring: the drawing thread's open run closed and published first, so that nothing pushed
-// now is overtaken by a draw the run takes later.
-[[gnu::always_inline]] inline void CloseOpenRunBeforePush() {
+// In any push to the render ring, once it has its place 'pos': the drawing thread's open run in front of it closed and
+// published, so that nothing pushed now is overtaken by a draw the run takes later.
+// renut-ultimate (audit, 2026-12-15): after the claim, not before it: the drawing thread may have claimed a run's place and
+// not yet shown the run (RegisterOpenRun) when this looked, this push then took a later place, and the run went on
+// taking draws in front of it (tools/tests/ring_draw_runs_test.py found one in 240,000 draws). Now either this sees the
+// run, or the drawing thread sees this claim and keeps that run to the draw at hand.
+[[gnu::always_inline]] inline void CloseEarlierRun(uint64_t pos) {
   if (!g_ring_runs) [[likely]]
     return;
-  if (const uint64_t open = g_open_run.load(std::memory_order_acquire))
+  const uint64_t open = g_open_run.load(std::memory_order_seq_cst);
+  if (open && open - 1 < pos)
     CloseRingRun(open - 1, RingRunOwnerIsMe() ? 1 : 2, true);
+}
+// renut-ultimate (audit, 2026-12-15): the run at 'pos' into g_open_run, whatever stands there closed first. While the drawing
+// thread changes, the old one may still be opening a run: a plain store let the one name hide the other run, which no push
+// closed any more, so that a later draw of it went before an item pushed ahead of it (tools/tests/ring_draw_runs_test.py: 2
+// draws in 433 changes). At most one run is open and named now, and a draw is in no other. False when another push has
+// taken a place after the run's already: it may not have seen the run (CloseEarlierRun), so the run takes one draw only.
+bool RegisterOpenRun(uint64_t pos) {
+  for (;;) {
+    uint64_t open = g_open_run.load(std::memory_order_acquire);
+    if (open) [[unlikely]] {
+      CloseRingRun(open - 1, 2, true);
+      g_open_run.compare_exchange_strong(open, 0, std::memory_order_acq_rel);  // (one the render thread closed before it stood there)
+      open = 0;
+    }
+    if (g_open_run.compare_exchange_strong(open, pos + 1, std::memory_order_seq_cst))
+      return g_enqueue.load(std::memory_order_seq_cst) == pos + 1;
+  }
 }
 // The drawing thread's draw into its run (a new one claimed when none is open): false when this thread is not the
 // drawing thread or no slot could be claimed (the caller pushes the draw as before).
 bool RingRunAppend(void (*fn)(void *), void *arg, const void *prefetch1, uint16_t prefetch1_lines) {
-  if (!RingRunOwnerIsMe()) {
-    uintptr_t none = 0;
-#if defined(__SWITCH__) && defined(__aarch64__)
-    if (!g_ring_run_owner.compare_exchange_strong(none, ThreadRegion(), std::memory_order_relaxed))
+  const uintptr_t me = ThreadKey();
+  uintptr_t owner = g_ring_run_owner.load(std::memory_order_relaxed);
+  if ((owner & ~(kRunStates - 1)) != me) [[unlikely]] {
+    const uint32_t turns = RunOwnerTurns();
+    if (owner && (turns == UINT32_MAX || g_ring_run_others.fetch_add(1, std::memory_order_relaxed) + 1 < turns))
       return false;
-#else
-    if (!g_ring_run_owner.compare_exchange_strong(none, 1, std::memory_order_relaxed))
+    // (The last owner pushed none for that many draws; its open run, if any, was closed by the pushes since.)
+    const uintptr_t next = me | (owner ? ((owner & (kRunStates - 1)) + 1) & (kRunStates - 1) : 0);
+    if (!g_ring_run_owner.compare_exchange_strong(owner, next, std::memory_order_acq_rel))
       return false;
-    t_ring_run_owner = true;
-#endif
+    // renut-ultimate (audit, 2026-12-15): its state emptied once it is the owner, not before the exchange: two threads
+    // at the turn together name the same state, and the one that lost emptied it under the one that had won.
+    g_ring_run_states[next & (kRunStates - 1)] = {};
+    g_ring_run_others.store(0, std::memory_order_relaxed);
+    g_ring_run_turns.fetch_add(1, std::memory_order_relaxed);
+    owner = next;
   }
+  RingRunState &mine = g_ring_run_states[owner & (kRunStates - 1)];
   for (int attempt = 0; attempt < 3; ++attempt) {
-    if (g_run_open_pos == UINT64_MAX) {
+    if (mine.pos == UINT64_MAX) {
       uint64_t pos;
       RingSlot *slot = ClaimRingSlot(pos);
       if (!slot)
@@ -1311,29 +1453,37 @@ bool RingRunAppend(void (*fn)(void *), void *arg, const void *prefetch1, uint16_
       RingDrawRun &fresh = g_ring_runs[pos & (kRingSlots - 1)];
       fresh.fn = fn;
       fresh.state.store((pos + 1) << 8, std::memory_order_release);
-      g_open_run.store(pos + 1, std::memory_order_release);
-      g_run_open_pos = pos;
-      g_run_open_count = 0;
+      mine.limit = RegisterOpenRun(pos) ? UINT32_MAX : 1u;
+      mine.pos = pos;
+      mine.count = 0;
+      if (g_ring_run_others.load(std::memory_order_relaxed)) [[unlikely]]  // pgr3-nx: the owner still draws
+        g_ring_run_others.store(0, std::memory_order_relaxed);
     }
-    RingDrawRun &run = g_ring_runs[g_run_open_pos & (kRingSlots - 1)];
+    RingDrawRun &run = g_ring_runs[mine.pos & (kRingSlots - 1)];
     if (run.fn != fn) {
-      CloseRingRun(g_run_open_pos, 1, true);
-      g_run_open_pos = UINT64_MAX;
+      CloseRingRun(mine.pos, 1, true);
+      mine.pos = UINT64_MAX;
       continue;
     }
-    const uint32_t k = g_run_open_count;
+    const uint32_t k = mine.count;
+    uint64_t expect = ((mine.pos + 1) << 8) | k;
+    // renut-ultimate (audit, 2026-12-15): looked at before the draw goes in: a thread replaced as the drawing thread while
+    // it was here may find the slot holding a later owner's run. (The exchange below takes this line anyway.)
+    if (run.state.load(std::memory_order_acquire) != expect) [[unlikely]] {
+      mine.pos = UINT64_MAX;  // closed by another thread or the render thread: a new run
+      continue;
+    }
     run.draw[k].arg = arg;
     run.draw[k].prefetch1 = prefetch1;
     run.lines[k] = uint8_t(prefetch1_lines < 255u ? prefetch1_lines : 255u);  // pgr4-nx (A/B 584)
-    uint64_t expect = ((g_run_open_pos + 1) << 8) | k;
     if (run.state.compare_exchange_strong(expect, expect + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-      if (++g_run_open_count >= (g_push_hot.on ? g_push_hot.run_limit : RingRunLimit())) {  // (A/B 611)
-        CloseRingRun(g_run_open_pos, 0, true);
-        g_run_open_pos = UINT64_MAX;
+      if (++mine.count >= std::min(mine.limit, g_push_hot.on ? g_push_hot.run_limit : RingRunLimit())) {  // (A/B 611)
+        CloseRingRun(mine.pos, 0, true);
+        mine.pos = UINT64_MAX;
       }
       return true;
     }
-    g_run_open_pos = UINT64_MAX;  // closed by another thread or the render thread: a new run
+    mine.pos = UINT64_MAX;  // closed by another thread or the render thread: a new run
   }
   return false;
 }
@@ -1343,11 +1493,11 @@ template <typename Fill>
   // ssasr-nx (2026-11-27, the thread batch T1): the submit ring first, while it is on (the worker pushes here itself).
   if (SubmitRouted())
     return SubmitPushWith(fill, draw, nullptr);
-  CloseOpenRunBeforePush();  // pgr4-nx (A/B 530)
   uint64_t pos;
   RingSlot *const slot = ClaimRingSlot(pos);
   if (!slot)
     return false;
+  CloseEarlierRun(pos);  // pgr4-nx (A/B 530)
   fill(slot->item);
   PublishRingSlot(slot, pos, draw);
   return true;
@@ -1405,7 +1555,21 @@ void SubmitRun() {
   t_submit_worker = true;
   banjo::renut_gpu::OnSubmitWorkerStart(REXCVAR_GET(ssasr_submit_worker_core));
   uint64_t pos = g_sub_dequeue.load(std::memory_order_relaxed);
+  static const int spin_us = REXCVAR_GET(prototype_submit_spin_us);  // port 675
   for (;;) {
+    // Port 675 (prototype-nx, 2026-12-06, run98: the drawing thread woke this worker ~2,100 times a second, each a
+    // kernel call on the thread that limits the frame): with the ring empty the worker first looks at it for a few
+    // microseconds (its own core), so the next draw usually finds it awake and wakes nobody.
+    if (spin_us > 0 && !SubReady(pos)) {
+      const Clock::time_point until = Clock::now() + std::chrono::microseconds(spin_us);
+      do {
+        for (int i = 0; i < 32 && !SubReady(pos); ++i) {
+#if defined(__aarch64__)
+          __asm__ volatile("yield");
+#endif
+        }
+      } while (!SubReady(pos) && !g_sub_stop.load(std::memory_order_acquire) && Clock::now() < until);
+    }
     if (!SubReady(pos)) {
       g_sub_waiting.store(true, std::memory_order_seq_cst);
       g_sub_sleeps.fetch_add(1, std::memory_order_relaxed);
@@ -1505,7 +1669,7 @@ void StartSubmitWorker() {
   banjo::renut_gpu::StartLongLivedThread(SubmitRun, 256 * 1024);
   g_push_config.submit = true;
   RGPU_INFO("Submit worker started (ssasr_submit_worker): the game's pushes go through it to the render thread{}",
-            g_runs ? "; staged draws in runs of up to 6 (ssasr_draw_runs)" : "");
+            g_runs ? fmt::format("; staged draws in runs of up to {} (ssasr_draw_runs)", kRunDraws) : std::string());
 }
 
 // A thread about to wait for the render thread (WakeForWaitLocked): a sleeping worker with items is woken (it then
@@ -1618,6 +1782,12 @@ void SetBeforePushHook(void (*hook)()) {
   g_before_push.store(hook, std::memory_order_relaxed);
 }
 
+void SetBeforePushHook3(void (*hook)(), const std::atomic<bool> *armed) {  // port 796
+  g_before_push3_armed = armed;
+  g_before_push3.store(hook, std::memory_order_relaxed);
+  g_push_hot.hook3 = hook != nullptr && armed != nullptr;
+}
+
 void SetBeforePushHook2(void (*hook)(), const std::atomic<bool> *armed) {
   g_push_hot.hook2_armed = armed;  // pgr4-nx (2026-12-11, A/B 611)
   g_push_hot.hook2 = hook != nullptr;
@@ -1625,7 +1795,7 @@ void SetBeforePushHook2(void (*hook)(), const std::atomic<bool> *armed) {
 }
 
 void RefreshPushHot() {  // pgr4-nx (2026-12-11, A/B 611): once a frame (queued.cpp's RefreshDrawHot)
-  static const bool key = REXCVAR_GET(pgr4_push_hot_line);
+  static const bool key = REXCVAR_GET(renut_push_hot_line);
   PushHot &h = g_push_hot;
   h.plain = ::ssasr::host50::On(1) && LockfreeOn();
   h.runs = RingDrawRunsOn();
@@ -1698,7 +1868,7 @@ void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function
 }
 
 // ---------------------------------------------------------------------------
-// pgr4-nx (2026-12-08, the 16.5 ms goal; pgr4_kick_copies_off_thread, A/B 526): the kick's vertex fetch copies
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_kick_copies_off_thread, A/B 526): the kick's vertex fetch copies
 // (FlushVertexFillsLocked's g_copy_fills: PGR4's rewritten buffer, ~2 MB a frame, the memcpy ~2.8 % of the render thread
 // in cmp_e50_b) made by a helper on the command stage's core (~55 % idle in the race) while the render thread goes on
 // with the next draws. The kick's submit (the stage's StageKickCall, PublishAll) waits for the job's ticket, and the job
@@ -1710,7 +1880,7 @@ void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function
 // faster without the copies (the helper's ~2 MB a frame went through the same shared L2 and memory while it worked) and
 // the kick's submit waited for the helper.
 // ---------------------------------------------------------------------------
-REXCVAR_DEFINE_BOOL(pgr4_kick_copies_off_thread, false, "PGR4/Enhancements",
+REXCVAR_DEFINE_BOOL(renut_kick_copies_off_thread, false, "Renut",
                     "Renut's renderer, deko3d: a kick's vertex fetch copies are made by a helper thread on the command "
                     "stage's core instead of the render thread; the kick's submit waits for them, and so does anything "
                     "that tells the game the GPU has moved on (fences, drains, frames). Exact. In-run A/B 526")
@@ -1828,7 +1998,7 @@ private:
 
 bool KickCopierOn() {
 #if defined(PLUME_DEKO3D) && defined(__aarch64__)
-  static const bool on = REXCVAR_GET(pgr4_kick_copies_off_thread);
+  static const bool on = REXCVAR_GET(renut_kick_copies_off_thread);
   return on && banjo::renut_gpu::g_ab_off_plain != 526;
 #else
   return false;
@@ -1849,10 +2019,11 @@ void QueueFenceCompletion(u32 completion_va, u32 fence, uint64_t after_callback)
     {
       std::lock_guard lock(g_mutex);
       // Fences complete in order: behind one still waiting, this one waits too.
-      if (g_pending_fences.empty() && after_callback <= g_callbacks_run)
+      // pgr3-nx (2026-12-02, #119): and after the reads handed to another thread before it.
+      if (g_pending_fences.empty() && after_callback <= g_callbacks_run && g_reads_done >= g_reads_wanted)
         WriteFence(completion_va, fence);
       else
-        g_pending_fences.push_back({completion_va, fence, after_callback});
+        g_pending_fences.push_back({completion_va, fence, after_callback, g_reads_wanted});
       wake = g_done_waiters > 0 || DoneNotifyAll();  // banjo-nx (from sa2-nx)
     }
     if (wake)
@@ -1866,8 +2037,7 @@ void QueueCallbackMarker(uint64_t seq) {
     bool wake;
     {
       std::lock_guard lock(g_mutex);
-      g_callbacks_reached = std::max(g_callbacks_reached, seq);
-      ++g_fences_done;  // wakes WaitForFenceProgress: there is a callback to run
+      MarkLocked(seq);  // pgr3-nx (#119): and the conversions handed to the ring cleaner done
       wake = g_done_waiters > 0 || DoneNotifyAll();  // banjo-nx (from sa2-nx)
     }
     if (wake)
@@ -1880,38 +2050,82 @@ uint64_t CallbacksReached() {
   return g_callbacks_reached;
 }
 
+// The pending fences whose callbacks have run and whose deferred reads are done, in order (under g_mutex).
+void WritePendingFencesLocked() {
+  size_t written = 0;
+  for (; written < g_pending_fences.size(); ++written) {
+    const PendingFence &p = g_pending_fences[written];
+    if (p.after_callback > g_callbacks_run || p.after_reads > g_reads_done)  // pgr3-nx (#119): the reads too
+      break;
+    WriteFence(p.completion_va, p.fence);
+  }
+  g_pending_fences.erase(g_pending_fences.begin(), g_pending_fences.begin() + written);
+}
+
 void CallbacksRun(uint64_t seq) {
   bool wake;
   {
     std::lock_guard lock(g_mutex);
     g_callbacks_run = std::max(g_callbacks_run, seq);
-    size_t written = 0;
-    for (; written < g_pending_fences.size(); ++written) {
-      const PendingFence &p = g_pending_fences[written];
-      if (p.after_callback > g_callbacks_run)
-        break;
-      WriteFence(p.completion_va, p.fence);
-    }
-    g_pending_fences.erase(g_pending_fences.begin(), g_pending_fences.begin() + written);
+    WritePendingFencesLocked();
     wake = g_done_waiters > 0 || DoneNotifyAll();  // banjo-nx (from sa2-nx)
   }
   if (wake)
     g_done_cv.notify_all();
 }
 
-bool WaitForFenceProgress(std::chrono::milliseconds timeout) {
+// pgr3-nx (2026-12-02, #119): render_thread.h.
+void NoteDeferredReads(uint64_t seq) {
+  std::lock_guard lock(g_mutex);
+  g_reads_wanted = std::max(g_reads_wanted, seq);
+}
+void DeferredReadsDone(uint64_t seq) {
+  bool wake;
+  {
+    std::lock_guard lock(g_mutex);
+    g_reads_done = std::max(g_reads_done, seq);
+    while (!g_pending_marks.empty() && g_pending_marks.front().after_reads <= g_reads_done) {
+      TellMarkLocked(g_pending_marks.front());
+      g_pending_marks.pop_front();
+    }
+    WritePendingFencesLocked();
+    wake = g_done_waiters > 0 || DoneNotifyAll();
+  }
+  if (wake)
+    g_done_cv.notify_all();
+}
+
+namespace {
+// 'seen' null: the count as the lock is taken (the form before port 563).
+bool WaitForFenceProgressFrom(const uint64_t *seen_before, std::chrono::milliseconds timeout) {
   BeforePush();  // vivapinata-nx (2026-11-11): nothing waits on work still held back
   FlushRunIfOwner();  // ssasr-nx (the thread batch F3)
   std::unique_lock lock(g_mutex);
   if (!g_running || g_stopping)
     return false;
-  const uint64_t seen = g_fences_done;
+  const uint64_t seen = seen_before ? *seen_before : g_fences_done.load(std::memory_order_relaxed);
+  if (g_fences_done.load(std::memory_order_relaxed) != seen)
+    return true;  // port 563: completed since the caller's snapshot (the flushes above may have done it)
   WakeForWaitLocked();  // banjo-nx (from sa2-nx) (banjo_renut_wake_batch)
   ++g_done_waiters;  // banjo-nx (from sa2-nx) (banjo_renut_done_notify_waiters)
-  g_done_cv.wait_for(lock, timeout,
-                     [seen] { return g_fences_done != seen || !g_running || g_stopping; });
+  g_done_cv.wait_for(lock, timeout, [seen] {
+    return g_fences_done.load(std::memory_order_relaxed) != seen || !g_running || g_stopping;
+  });
   --g_done_waiters;
   return g_running && !g_stopping;
+}
+}  // namespace
+
+bool WaitForFenceProgress(std::chrono::milliseconds timeout) {
+  return WaitForFenceProgressFrom(nullptr, timeout);
+}
+
+uint64_t FenceProgress() {
+  return g_fences_done.load(std::memory_order_acquire);
+}
+
+bool WaitForFenceProgress(uint64_t seen, std::chrono::milliseconds timeout) {
+  return WaitForFenceProgressFrom(&seen, timeout);
 }
 
 // banjo-nx (2026-10-19, input latency, banjo_late_input): the game reads its controller at the start of a frame, and
@@ -1995,8 +2209,10 @@ std::string LateInputReport() {
     for (int i = 0; i < 4; ++i)
       by[i] = g_ring_run_closes[i].exchange(0, std::memory_order_relaxed);
     runs_line = fmt::format("; ring draw runs (A/B 530): {} runs of {} draws ({:.2f} a run), closed full {}, by the "
-                            "drawing thread before a push {}, by another thread {}, by the render thread {}",
-                            done, draws, done ? double(draws) / double(done) : 0.0, by[0], by[1], by[2], by[3]);
+                            "drawing thread before a push {}, by another thread {}, by the render thread {}; the drawing "
+                            "thread changed {} times so far",
+                            done, draws, done ? double(draws) / double(done) : 0.0, by[0], by[1], by[2], by[3],
+                            g_ring_run_turns.load(std::memory_order_relaxed));
   }
   return (frames ? fmt::format("late input: the first controller read of a frame delayed {:.1f} ms on average ({} "
                                "frames)",
@@ -2026,7 +2242,7 @@ uint64_t QueueFrame(std::function<void()> work) {
     bool wake;
     {
       std::lock_guard lock(g_mutex);
-      ++g_frames_done;
+      MarkLocked(0);  // pgr3-nx (#119): and the conversions handed to the ring cleaner done
       wake = g_done_waiters > 0 || DoneNotifyAll();  // banjo-nx (from sa2-nx)
     }
     if (wake)
@@ -2082,7 +2298,8 @@ void Drain() {
   const uint64_t target = LockfreeOn() ? g_enqueue.load(std::memory_order_acquire) : g_items_queued;
   WakeForWaitLocked();  // banjo-nx (from sa2-nx) (banjo_renut_wake_batch)
   ++g_done_waiters;  // banjo-nx (from sa2-nx) (banjo_renut_done_notify_waiters)
-  g_done_cv.wait(lock, [target] { return !g_running || g_items_done >= target; });
+  // pgr3-nx (2026-12-02, #119): and every read handed to another thread by then.
+  g_done_cv.wait(lock, [target] { return !g_running || (g_items_done >= target && g_reads_done >= g_reads_wanted); });
   --g_done_waiters;
   lock.unlock();
   KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): the drained items' kick copies made before the game goes on

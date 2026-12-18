@@ -30,6 +30,9 @@
 #include <rex/system/kernel_module.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/module_name_rule.h>  // port 547 (tested)
+#include <rex/system/achievement_names_rule.h>  // port 553 (tested)
+#include <fstream>  // port 553: names.toml
+#include <sstream>
 #include <rex/system/function_dispatcher.h>
 #include <chrono>
 #include <thread>
@@ -44,6 +47,7 @@
 #include <rex/system/xobject.h>
 #include <rex/system/xsemaphore.h>
 #include <rex/system/xthread.h>
+#include <rex/kernel/guest_block_hook.h>  // game-code batch 4, idea 256
 #include <rex/system/xtimer.h>
 #include <rex/sys_counters.h>
 
@@ -66,6 +70,14 @@ REXCVAR_DEFINE_BOOL(kernel_u64_args_whole, false, "Kernel",
                     "tw2de_nx (exact): an export's 64-bit integer argument (u64) read whole, not only its low word "
                     "(XamFormatDateString / XamFormatTimeString's FILETIME, XamNotifyCreateListener's mask, an XUID). "
                     "false: the low word, as before");
+// Port 553 (2026-12-04, GitHub issue 2 of renut_nx_ultimate_base: PortZone's names.toml; fnxf_xiii's form): the game's
+// achievements, from its XDBF, written to <user data>/achievements/names.toml beside the unlock file at each start (only
+// when the text differs: no SD write at an ordinary start). rex/system/achievement_names_rule.h.
+REXCVAR_DEFINE_BOOL(achievements_names_file, true, "Kernel",
+                    "Write the game's achievements (names, descriptions, locked texts and gamerscore in its languages, "
+                    "from default.xex) to achievements/names.toml beside the unlock file at each start, for launchers "
+                    "and stores (PortZone). false: not written (one already there is left as it is)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 547 (fnxf_xiii-2, 2026-11-10; rex/system/module_name_rule.h): a DLL asked for under another spelling of its path.
 REXCVAR_DEFINE_BOOL(kernel_module_same_name, true, "Kernel",
                     "XexLoadImage of a DLL whose file name equals a loaded DLL's (another folder or case) gives that "
@@ -344,6 +356,79 @@ std::vector<AchievementInfo> KernelState::loaded_achievements() const {
   return achievement_manager_.ListAchievements();
 }
 
+namespace {
+// Port 553: names.toml from the title's XDBF (achievements_names_file). Nothing is written when the XDBF has no
+// achievements, when the text equals the file's, or when the folder cannot be made; a write goes through a .tmp file.
+void WriteAchievementNames(const util::XdbfGameData& db, uint32_t title_id, const std::filesystem::path& path) {
+  const auto raw = db.GetAchievements();
+  if (raw.empty() || path.empty()) {
+    return;
+  }
+  static constexpr XLanguage kLanguages[kAchievementNameLanguageCount] = {
+      XLanguage::kEnglish, XLanguage::kGerman, XLanguage::kFrench, XLanguage::kSpanish, XLanguage::kItalian};
+  bool present[kAchievementNameLanguageCount] = {};
+  size_t languages = 0;
+  for (size_t l = 0; l < kAchievementNameLanguageCount; ++l) {
+    present[l] = !db.title(kLanguages[l]).empty();
+    languages += present[l] ? 1 : 0;
+  }
+  std::vector<AchievementNameEntry> entries;
+  entries.reserve(raw.size());
+  for (const auto& a : raw) {
+    AchievementNameEntry e;
+    e.id = uint16_t(a.id);
+    e.gamerscore = uint16_t(a.gamerscore);
+    e.flags = uint32_t(a.flags);
+    for (size_t l = 0; l < kAchievementNameLanguageCount; ++l) {
+      if (!present[l]) {
+        continue;
+      }
+      e.text[l].present = true;
+      e.text[l].label = db.GetStringTableEntry(kLanguages[l], uint16_t(a.label_id));
+      e.text[l].description = db.GetStringTableEntry(kLanguages[l], uint16_t(a.description_id));
+      e.text[l].locked = db.GetStringTableEntry(kLanguages[l], uint16_t(a.unachieved_id));
+    }
+    entries.push_back(std::move(e));
+  }
+  const std::string text = AchievementNamesToml(title_id, entries);
+  std::error_code ec;
+  {
+    std::ifstream in(path, std::ios::binary);
+    if (in) {
+      std::ostringstream old;
+      old << in.rdbuf();
+      if (old.str() == text) {
+        return;  // unchanged: no write
+      }
+    }
+  }
+  std::filesystem::create_directories(path.parent_path(), ec);
+  if (ec) {
+    REXSYS_WARN("[achievements] names.toml: cannot create {}: {}", path.parent_path().string(), ec.message());
+    return;
+  }
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << text;
+    if (!out.good()) {
+      REXSYS_WARN("[achievements] names.toml: cannot write {}", tmp.string());
+      return;
+    }
+  }
+  std::filesystem::remove(path, ec);
+  ec.clear();
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    REXSYS_WARN("[achievements] names.toml: rename failed: {}", ec.message());
+    return;
+  }
+  REXSYS_INFO("[achievements] {} achievements in {} of the five languages written to {}", entries.size(), languages,
+              path.string());
+}
+}  // namespace
+
 void KernelState::LoadAchievementsData() {
   std::vector<AchievementInfo> achievements;
 
@@ -375,6 +460,10 @@ void KernelState::LoadAchievementsData() {
     achievement_manager_.SetUnlockSavePath(user_root / "achievements" /
                                            fmt::format("{:08X}.toml", title_id()));
     achievement_manager_.LoadUnlockState();
+    // Port 553: names.toml beside the unlock file (achievements_names_file).
+    if (db.is_valid() && REXCVAR_GET(achievements_names_file)) {
+      WriteAchievementNames(db, title_id(), user_root / "achievements" / "names.toml");
+    }
   }
 }
 
@@ -1096,6 +1185,7 @@ void KernelState::TerminateTitle() {
   // Guest threads poll this flag in the kernel wait primitives
   // (XThread::CheckTitleTermination) and self-exit.
   terminating_title_.store(true, std::memory_order_release);
+  rex::kernel::SetWaitGate(rex::kernel::kWaitGateTerminate, true);  // game-code batch 4, idea 256
 
   // Retained so a thread that wakes and exits below can't be freed mid-drain.
   std::vector<object_ref<XThread>> target_threads;
@@ -1137,6 +1227,7 @@ void KernelState::TerminateTitle() {
   // aren't leaked; reset the flag for relaunch.
   target_threads.clear();
   terminating_title_.store(false, std::memory_order_release);
+  rex::kernel::SetWaitGate(rex::kernel::kWaitGateTerminate, false);  // game-code batch 4, idea 256
 
   // Self-terminate if called from a guest thread (e.g. XamLoaderTerminateTitle).
   if (XThread::IsInThread()) {

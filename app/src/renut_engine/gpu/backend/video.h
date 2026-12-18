@@ -224,6 +224,9 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> resolve_copy_ps;  // banjo-nx (2026-10-18): DrawResolveCopy
   std::unique_ptr<plume::RenderShader> stencil_from_colour_ps;  // port 550: EdramStencilFromColourLocked
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> resolve_copy_pipelines;  // by format
+  // Port 752 (renut_ms_resolve_draw; made only with it): [0] 2x, [1] 4x; the pipelines by format * 2 + (1 for 2x).
+  std::unique_ptr<plume::RenderShader> resolve_ms_ps[2];
+  std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> resolve_ms_pipelines;
   // halo3-nx (2026-11-03): SyncColorViewLocked's, by the target's format.
   std::unique_ptr<plume::RenderShader> view_fp10_encode_ps;
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> view_fp10_encode_pipelines;
@@ -398,6 +401,16 @@ inline VideoState &State() {
 // pgr4-nx (2026-12-09): the slots' dims epoch (Video::TextureSlotDimsEpochLocked): moved by any slot's size change;
 // never reset (a new VideoState keeps counting), so a kept answer never meets an old number again.
 extern uint64_t g_texture_slot_dims_epoch;
+// pgr3-nx (2026-12-02, the per-draw batch's #119, pgr3_fills_off_thread): 'work' (guest reads that write upload memory:
+// the kick's vertex conversions) run on the ring cleaner's thread, ahead of the upload ranges handed to it after this
+// call (those are cleaned only once it is done). Returns its number for render_thread::NoteDeferredReads; 0 (nothing
+// queued: the caller runs it) without the ring cleaner.
+uint64_t QueueBackgroundReads(std::function<void()> &&work);
+// renut-ultimate (audit, 2026-12-15): returns once every work handed to QueueBackgroundReads is done (those not started are
+// run here). Before the render thread itself writes guest memory they may read (a memory export's results), or frees
+// host memory they may read (the kept exports).
+void WaitBackgroundReads();
+
 class Video {
 public:
   // UI thread. Creates the plume device, swapchain and renderer pipelines.
@@ -426,7 +439,7 @@ public:
   // and banjo_deko3d_latency_trim's 10 s report line (empty when off).
   static void NotePresentingSwap(uint64_t swap);
   static std::string LatencyTrimReport();
-  // pgr4-nx (2026-12-07, pgr4_present_cpu_acquire; backend/present.cpp): the render thread's waits at its presents, the
+  // pgr4-nx (2026-12-07, renut_present_cpu_acquire; backend/present.cpp): the render thread's waits at its presents, the
   // 10 s line (atomics: any thread; empty with no present).
   static std::string PresentWaitReport();
   // banjo-nx (2026-10-19, latency batch 3, renut_engine/display_sync.cpp): the guest presents so far, and whether the
@@ -492,6 +505,8 @@ public:
   static void RetireLocked(std::unique_ptr<plume::RenderTextureView> view);
   static void RetireLocked(std::unique_ptr<plume::RenderBuffer> buffer);
   static void RetireLocked(std::unique_ptr<plume::RenderFramebuffer> framebuffer);
+  // Empties 'framebuffer' (one about to be made again): retired, or destroyed with renut_retire_replaced_framebuffers off.
+  static void DropFramebufferLocked(std::unique_ptr<plume::RenderFramebuffer> &framebuffer);
   static void RetireLocked(std::unique_ptr<plume::RenderDescriptorSet> set);
 
   // Records an RGBA8 upload into 'texture' (mip 0) through the frame's upload ring.

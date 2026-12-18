@@ -85,7 +85,7 @@ struct Fxaa {
   plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
   std::unique_ptr<plume::RenderFramebuffer> texture_framebuffer;
   // The target's framebuffer (in place), for the last two target surfaces: PGR4 resolves its frames into two in turn
-  // (as SMAA's pgr4_smaa_target_framebuffers: a framebuffer made again each frame makes the command stage drain).
+  // (as SMAA's renut_smaa_target_framebuffers: a framebuffer made again each frame makes the command stage drain).
   struct Target {
     const HostSurface *surface = nullptr;
     uint64_t generation = 0;
@@ -237,6 +237,7 @@ plume::RenderFramebuffer *TargetFramebuffer(VideoState &s, HostSurface *surface,
       oldest = &t;
   }
   const plume::RenderTexture *colors[1] = {surface->texture.get()};
+  Video::DropFramebufferLocked(oldest->framebuffer);  // pgr3-nx (2026-12-14): with the frame (ui_scale.cpp, UiScalePass)
   oldest->framebuffer =
       s.device->createFramebuffer(plume::RenderFramebufferDesc(colors, 1, with_mask ? g_fxaa.mask.get() : nullptr));
   oldest->surface = surface;

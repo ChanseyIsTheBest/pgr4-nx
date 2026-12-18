@@ -40,6 +40,10 @@ class WmaPlayer {
   void Stop();
   void SetPaused(bool paused) { paused_.store(paused, std::memory_order_relaxed); }
   void SetVolume(float volume) { volume_.store(volume, std::memory_order_relaxed); }
+  // pgr3-nx (2026-12-15; pgr4-nx 2026-12-18): a gain every player's output is multiplied by, beside its own volume: a game whose
+  // music volume never reaches XMPSetVolume hands it here (app/src/cpu/pgr4_music_volume.cpp). 1 until one calls; 0 to 4,
+  // anything else is not taken. Any thread.
+  static void SetTitleScale(float scale);
   // Before the audio system goes away.
   void Shutdown();
 
@@ -86,6 +90,7 @@ class WmaPlayer {
   uint32_t frame_va_ = 0;
   std::atomic<bool> paused_{false};
   std::atomic<float> volume_{1.0f};
+  float last_gain_ = -1.0f;  // pgr3-nx: the gain of the frame before (the player's frame callback), below 0: none yet
 
   // The resampler (the player's thread).
   std::vector<float> in_left_, in_right_;
